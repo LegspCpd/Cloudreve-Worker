@@ -127,7 +127,14 @@ function patchFingerprint(variant = VARIANT) {
   return h.digest('hex').slice(0, 8);
 }
 
-const RELEASE_ASSET = `frontend-${COMMIT.slice(0, 7)}-${VARIANT}-${patchFingerprint()}.tar.gz`;
+/**
+ * 包名：`<平台>-frontend-<commit7>-<补丁指纹>.tar.gz`。
+ *
+ * 平台放最前面，一是 Release 资产列表里按名字排序就能把同一平台的包聚在
+ * 一起，二是下载/排查时一眼能看出这个包是给哪个平台用的（以前平台夹在
+ * 中间，`frontend-c7b6fa5-cloudflare-xxxx` 扫一眼分不出来）。
+ */
+const RELEASE_ASSET = `${VARIANT}-frontend-${COMMIT.slice(0, 7)}-${patchFingerprint()}.tar.gz`;
 
 // `node scripts/fetch-frontend.mjs --asset-name [variant]`：只打印包名，给 CI 用，
 // 避免 CI 里再复刻一遍命名规则（复刻必然漂移）。
@@ -136,7 +143,7 @@ if (process.argv.includes('--asset-name')) {
   const idx = process.argv.indexOf('--asset-name');
   const want = process.argv[idx + 1];
   if (want && ['cloudflare', 'universal', 'vanilla'].includes(want)) {
-    console.log(`frontend-${COMMIT.slice(0, 7)}-${want}-${patchFingerprint(want)}.tar.gz`);
+    console.log(`${want}-frontend-${COMMIT.slice(0, 7)}-${patchFingerprint(want)}.tar.gz`);
   } else {
     console.log(RELEASE_ASSET);
   }
