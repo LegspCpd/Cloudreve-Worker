@@ -13,7 +13,7 @@ import { randomString } from '../lib/crypto';
 import { resolveDb, type DbHandle } from '../db/shard';
 import { kvFor } from '../lib/kvRouter';
 import { coloCacheDelete, coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
-import { beginRefill, bumpCacheGeneration } from '../lib/cacheFence';
+import { beginRefill, bumpCacheGeneration, bumpDbGeneration } from '../lib/cacheFence';
 
 /** 代际栅栏域名。所有 settings 缓存的失效/回填都用它。 */
 const FENCE_DOMAIN = 'settings';
@@ -360,10 +360,10 @@ async function refillSettingsFromDb(
   db: DbHandle = resolveDb(env),
   waitUntil?: WaitUntil,
 ): Promise<Map<string, string>> {
-  // 回源前开栅栏。读库到写缓存之间若有人改了设置并失效，下面写回时
-  // fence.valid() 为 false，这份旧快照就只用于本次请求，绝不污染缓存。
-  const fence = beginRefill(FENCE_DOMAIN);
   const sql = db.sql;
+  // 回源前开栅栏。读库到写缓存之间若有人改了设置并失效（无论在本 isolate
+  // 还是别的 isolate），下面写回时栅栏校验失败，这份旧快照只用于本次请求。
+  const fence = await beginRefill(sql, FENCE_DOMAIN);
   // 空闲后（Neon 免费版会自动休眠计算节点）第一条查询偶尔会撞上瞬态错误，
   // 定时任务一小时才来一次，正好踩在这个场景上 —— 限流/网络抖动统一退避重试。
   const rows = (await withRetry(
@@ -386,6 +386,7 @@ async function refillSettingsFromDb(
   // —— 在挂后台之前查一次、后台真正写时已经过了几十毫秒，失效仍可能插进来。
   const writeBack = async (): Promise<void> => {
     if (!fence.valid()) return;
+    if (!(await fence.validDb(sql))) return; // 别的 isolate 已经失效过
     try {
       await kvFor(env, 'site').put(KV_CACHE_KEY, JSON.stringify(obj), {
         expirationTtl: KV_CACHE_TTL,
@@ -442,6 +443,13 @@ export async function invalidateSettings(env: Env): Promise<void> {
   // 顺序：先抬代际 → 再清三层缓存。反过来时，在途回填可能在「清完缓存」
   // 与「抬代际」之间落地，写成旧值且不再被栅栏否决。
   bumpCacheGeneration(FENCE_DOMAIN);
+  // DB 版本号让**别的 isolate** 的在途回填也作废（进程内计数器只在本节点
+  // 有效）。失败不影响本次失效：本节点已清、跨节点靠 KV 删除 + TTL。
+  try {
+    await bumpDbGeneration(resolveDb(env).sql, FENCE_DOMAIN);
+  } catch {
+    /* DB 抖动时退化为只清本节点 */
+  }
   memoryCache = null;
   // 预取的 Promise 同样握着一份旧快照：冷启动时 prefetch 与自举失效并发，
   // 不清它的话消费端仍能拿到失效前读的那份（provider 直接持有那个 Map，

@@ -1265,12 +1265,16 @@ export class FileRepo {
    */
   async ancestorNames(id: number): Promise<string[]> {
     try {
+      // 深度上限防环：数据损坏（file_children 指回后代）时递归会无限展开，
+      // 直到打爆内存/超时。正常路径深度个位数，256 足够（对齐上游
+      // f64017ed 给递归查询加上限的做法）。
       const rows = (await this.sql(
         `WITH RECURSIVE up(id, name, parent, depth) AS (
            SELECT id, name, file_children, 0 FROM files WHERE id = $1
            UNION ALL
            SELECT f.id, f.name, f.file_children, u.depth + 1
            FROM files f JOIN up u ON f.id = u.parent
+           WHERE u.depth < 256
          )
          SELECT name, depth FROM up WHERE name <> '' ORDER BY depth ASC`,
         [id],
@@ -1449,17 +1453,22 @@ export class FileRepo {
    * 走一次递归 CTE，避免 N+1 查询。
    */
   async folderSummary(folderId: number): Promise<{ size: number; files: number; folders: number }> {
+    // 两道上限（对齐上游 f64017ed 的递归查询边界）：
+    //   深度 64 层 —— 正常文件树远小于它，数据损坏成环时到此为止；
+    //   10 万行   —— 超宽目录只统计前 10 万项，避免一次摘要把内存打爆。
     const rows = (await this.sql`
       WITH RECURSIVE sub AS (
-        SELECT id, type, size FROM files WHERE file_children = ${folderId}
+        SELECT id, type, size, 0 AS depth FROM files WHERE file_children = ${folderId}
         UNION ALL
-        SELECT f.id, f.type, f.size FROM files f JOIN sub ON f.file_children = sub.id
+        SELECT f.id, f.type, f.size, sub.depth + 1
+        FROM files f JOIN sub ON f.file_children = sub.id
+        WHERE sub.depth < 64
       )
       SELECT
         COALESCE(SUM(CASE WHEN type = 0 THEN size ELSE 0 END), 0) AS total_size,
         COUNT(*) FILTER (WHERE type = 0)::int AS file_count,
         COUNT(*) FILTER (WHERE type = 1)::int AS folder_count
-      FROM sub
+      FROM (SELECT * FROM sub LIMIT 100000) capped
     `) as Record<string, unknown>[];
     const r = rows[0] ?? {};
     return {

@@ -5,4 +5,5 @@
 export { davRoutes } from '../../src/routes/dav';
 export { allPaths, contentOf, resetStore, seedFile, seedFolder } from './dav-store';
 export { resetKv } from './dav-kv';
+export { resetDavLocks } from './dav-locks';
 export { AppContext as FakeAppContext } from './dav-ctx';

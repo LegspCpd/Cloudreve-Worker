@@ -33,7 +33,13 @@ import { kvFor } from '../lib/kvRouter';
 import { coloCacheDelete, coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
 import { UserRepo, reviveUserWithGroup } from '../db/repo';
 import type { Sql } from '../db';
-import { beginRefill, bumpCacheGeneration } from '../lib/cacheFence';
+import {
+  beginLocalRefill,
+  beginRefill,
+  bumpCacheGeneration,
+  bumpDbGeneration,
+} from '../lib/cacheFence';
+import { getSql } from '../db';
 
 const FENCE_DOMAIN = 'user';
 
@@ -146,8 +152,9 @@ export async function getCachedUser(
     }
   }
 
-  // 回源前开栅栏：查询期间若有人封禁/改组并失效，下面的回填必须放弃。
-  const fence = beginRefill(FENCE_DOMAIN);
+  // 回源前开栅栏：查询期间若有人封禁/改组并失效（本节点或别的节点），
+  // 下面的回填必须放弃。DB 版本号只在回填路径查，热路径无额外开销。
+  const fence = await beginRefill(sql, FENCE_DOMAIN);
   const user = await new UserRepo(sql).byIdWithGroup(id);
   if (!user) return null;
 
@@ -156,6 +163,7 @@ export async function getCachedUser(
   // waitUntil 是后台执行的，挂后台前的那一次校验挡不住随后插入的失效。
   const writeBack = async (): Promise<void> => {
     if (!fence.valid()) return;
+    if (!(await fence.validDb(sql))) return; // 别的 isolate 已经失效过
     await coloCachePutJson(COLO_KEY(id), safe, COLO_TTL_S);
     if (!fence.valid()) return;
     if (kv) {
@@ -170,7 +178,9 @@ export async function getCachedUser(
   // 才 await，保证写入不会因请求结束被取消。
   if (waitUntil) waitUntil(writeBack().catch(() => undefined));
   else await writeBack().catch(() => undefined);
-  l1Set(id, user);
+  // L1 也过栅栏：查询期间被失效的话，别把旧行塞进内存（同 isolate 的
+  // 后续请求会立刻命中它）。
+  if (fence.valid()) l1Set(id, user);
   return user;
 }
 
@@ -199,9 +209,17 @@ export async function invalidateUser(env: Env, id: number): Promise<void> {
  */
 export async function warmUserCache(env: Env, user: UserWithGroup): Promise<void> {
   if (!user || !user.id) return;
-  const fence = beginRefill(FENCE_DOMAIN);
+  let sql: Sql | null = null;
+  try {
+    sql = getSql(env);
+  } catch {
+    /* 没 DB 时退化为只挡本节点 */
+  }
+  const fence = sql ? await beginRefill(sql, FENCE_DOMAIN) : beginLocalRefill(FENCE_DOMAIN);
   l1Set(user.id, user);
   const safe = sanitizeUserForKv(user);
+  if (!fence.valid()) return;
+  if (sql && !(await fence.validDb(sql))) return;
   await coloCachePutJson(COLO_KEY(user.id), safe, COLO_TTL_S).catch(() => undefined);
   if (!fence.valid()) return;
   try {
@@ -261,21 +279,32 @@ export async function evictUsersByGroup(sql: Sql, groupId: number): Promise<void
   } catch {
     // 查不到就只清 L1 里能对上的（见下），KV/colo 靠 TTL 兜底
   }
-  bumpCacheGeneration(FENCE_DOMAIN);
+  // 一次失效整组，只抬一次代际 / 只写一次 DB 版本号（每个用户各抬一次
+  // 会白烧 N 次 DB 写）。
+  await bumpFence(sql);
   // 遍历 L1 兜底：跨 isolate 的跨组用户查不全时，本 isolate 至少不漏。
   for (const cachedId of Array.from(l1.keys())) {
     const u = l1.get(cachedId)?.user;
     if (u && (u as unknown as { group_users?: number }).group_users === groupId) ids.push(cachedId);
   }
   for (const id of new Set(ids)) {
-    await evictUserCache(id);
+    await evictUserCacheInner(id);
   }
 }
 
-/** 清掉某用户的 L1 + L2 缓存。repo 写方法内部调用。 */
-export async function evictUserCache(id: number): Promise<void> {
-  // 先抬代际在途回填才会自我否决；必须在清缓存之前。
+/** 抬进程内代际 + DB 版本号。DB 抖动时退化为只抬本节点。 */
+async function bumpFence(sql: Sql | null): Promise<void> {
   bumpCacheGeneration(FENCE_DOMAIN);
+  if (!sql) return;
+  try {
+    await bumpDbGeneration(sql, FENCE_DOMAIN);
+  } catch {
+    /* 跨节点靠 KV 删除 + TTL 兜底 */
+  }
+}
+
+/** 真正清缓存的实现（不抬代际）。 */
+async function evictUserCacheInner(id: number): Promise<void> {
   l1.delete(id);
   // 本 colo 的副本必须同步删，否则改了容量/权限后同节点后续请求还能从
   // colo 读到旧用户（最长 COLO_TTL_S）。其它 colo 靠 TTL 与 KV 传播兜底。
@@ -288,4 +317,17 @@ export async function evictUserCache(id: number): Promise<void> {
   } catch {
     // 删不掉就靠 TTL 兜底
   }
+}
+
+/** 清掉某用户的 L1 + L2 缓存。repo 写方法内部调用。 */
+export async function evictUserCache(id: number): Promise<void> {
+  // 先抬代际在途回填才会自我否决；必须在清缓存之前。
+  let sql: Sql | null = null;
+  try {
+    if (currentEnv) sql = getSql(currentEnv);
+  } catch {
+    /* 没 DB 时只抬本节点 */
+  }
+  await bumpFence(sql);
+  await evictUserCacheInner(id);
 }

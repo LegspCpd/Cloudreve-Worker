@@ -35,7 +35,13 @@ import type { StoragePolicyRow } from '../db/types';
 import { kvFor } from '../lib/kvRouter';
 import { normalizePolicy } from '../db/repo';
 import type { Sql } from '../db';
-import { beginRefill, bumpCacheGeneration } from '../lib/cacheFence';
+import {
+  beginLocalRefill,
+  beginRefill,
+  bumpCacheGeneration,
+  bumpDbGeneration,
+} from '../lib/cacheFence';
+import { getSql } from '../db';
 
 const FENCE_DOMAIN = 'policy';
 
@@ -112,12 +118,13 @@ export async function getCachedPolicy(sql: Sql, id: number): Promise<StoragePoli
     }
   }
 
-  const fence = beginRefill(FENCE_DOMAIN);
+  const fence = await beginRefill(sql, FENCE_DOMAIN);
   const row = await queryUncached(sql, id);
   if (!row) return null;
-  l1Set(id, row);
-  // 查询期间若有人改了策略并失效，这一份是旧快照，不写 KV。
-  if (fence.valid() && env) {
+  if (fence.valid()) l1Set(id, row);
+  // 查询期间若有人改了策略并失效（本节点或别的节点），这一份是旧快照，
+  // 不写 KV。DB 版本号只在回填路径查，热路径无额外开销。
+  if (env && fence.valid() && (await fence.validDb(sql))) {
     try {
       await kvFor(env, 'session').put(KEY(id), JSON.stringify(row), { expirationTtl: L2_TTL_S });
     } catch {
@@ -150,6 +157,9 @@ export async function getCachedPoliciesByIds(sql: Sql, ids: number[]): Promise<S
 
   if (missing.length > 0) {
     const missingIds = Array.from(new Set(missing.map((i) => ids[i]!)));
+    // 批量路径只回填 L1，不写 KV/colo —— 跨节点的旧值只能靠 TTL，所以
+    // 这里用进程内栅栏就够了（挡同 isolate 失效后把旧行塞回 L1）。
+    const fence = beginLocalRefill(FENCE_DOMAIN);
     const rows = (await sql(
       `SELECT * FROM storage_policies
        WHERE deleted_at IS NULL AND id = ANY($1::int[])`,
@@ -159,7 +169,7 @@ export async function getCachedPoliciesByIds(sql: Sql, ids: number[]): Promise<S
     for (const r of rows) {
       const row = normalizePolicy(r);
       byId.set(row.id, row);
-      l1Set(row.id, row);
+      if (fence.valid()) l1Set(row.id, row);
     }
     for (const i of missing) {
       out[i] = byId.get(ids[i]!) ?? null;
@@ -171,9 +181,15 @@ export async function getCachedPoliciesByIds(sql: Sql, ids: number[]): Promise<S
 
 export async function evictPolicyCache(id: number): Promise<void> {
   bumpCacheGeneration(FENCE_DOMAIN);
-  l1.delete(id);
   const env = currentEnv;
   if (!env) return;
+  // DB 版本号让别的 isolate 的在途回填也作废（跨节点失效）。失败只影响
+  // 跨节点时效，本节点已清、KV 已删。
+  try {
+    await bumpDbGeneration(getSql(env), FENCE_DOMAIN);
+  } catch {
+    /* 退化为 KV 删除 + TTL */
+  }
   try {
     await kvFor(env, 'session').delete(KEY(id));
   } catch {
@@ -200,12 +216,12 @@ export function policyCacheSize(): number {
  */
 export async function warmPolicyCache(env: Env): Promise<number> {
   const { PolicyRepo } = await import('../db/repo');
-  const { getSql } = await import('../db');
   // cron 的 list() 拿全量快照要几十~几百毫秒，期间管理端完全可能改掉某条
-  // 策略并失效它。栅栏保证 warm 不会把那条旧快照泡回缓存。
-  const fence = beginRefill(FENCE_DOMAIN);
-  const rows = await new PolicyRepo(getSql(env)).list();
-  if (!fence.valid()) return rows.length;
+  // 策略并失效它（本节点或别的节点）。栅栏保证 warm 不会把旧快照泡回缓存。
+  const sql = getSql(env);
+  const fence = await beginRefill(sql, FENCE_DOMAIN);
+  const rows = await new PolicyRepo(sql).list();
+  if (!fence.valid() || !(await fence.validDb(sql))) return rows.length;
   const kv = kvFor(env, 'session');
   for (const row of rows) {
     l1Set(row.id, row);

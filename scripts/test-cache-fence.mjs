@@ -31,18 +31,20 @@ try {
     format: 'esm',
     target: 'node20',
   });
-  const { cacheGeneration, bumpCacheGeneration, beginRefill } = await import(
+  // DB 版本号的跨 isolate 行为在 test-dav-locks.mjs 里用 PGlite 测；
+  // 这里只测进程内那一半（不依赖数据库）。
+  const { cacheGeneration, bumpCacheGeneration, beginLocalRefill } = await import(
     pathToFileURL(out).href
   );
 
   console.log('\n[1] 代际栅栏：失效否的在途回填');
   check('初始代际为 0', cacheGeneration('t1') === 0);
-  const f1 = beginRefill('t1'); // 模拟回源开始
+  const f1 = beginLocalRefill('t1'); // 模拟回源开始
   check('栅栏开启时有效', f1.valid() === true);
   bumpCacheGeneration('t1'); // 模拟失效
   check('失效后旧栅栏失效', f1.valid() === false);
   check('代际递增到 1', cacheGeneration('t1') === 1);
-  const f2 = beginRefill('t1');
+  const f2 = beginLocalRefill('t1');
   check('失效后新开栅栏有效', f2.valid() === true);
   bumpCacheGeneration('t1');
   bumpCacheGeneration('t1');
@@ -50,13 +52,13 @@ try {
   check('代际递增到 3', cacheGeneration('t1') === 3);
 
   console.log('\n[2] 域隔离：一个缓存域的失效不影响另一个');
-  const f3 = beginRefill('t2');
+  const f3 = beginLocalRefill('t2');
   bumpCacheGeneration('t1');
   check('其它域栅栏不受影响', f3.valid() === true);
   check('其它域代际仍为 0', cacheGeneration('t2') === 0);
 
   console.log('\n[3] 栅栏记下的起始代际');
-  const f4 = beginRefill('t3');
+  const f4 = beginLocalRefill('t3');
   check('起始代际正确', f4.at === 0);
   bumpCacheGeneration('t3');
   check('起始代际不随失效变化', f4.at === 0 && f4.valid() === false);
