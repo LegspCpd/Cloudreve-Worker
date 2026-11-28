@@ -188,16 +188,49 @@ function isBlockedHostname(host: string): boolean {
 }
 
 /**
+ * 节点级 URL 校验配置，对应上游 `pkg/request/ssrf.go` 的 SSRFOptions 与
+ * `nodes.settings.url_validation`（前端 dashboard.ts:198-202 已有这两个字段）。
+ *
+ * - disabled：管理员显式关掉校验（自己承担风险，例如内网 NAS）
+ * - allowedHosts：完全跳过校验的主机名（不区分大小写，忽略端口）
+ * - allowedCidrs：把指定内网段重新视为安全，用于 LAN 下载
+ */
+export interface SsrfOptions {
+  disabled?: boolean;
+  allowedHosts?: string[];
+  allowedCidrs?: string[];
+}
+
+/** IPv4 是否落在 CIDR 内；坏条目忽略（对齐上游 malformed entries are ignored）。 */
+function inAllowedCidr(ip: string, cidrs: string[] | undefined): boolean {
+  if (!cidrs?.length) return false;
+  const parts = parseIpv4(ip);
+  if (!parts) return false;
+  const n = ipv4ToInt(parts);
+  for (const cidr of cidrs) {
+    const [base, bitsRaw] = String(cidr).trim().split('/');
+    const bits = Number(bitsRaw);
+    const bp = parseIpv4(base ?? '');
+    if (!bp || !Number.isInteger(bits) || bits < 0 || bits > 32) continue;
+    const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
+    if ((n & mask) === (ipv4ToInt(bp) & mask)) return true;
+  }
+  return false;
+}
+
+/**
  * 校验用户可以指定给「服务端去抓」的 URL。
  * 合法返回解析后的 `URL`；不合法抛 `UnsafeRemoteUrlError`（文案直接给用户看）。
  */
-export function assertSafeRemoteUrl(raw: string): URL {
+export function assertSafeRemoteUrl(raw: string, options: SsrfOptions = {}): URL {
   let url: URL;
   try {
     url = new URL(raw);
   } catch {
     throw new UnsafeRemoteUrlError('Invalid URL');
   }
+  // 基本格式校验先做：disabled 只代表管理员愿意访问内网，不代表允许
+  // file:// 或带凭据的 URL（那两类根本不是「远程下载」）。
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new UnsafeRemoteUrlError('Only HTTP(S) links are supported');
   }
@@ -205,11 +238,17 @@ export function assertSafeRemoteUrl(raw: string): URL {
     // `https://user:pass@host/` 容易藏东西，且没有正当用途
     throw new UnsafeRemoteUrlError('URL must not contain credentials');
   }
+  if (options.disabled) return url;
 
   const host = url.hostname;
   const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  const hostAllowed = options.allowedHosts?.some(
+    (h) => typeof h === 'string' && h.trim().toLowerCase().replace(/^\./, '') === bare.toLowerCase(),
+  );
+  if (hostAllowed) return url;
 
   if (parseIpv4(bare)) {
+    if (inAllowedCidr(bare, options.allowedCidrs)) return url;
     if (isBlockedIpv4(bare)) {
       throw new UnsafeRemoteUrlError('Refusing to fetch a private, loopback or link-local address');
     }
@@ -219,6 +258,7 @@ export function assertSafeRemoteUrl(raw: string): URL {
     // IPv6（含 IPv4-in-IPv6 封装）：先还原再判，否则就是 CVE-2026-79913
     const inner = effectiveIp(bare);
     if (parseIpv4(inner)) {
+      if (inAllowedCidr(inner, options.allowedCidrs)) return url;
       if (isBlockedIpv4(inner)) {
         throw new UnsafeRemoteUrlError('Refusing to fetch a private, loopback or link-local address');
       }
@@ -259,8 +299,12 @@ const MAX_REDIRECTS = 5;
  * 注意：Workers 的 fetch 本身也拒绝连内网地址，那是平台层的兜底；应用层
  * 不能依赖平台行为（换运行时、加代理就没了）。
  */
-export async function safeFetch(input: string, init: RequestInit = {}): Promise<Response> {
-  let current = assertSafeRemoteUrl(input).toString();
+export async function safeFetch(
+  input: string,
+  init: RequestInit = {},
+  options: SsrfOptions = {},
+): Promise<Response> {
+  let current = assertSafeRemoteUrl(input, options).toString();
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     const res = await fetch(current, { ...init, redirect: 'manual' });
     const isRedirect = res.status >= 300 && res.status < 400;
@@ -273,7 +317,7 @@ export async function safeFetch(input: string, init: RequestInit = {}): Promise<
     } catch {
       throw new UnsafeRemoteUrlError('Redirected to an invalid URL');
     }
-    current = assertSafeRemoteUrl(next).toString();
+    current = assertSafeRemoteUrl(next, options).toString();
     // 丢弃上一跳的响应体，避免连接泄漏
     try {
       await res.body?.cancel();

@@ -22,6 +22,9 @@ _frontend-src/
 Thumbs.db
 *.swp
 
+# 工作区记忆（.workbuddy/memory 由 agent 维护，不入库）
+.workbuddy/
+
 # 日志与临时输出
 *.log
 _gap.json

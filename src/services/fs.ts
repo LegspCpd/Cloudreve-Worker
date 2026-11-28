@@ -8,7 +8,7 @@
  *     （删除 = 把父指针置空但保留名字；恢复 = 把父指针指回去）
  *   - 目录内容：`file_children = 父 id`
  */
-import { AppContext } from './context';
+import { AppContext, AppContext as AppContextClass } from './context';
 import { logAudit } from './audit';
 import { SearchService } from './search';
 import { FileSystemType, URI, validateName } from './uri';
@@ -1092,10 +1092,31 @@ export class FileSystemService {
       policyId?: number;
     } = {},
   ): Promise<FileResponse> {
-    const user = this.ctx.requireUser();
-    if (uri.fsType !== FileSystemType.My) {
-      throw new AppError(CodePolicyNotAllowed, 'Only personal file system supports creation');
+    // 可写分享：访客建目录时以分享属主身份落盘（与 rename/delete 同一套闸门）。
+    // 先 resolve 父目录，它会走 resolveShare 填好 activeShare；单文件分享的
+    // URI 没有子路径，父目录解析失败会自然拒绝。
+    // 策略校验/默认策略都按 ctx.user 的组来取，所以可写分享必须先切到属主
+    // 身份；否则访客自己的组策略里没有属主的策略，会误报 40035，或者更糟
+    // ——用访客的落点建了一个属主名下的文件。
+    let actor = this.ctx;
+    if (uri.fsType === FileSystemType.Share) {
+      await this.resolve(uri.parent());
+      const ownerId = this.assertShareWritable(uri)!; // share 下不会返回 null
+      if (ownerId !== this.ctx.user?.id) {
+        const owner = await this.ctx.users.byIdWithGroup(ownerId);
+        if (!owner) throw new AppError(CodeNoPermissionErr, 'Share owner is unavailable');
+        actor = new AppContextClass(
+          this.ctx.env,
+          this.ctx.settings,
+          this.ctx.codec,
+          this.ctx.jwt,
+          owner,
+        );
+      }
+    } else if (uri.fsType !== FileSystemType.My) {
+      throw new AppError(CodePolicyNotAllowed, 'Creation is not supported in this file system');
     }
+    const ownerId = actor.requireUser().id;
 
     const name = uri.elements.at(-1);
     if (!name) throw new AppError(CodeRootProtected, 'Cannot create at root');
@@ -1103,7 +1124,7 @@ export class FileSystemService {
     const nameError = validateName(name);
     if (nameError) throw new AppError(CodeIllegalObjectName, nameError);
 
-    const existing = await this.ctx.files.resolvePath(user.id, uri.elements);
+    const existing = await this.ctx.files.resolvePath(ownerId, uri.elements);
     // 回收站里的同名旧节点（已脱离树）不算「已存在」—— 删了再建同名是合法操作，
     // 拿回收站行当结果会把后续写操作全部带到废节点上（外键 500 的根源之一）。
     if (existing && !this.isInTrash(existing)) {
@@ -1112,7 +1133,7 @@ export class FileSystemService {
     }
 
     const parentUri = uri.parent();
-    const parent = await this.ctx.files.resolvePath(user.id, parentUri.elements);
+    const parent = await this.ctx.files.resolvePath(ownerId, parentUri.elements);
     if (!parent) throw new AppError(40016, 'Parent folder does not exist');
     if (parent.type !== FileType.Folder) {
       throw new AppError(40016, 'Parent is not a folder');
@@ -1122,15 +1143,15 @@ export class FileSystemService {
     // ③ 组默认/用户偏好。前两者都需通过组策略集校验，越界回落到默认链。
     let policy: StoragePolicyRow;
     if (options.policyId != null) {
-      policy = await this.ctx.assertPolicyAllowed(options.policyId);
+      policy = await actor.assertPolicyAllowed(options.policyId);
     } else if (parent.storage_policy_files != null) {
       try {
-        policy = await this.ctx.assertPolicyAllowed(parent.storage_policy_files);
+        policy = await actor.assertPolicyAllowed(parent.storage_policy_files);
       } catch {
-        policy = await this.ctx.resolvePolicy(null);
+        policy = await actor.resolvePolicy(null);
       }
     } else {
-      policy = await this.ctx.resolvePolicy(null);
+      policy = await actor.resolvePolicy(null);
     }
 
     // 「保存到我的网盘」的落点：前端用 `POST /file/create` 建一个目录，并在 metadata 里
@@ -1141,10 +1162,10 @@ export class FileSystemService {
       options.metadata && Object.prototype.hasOwnProperty.call(options.metadata, MetadataSharedRedirect),
     );
 
-    const file = await this.ctx.files.create({
+    const file = await actor.files.create({
       type: type === 'folder' ? FileType.Folder : FileType.File,
       name,
-      ownerId: user.id,
+      ownerId: ownerId,
       parentId: parent.id,
       size: 0,
       policyId: policy.id,
@@ -1160,7 +1181,7 @@ export class FileSystemService {
     }
 
     notifyFsEvent(this.ctx, file, 'create', '', file.name);
-    logAudit(this.ctx, 'file_create', user.id, {
+    logAudit(this.ctx, 'file_create', ownerId, {
       name: file.name,
       kind: file.type === FileType.Folder ? 'folder' : 'file',
     });
@@ -1273,15 +1294,31 @@ export class FileSystemService {
   ): Promise<void> {
     const user = this.ctx.requireUser();
 
+    // 可写分享的 MOVE：只允许「同一分享内」，且必须开了 writable。
+    // 不做 share→my / my→share / share→别的分享，避免所属关系与配额混乱。
+    let shareOwnerId: number | null = null;
+    if (dstUri.fsType === FileSystemType.Share) {
+      await this.mustResolve(dstUri); // 填 activeShare
+      shareOwnerId = this.assertShareWritable(dstUri);
+      if (shareOwnerId === null) {
+        throw new AppError(CodeNoPermissionErr, 'This share is read-only');
+      }
+      for (const uri of uris) {
+        if (uri.fsType !== FileSystemType.Share || uri.id !== dstUri.id) {
+          throw new AppError(CodeGroupNotAllowed, 'Cross-share move is not allowed');
+        }
+      }
+    }
+
     // 原版的约束（dbfs.canMoveOrCopyTo）：
     //   copy=true  仅允许 my → my
-    //   copy=false 允许 my → my / my → trash / trash → my
+    //   copy=false 允许 my → my / my → trash / trash → my / share → share
     const dstFs = dstUri.fsType;
     if (copy) {
       if (dstFs !== FileSystemType.My) {
         throw new AppError(CodeGroupNotAllowed, 'Copy is only allowed within personal file system');
       }
-    } else {
+    } else if (shareOwnerId === null) {
       const allowed =
         (dstFs === FileSystemType.My || dstFs === FileSystemType.Trash);
       if (!allowed) {
@@ -1304,7 +1341,7 @@ export class FileSystemService {
         throw Err.param('Source file changed since the request was made');
       }
       if (this.isRootFolder(src)) throw new AppError(CodeRootProtected, 'Cannot move root folder');
-      this.assertOwner(src, user.id);
+      this.assertOwner(src, shareOwnerId ?? user.id);
 
       const finalName = destName ?? src.name;
       const nameError = validateName(finalName);

@@ -212,6 +212,39 @@ try {
     check('初始地址非法时不发请求', blocked && !called);
   }
 
+  console.log('\n[8] 节点级 url_validation（disabled / allowedHosts / allowedCidrs）');
+  {
+    // 默认仍然严格
+    let threw = false;
+    try { assertSafeRemoteUrl('http://10.0.0.5/x'); } catch { threw = true; }
+    check('默认拒绝私网', threw);
+
+    threw = false;
+    try { assertSafeRemoteUrl('http://10.0.0.5/x', { disabled: true }); } catch { threw = true; }
+    check('disabled 放行', !threw);
+
+    threw = false;
+    try { assertSafeRemoteUrl('http://10.0.0.5/x', { allowedCidrs: ['10.0.0.0/8'] }); } catch { threw = true; }
+    check('allowedCidrs 放行私网段', !threw);
+
+    threw = false;
+    try { assertSafeRemoteUrl('http://10.0.0.5/x', { allowedCidrs: ['10.1.0.0/16'] }); } catch { threw = true; }
+    check('不在白名单的私网仍拒绝', threw);
+
+    threw = false;
+    try { assertSafeRemoteUrl('http://nas.local/x', { allowedHosts: ['nas.local'] }); } catch { threw = true; }
+    check('allowedHosts 放行内部域名', !threw);
+
+    threw = false;
+    try { assertSafeRemoteUrl('http://10.0.0.5/x', { allowedCidrs: ['bad-cidr'] }); } catch { threw = true; }
+    check('坏 CIDR 忽略，不误放行', threw);
+
+    // 白名单不能绕开 credentials / 非 HTTP 协议
+    threw = false;
+    try { assertSafeRemoteUrl('file:///etc/passwd', { disabled: true }); } catch { threw = true; }
+    check('disabled 只跳过 SSRF 判定，不跳过协议校验', threw);
+  }
+
   console.log(
     `\n${failed === 0 ? '全部通过' : `${failed} 项不通过`}（${passed} 项通过，${failed} 项失败）`,
   );  process.exitCode = failed === 0 ? 0 : 1;

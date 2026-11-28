@@ -111,7 +111,7 @@ Cloudreve v4 的后端，用 TypeScript 照着重写，跑在 Cloudflare Workers
 
 文件管理（上传下载、移动复制、重命名、删除、回收站）、分享和直链、WebDAV（含 RFC 4918 写锁）、多存储策略、用户组和权限、管理后台、离线下载和压缩解压、支付和礼品卡、OIDC / QQ 登录、OAuth 授权、审计日志、文件加密、Windows 桌面客户端接入。
 
-**存储后端：** R2 / S3 / OSS / COS / OBS / KS3 / 七牛 / OneDrive / 又拍云，以及**节点存储**。
+**存储后端：** R2 / S3 / OSS / COS / OBS / KS3 / 七牛 / OneDrive / 又拍云，以及**节点存储**。S3 系（含七牛的 S3 兼容端点）支持浏览器直传和分片；又拍云没有 S3 兼容层，只能走 Worker 中转，不分片、不支持列举导入。各家的端点、区域、桶名要求见 [DEPLOY.md](DEPLOY.md#存储策略不配传不了文件)。
 
 **节点存储：** 把一台有磁盘的机器加成从节点（官方 Cloudreve 从机，或仓库里的 `agent/cloudreve-node-agent.mjs`），文件就落在它的本地磁盘上。Worker 没有硬盘，这是「本地文件系统存储」在云函数里的唯一形态。从节点还能接离线下载任务，没有 200MB 体积闸门，也不占 Worker 的 CPU 预算。
 

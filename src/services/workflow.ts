@@ -51,7 +51,7 @@ import {
 } from '../lib/tar';
 import { joinUnder, URI, validateName } from './uri';
 import { dispatchRemoteDownload, markDispatched } from './nodeTasks';
-import { assertSafeRemoteUrl, safeFetch, UnsafeRemoteUrlError } from '../lib/ssrf';
+import { assertSafeRemoteUrl, safeFetch, UnsafeRemoteUrlError, type SsrfOptions } from '../lib/ssrf';
 
 /**
  * 单个任务允许处理的字节上限。
@@ -231,6 +231,45 @@ export class WorkflowService {
   // -------------------------------------------------------------------------
 
   /**
+   * 取节点级 URL 校验配置（上游 `nodes.settings.url_validation`）。
+   *
+   * 后台「节点设置」里有 disabled / allowed_hosts / allowed_cidrs 三个输入框，
+   * 以前只存不读，等于骗人。这里在远程下载开始前读一次：取任一 active 节点
+   * 的配置（edge 在 Worker 内执行时不区分具体节点，节点配置是站点级的）。
+   * 读不到 / 解析失败就返回空对象，保持默认严格校验。
+   */
+  private async ssrfOptions(): Promise<SsrfOptions> {
+    try {
+      const rows = (await this.ctx.sql`
+        SELECT settings FROM nodes
+        WHERE deleted_at IS NULL AND status = 'active'
+          AND settings IS NOT NULL AND settings::jsonb ? 'url_validation'
+        LIMIT 1
+      `) as Array<{ settings: unknown }>;
+      const raw = rows[0]?.settings;
+      const parsed: unknown =
+        typeof raw === 'string' ? JSON.parse(raw) : raw;
+      const v = (parsed as { url_validation?: SsrfOptions } | null)?.url_validation;
+      if (!v || typeof v !== 'object') return {};
+      return {
+        disabled: v.disabled === true || v.disabled === ('true' as unknown as boolean),
+        allowedHosts: Array.isArray(v.allowedHosts)
+          ? v.allowedHosts.map(String)
+          : Array.isArray((v as unknown as { allowed_hosts?: unknown }).allowed_hosts)
+            ? ((v as unknown as { allowed_hosts: unknown[] }).allowed_hosts.map(String))
+            : [],
+        allowedCidrs: Array.isArray(v.allowedCidrs)
+          ? v.allowedCidrs.map(String)
+          : Array.isArray((v as unknown as { allowed_cidrs?: unknown }).allowed_cidrs)
+            ? ((v as unknown as { allowed_cidrs: unknown[] }).allowed_cidrs.map(String))
+            : [],
+      };
+    } catch {
+      return {};
+    }
+  }
+
+  /**
    * 把一个 HTTP(S) 地址的内容存到 `dst`。
    *
    * 对应上游 `explorer.DownloadWorkflowService` + `controllers.CreateRemoteDownload`。
@@ -244,9 +283,10 @@ export class WorkflowService {
     // 服务端替用户去抓 URL，必须挡住内网/回环/云元数据（SSRF）。
     // 这里用的是带 CVE-2026-79913 修复的版本：会先拆开 NAT64 / 6to4 /
     // Teredo / IPv4-compatible 这些「IPv4 藏在 IPv6 里」的封装再判断。
+    const ssrf = await this.ssrfOptions();
     let parsed: URL;
     try {
-      parsed = assertSafeRemoteUrl(args.url);
+      parsed = assertSafeRemoteUrl(args.url, ssrf);
     } catch (e) {
       if (e instanceof UnsafeRemoteUrlError) {
         // magner/torrent 之类不是「不安全」，单独给一条更贴切的文案
@@ -322,13 +362,13 @@ export class WorkflowService {
     try {
       // 先 HEAD 拿长度；拿不到就按流式未知长度处理（上传会话必须要一个确定长度，
       // 所以这里退化为「先取到内存上限内」——超过上限直接报太大）
-      const head = await safeFetch(safeUrl, { method: 'HEAD' }).catch(() => null);
+      const head = await safeFetch(safeUrl, { method: 'HEAD' }, ssrf).catch(() => null);
       let declared = Number(head?.headers.get('content-length') ?? 0);
       // HEAD 拿不到长度时（常见，尤其 CDN/对象存储不回 content-length）再用一次
       // Range 探测 GET 取总大小；仍拿不到就明确报错 —— Worker 上传需要明确大小，
       // 不能默默以 0 字节落地成空文件，也绝不能绕过 MAX_WORKFLOW_BYTES 上限拉取超大文件。
       if (!declared) {
-        const probe = await safeFetch(safeUrl, { method: 'GET', headers: { Range: 'bytes=0-0' } }).catch(() => null);
+        const probe = await safeFetch(safeUrl, { method: 'GET', headers: { Range: 'bytes=0-0' } }, ssrf).catch(() => null);
         const rangeTotal = probe?.headers.get('Content-Range')?.split('/')[1];
         declared = Number(rangeTotal ?? probe?.headers.get('content-length') ?? 0);
       }
@@ -345,7 +385,7 @@ export class WorkflowService {
         );
       }
 
-      const res = await safeFetch(safeUrl);
+      const res = await safeFetch(safeUrl, {}, ssrf);
       if (!res.ok || !res.body) {
         throw new AppError(CodeFeatureNotEnabled, `Failed to fetch remote file: HTTP ${res.status}`);
       }

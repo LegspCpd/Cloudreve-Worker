@@ -23,6 +23,7 @@
  *     （Range 透传），不经任何预签名。
  */
 import type { StoragePolicyRow } from '../db/types';
+import { RangeNotSatisfiable } from '../lib/errors';
 import {
   resolveChunkSize,
   type DriverCapabilities,
@@ -272,13 +273,17 @@ export class UpyunDriver implements StorageDriver {
     if (range) headers.range = range;
     const res = await this.fetchUpyun('GET', this.objectUrl(source), { headers, raw: true });
     if (res.status === 404) return null;
+    // 416 必须在 !res.ok 之前：否则抛普通 Error → /content 的 fail() 变成
+    // 「HTTP 200 + 业务 JSON」，播放器把 JSON 当媒体数据，拖动进度条后卡死。
+    if (res.status === 416) {
+      await res.body?.cancel().catch(() => {});
+      const cr = res.headers.get('content-range');
+      const total = cr ? Number(cr.split('/')[1]) : Number.NaN;
+      throw new RangeNotSatisfiable(Number.isFinite(total) ? total : 0);
+    }
     if (!res.ok) {
       await res.body?.cancel().catch(() => {});
       throw new Error(`Upyun GET failed (${res.status}) for ${source}`);
-    }
-    if (res.status === 416) {
-      await res.body?.cancel().catch(() => {});
-      return null;
     }
     let size = Number(res.headers.get('content-length') ?? 0);
     let contentRange: string | null = res.headers.get('content-range');
@@ -300,7 +305,11 @@ export class UpyunDriver implements StorageDriver {
     if (res.status === 404) return null;
     if (!res.ok) throw new Error(`Upyun HEAD failed (${res.status}) for ${source}`);
     await res.body?.cancel().catch(() => {});
-    return { size: Number(res.headers.get('content-length') ?? 0) };
+    // 又拍云 HEAD 的真实对象大小在 x-upyun-file-size；content-length 是响应体
+    // 长度（HEAD 为 0，有的线路给的是元信息文本长度），拿它当文件大小会得出 0。
+    const upyunSize = res.headers.get('x-upyun-file-size');
+    const size = upyunSize !== null ? Number(upyunSize) : Number(res.headers.get('content-length') ?? 0);
+    return { size: Number.isFinite(size) ? size : 0 };
   }
 
   async delete(sources: string[]): Promise<string[]> {
