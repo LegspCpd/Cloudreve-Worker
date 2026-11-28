@@ -1426,6 +1426,14 @@ export class FileSystemService {
         await this.ctx.entities.linkFile(created.id, e.id);
       }
       await this.ctx.files.updatePrimaryEntity(created.id, src.primary_entity);
+      // 复制复用同一实体，但全文索引是按 file_id 存的 —— 不补一条的话副本
+      // 永远搜不到（上游 fulltextindex.go:498-507 的 IndexToCopy）。
+      await new SearchService(this.ctx).copy({
+        srcFileId: src.id,
+        dstFileId: created.id,
+        dstOwnerId: ownerId,
+        dstEntityId: src.primary_entity,
+      });
     }
 
     if (src.type === FileType.Folder) {
