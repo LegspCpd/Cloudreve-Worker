@@ -93,7 +93,7 @@ import {
   MetadataSharedRedirect,
   MetadataUploadSessionID,
 } from '../lib/sysmeta';
-import { isShareInvalid } from './share-rules';
+import { isShareInvalid, shareAclAllows, type ShareAcl } from './share-rules';
 import { publish } from './events';
 import { RATE_LIMITS, hitRateLimit } from '../lib/rateLimit';
 import { stageMark } from '../lib/timings';
@@ -426,6 +426,21 @@ export class FileSystemService {
     return active.ownerId;
   }
 
+  /**
+   * 给上传服务用的公开闸门：返回可写分享的属主 id。
+   *
+   * 内部先解析一次父目录 —— `resolveShare` 是 `activeShare` 的唯一写入点，
+   * 不解析就直接问闸门永远拿到 null（可写分享恒 403）。
+   *
+   * 调用方**已经**解析过父目录时传 `parentResolved = true` 跳过这次解析：
+   * 解析要打一次库，边缘上每次往返都是几百毫秒。
+   */
+  async shareWriteOwner(uri: URI, parentResolved = false): Promise<number | null> {
+    if (uri.fsType !== FileSystemType.Share) return null;
+    if (!parentResolved) await this.resolve(uri.parent());
+    return this.assertShareWritable(uri);
+  }
+
   private async resolveShare(uri: URI): Promise<FileRow | null> {
     if (!uri.id) throw Err.shareNotFound();
     const shareId = this.ctx.codec.decodeShareID(uri.id);
@@ -441,6 +456,16 @@ export class FileSystemService {
 
     const viewer = this.ctx.user;
     const isOwner = viewer !== undefined && viewer.id === share.user_shares;
+
+    // 访问白名单：配了就只认名单里的用户 / 用户组。放在密码校验之前 ——
+    // 名单外的人连「有没有密码」都不该探到。
+    if (
+      !shareAclAllows(share.props?.acl as ShareAcl | undefined, viewer
+        ? { id: viewer.id, groupId: viewer.group.id }
+        : null, share.user_shares)
+    ) {
+      throw Err.shareNotFound();
+    }
 
     // 密码校验：所有者不受限（原版 share_navigator.go:130-132）。
     // 失败时记一次（按 分享+IP 计数）：分享密码没有其他防护，6 位纯数字几分钟

@@ -14,7 +14,13 @@ import { AppContext } from './context';
 import { logAudit } from './audit';
 import { FileSystemService, MetadataRestoreUri } from './fs';
 import { FileSystemType, URI } from './uri';
-import { isShareExpired, isShareInvalid } from './share-rules';
+import {
+  isShareExpired,
+  isShareInvalid,
+  normalizeShareAcl,
+  shareAclAllows,
+  type ShareAcl,
+} from './share-rules';
 import { hitRateLimit, RATE_LIMITS } from '../lib/rateLimit';
 import type { FileRow, GroupRow, ShareRow, UserRow } from '../db/types';
 import { FileType, GroupPermission } from '../lib/boolset';
@@ -49,6 +55,11 @@ export interface ShareCreateParams {
   disable_download?: boolean;
   /** 允许访客写入：上传 / 新建目录 / 删除 / 重命名（限分享子树内）。 */
   writable?: boolean;
+  /**
+   * 访问白名单：`{ users?: number[], groups?: number[] }`。
+   * 不填或两个数组都空 = 谁拿到链接都能看（默认行为）；填了就只认名单里的人。
+   */
+  acl?: unknown;
 }
 
 export interface ShareResponse {
@@ -164,6 +175,7 @@ export class ShareService {
         show_read_me: params.show_readme === true,
         disable_download: params.disable_download === true,
         writable: params.writable === true,
+        ...(normalizeShareAcl(params.acl) ? { acl: normalizeShareAcl(params.acl) } : {}),
       },
     });
 
@@ -231,6 +243,7 @@ export class ShareService {
         show_read_me: params.show_readme === true,
         disable_download: params.disable_download === true,
         writable: params.writable === true,
+        ...(normalizeShareAcl(params.acl) ? { acl: normalizeShareAcl(params.acl) } : {}),
       },
     });
 
@@ -264,6 +277,17 @@ export class ShareService {
 
     const requester = this.ctx.user;
     const isOwner = requester?.id === share.user_shares;
+
+    // 访问白名单：名单外的人按「分享不存在」处理，别泄露这条分享存在
+    if (
+      !shareAclAllows(
+        share.props?.acl as ShareAcl | undefined,
+        requester ? { id: requester.id, groupId: requester.group.id } : null,
+        share.user_shares,
+      )
+    ) {
+      throw new AppError(CodeNotFound, 'Share link expired');
+    }
 
     // 付费分享状态：免费分享不返回 purchased；付费分享下，属主视为已购买（无需付费），
     // 其余登录用户按购买记录判定，未登录视为未购买。

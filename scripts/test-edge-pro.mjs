@@ -1,0 +1,170 @@
+/**
+ * 「还原官方 Pro 功能」那批改动的回归测试。
+ *
+ * 能纯函数化的都真跑一遍（分享白名单、OAuth state 签名、WOPI 另存为文件名）；
+ * 必须挂在路由里的（可写分享上传、2FA 二次验证、元数据补扫）做接线断言，
+ * 防止有人删掉某一行而没被发现。
+ *
+ * 跑法：`npm run test:edge-pro`
+ */
+import { build } from 'esbuild';
+import { mkdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const cache = path.join(ROOT, 'node_modules', '.cache', 'edgepro');
+mkdirSync(cache, { recursive: true });
+
+let passed = 0;
+let failed = 0;
+function check(label, ok, detail = '') {
+  if (ok) {
+    passed += 1;
+    console.log(`  PASS  ${label}`);
+  } else {
+    failed += 1;
+    console.log(`  FAIL  ${label}${detail ? ` → ${detail}` : ''}`);
+  }
+}
+
+/** 把几个纯模块打成一个 ESM 包再 import —— 和 test-media 的做法一致。 */
+const entry = path.join(cache, 'entry.ts');
+const { writeFileSync } = await import('node:fs');
+writeFileSync(
+  entry,
+  [
+    `export * from ${JSON.stringify(path.join(ROOT, 'src/services/share-rules.ts').replaceAll('\\', '/'))};`,
+    `export * from ${JSON.stringify(path.join(ROOT, 'src/lib/oauthState.ts').replaceAll('\\', '/'))};`,
+    `export * from ${JSON.stringify(path.join(ROOT, 'src/services/wopi-relative.ts').replaceAll('\\', '/'))};`,
+  ].join('\n'),
+);
+const bundle = path.join(cache, 'bundle.mjs');
+await build({
+  entryPoints: [entry],
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  target: 'node20',
+  outfile: bundle,
+  logLevel: 'silent',
+});
+const { shareAclAllows, normalizeShareAcl, signOauthState, verifyOauthState, relativeTargetName } =
+  await import(`file://${bundle}?t=${Date.now()}`);
+
+// ---------------------------------------------------------------------------
+// [1] 分享访问白名单
+// ---------------------------------------------------------------------------
+console.log('分享白名单:');
+{
+  const acl = { users: [7, 9], groups: [3] };
+  check('没配白名单 = 公开', shareAclAllows(undefined, null, 1) === true);
+  check('空数组 = 公开', shareAclAllows({ users: [], groups: [] }, null, 1) === true);
+  check('匿名访客在白名单下被拒', shareAclAllows(acl, null, 1) === false);
+  check('名单内的用户放行', shareAclAllows(acl, { id: 7, groupId: 99 }, 1) === true);
+  check('名单内的组放行', shareAclAllows(acl, { id: 42, groupId: 3 }, 1) === true);
+  check('名单外的人被拒', shareAclAllows(acl, { id: 8, groupId: 4 }, 1) === false);
+  check('属主自己不受限', shareAclAllows(acl, { id: 1, groupId: 4 }, 1) === true);
+  check('属主匿名态也放行（id 相同）', shareAclAllows(acl, { id: 1 }, 1) === true);
+
+  check('规整：去重 + 丢弃非法值', JSON.stringify(normalizeShareAcl({ users: [1, 1, '2', 0, -3, 'x'], groups: [] })) === '{"users":[1,2],"groups":[]}');
+  check('规整：空名单返回 undefined', normalizeShareAcl({ users: [], groups: [] }) === undefined);
+  check('规整：非对象返回 undefined', normalizeShareAcl('abc') === undefined);
+  check('规整：两边都空但都是非法值 → undefined', normalizeShareAcl({ users: ['x'], groups: null }) === undefined);
+  const big = normalizeShareAcl({ users: Array.from({ length: 500 }, (_, i) => i + 1) });
+  check('规整：上限 200', big.users.length === 200, String(big.users.length));
+}
+
+// ---------------------------------------------------------------------------
+// [2] OAuth state 签名（防 CSRF）
+// ---------------------------------------------------------------------------
+console.log('OAuth state:');
+{
+  const secret = 'site-secret';
+  const now = 1_700_000_000_000;
+  const state = await signOauthState(secret, 12, 5, now);
+  check('格式是 id.ts.hmac', /^12\.\d{13}\.[0-9a-f]{64}$/.test(state), state);
+  check('能验回策略 ID', (await verifyOauthState(secret, state, 5, now)) === 12);
+  check('换个人提交验不过', (await verifyOauthState(secret, state, 6, now)) === null);
+  check('换密钥验不过', (await verifyOauthState('other', state, 5, now)) === null);
+  check('超过 15 分钟过期', (await verifyOauthState(secret, state, 5, now + 16 * 60 * 1000)) === null);
+  check('14 分钟内仍然有效', (await verifyOauthState(secret, state, 5, now + 14 * 60 * 1000)) === 12);
+
+  const tampered = state.slice(0, -1) + (state.endsWith('0') ? '1' : '0');
+  check('改签名验不过', (await verifyOauthState(secret, tampered, 5, now)) === null);
+  check('改策略 ID 验不过', (await verifyOauthState(secret, state.replace(/^12\./, '13.'), 5, now)) === null);
+  check('旧的裸策略 ID 不再被接受', (await verifyOauthState(secret, '12', 5, now)) === null);
+  check('垃圾串返回 null', (await verifyOauthState(secret, 'a.b.c', 5, now)) === null);
+  check('空串返回 null', (await verifyOauthState(secret, '', 5, now)) === null);
+}
+
+// ---------------------------------------------------------------------------
+// [3] WOPI 另存为的文件名
+// ---------------------------------------------------------------------------
+console.log('WOPI 另存为:');
+{
+  check('没建议名 → (copy)', relativeTargetName('a.docx', '') === 'a (copy).docx');
+  check('无扩展名的原名', relativeTargetName('readme', '') === 'readme (copy)');
+  check('只给扩展名 → 换后缀', relativeTargetName('a.docx', '.xlsx') === 'a.xlsx');
+  check('星号前缀被去掉', relativeTargetName('a.docx', '*b.docx') === 'b.docx');
+  check('星号 + 只给扩展名', relativeTargetName('a.docx', '*.pdf') === 'a.pdf');
+  check('完整名字直接用', relativeTargetName('a.docx', '报表 2024.docx') === '报表 2024.docx');
+  check('只有星号 → (copy)', relativeTargetName('a.docx', '*') === 'a (copy).docx');
+  check('点开头的怪名字不会被当扩展名', relativeTargetName('a.docx', '.hidden/x') === '.hidden/x');
+}
+
+// ---------------------------------------------------------------------------
+// [4] 接线断言
+// ---------------------------------------------------------------------------
+const read = (rel) => readFileSync(path.join(ROOT, rel), 'utf8');
+console.log('接线:');
+{
+  // --- 可写分享上传 ---
+  const upload = read('src/services/upload.ts');
+  check('上传会话区分分享来源', upload.includes('createShareSession'));
+  check('分享会话以属主身份执行', /this\.ctx\.withUser\(owner\)/.test(upload));
+  check('分片写入跳过 uid 校验（viaShare）', /!session\.viaShare && session\.uid !== this\.ctx\.requireUser\(\)\.id/.test(upload));
+  check('会话结构里有 viaShare 标记', read('src/storage/types.ts').includes('viaShare?: boolean'));
+  const fsSrc = read('src/services/fs.ts');
+  check('导航器提供 shareWriteOwner', /async shareWriteOwner\(uri: URI/.test(fsSrc));
+  check('白名单闸门在密码校验之前', fsSrc.indexOf('shareAclAllows(') > 0 && fsSrc.indexOf('shareAclAllows(') < fsSrc.indexOf('share.password && !isOwner'));
+
+  // --- WOPI 另存为 ---
+  const fileSrc = read('src/routes/file.ts');
+  check('PUT_RELATIVE 被分发', /PUT_RELATIVE/.test(fileSrc) && /wopiPutRelative/.test(fileSrc));
+  check('重名回 409 + X-WOPI-Result', /FileAlreadyExists/.test(fileSrc));
+  check('另存为给出了新会话地址', /access_token=\$\{encodeURIComponent\(token\)\}/.test(fileSrc));
+
+  // --- 视频封面 ---
+  check('封面脚本按开关注入', read('src/services/edge-runtime.ts').includes("thumb_video_cover_enabled"));
+
+  // --- 元数据补扫 ---
+  const admin = read('src/routes/admin.ts');
+  check('管理端有补扫接口', /post\('\/media\/backfill'/.test(admin));
+  check('三个开关全关时直接报错', /All media_meta_\* switches are off/.test(admin));
+  const backfill = read('src/services/media/backfill.ts');
+  check('补扫只挑没抽过的文件', backfill.includes('NOT EXISTS (SELECT 1 FROM metadata'));
+  check('补扫单批上限 200', /Math\.min\(Math\.max\(Number\(opts\.limit \?\? 20\) \|\| 20, 1\), 200\)/.test(backfill));
+  check('补扫返回 remaining', backfill.includes('remaining: Number(left[0]?.n ?? 0)'));
+
+  // --- 2FA 二次验证 ---
+  const user = read('src/services/user.ts');
+  check('UserService 有 assertReauth', /async assertReauth\(code: string \| undefined\)/.test(user));
+  check('改密码前要验码', /await this\.assertReauth\(patch\.two_fa_code\)/.test(user));
+  check('销号前要验码', read('src/routes/user.ts').includes("assertReauth(c.req.query('two_fa_code'))"));
+  check('开关进了默认设置', /reauth_2fa:\s*'0'/.test(read('src/settings/defaults.ts')));
+
+  // --- OAuth state ---
+  check('发起授权时签名', /signOauthState/.test(admin));
+  check('回调时验签', /verifyOauthState\(/.test(admin));
+  check('OneDrive 的 state 不再是裸 ID', !read('src/storage/onedrive.ts').includes('String(this.policy.id)'));
+
+  // --- 分享白名单 ---
+  const share = read('src/services/share.ts');
+  check('创建分享接收 acl', /acl\?: unknown/.test(share));
+  check('创建与编辑都写入 props.acl', (share.match(/normalizeShareAcl\(params\.acl\)/g) || []).length >= 4);
+  check('分享详情拒绝名单外的人', /shareAclAllows\(/.test(share));
+}
+
+console.log(`\n${passed} passed, ${failed} failed`);
+if (failed) process.exit(1);

@@ -39,6 +39,7 @@ import { FileSystemService } from '../services/fs';
 import { parseFileViewers } from '../settings/fileViewers';
 import { SearchService } from '../services/search';
 import { hookMediaMeta } from '../services/media/indexer';
+import { relativeTargetName } from '../services/wopi-relative';
 import { extractCover } from '../services/media/cover';
 import { UploadService } from '../services/upload';
 import { DownloadService } from '../services/download';
@@ -57,7 +58,7 @@ import {
 } from '../lib/archive';
 import { createZipStream } from '../lib/zip';
 import { drain, nameDecoder } from '../services/workflow';
-import { URI } from '../services/uri';
+import { URI, validateName } from '../services/uri';
 import { FileType } from '../lib/boolset';
 import {
   AppError,
@@ -503,6 +504,122 @@ fileRoutes.get('/thumbcover/:id/:name', async (c) => {
     headers.set('X-Content-Type-Options', 'nosniff');
     const body = new Uint8Array(cover.bytes);
     const res = new Response(body.buffer as ArrayBuffer, { status: 200, headers });
+    edgeCachePut(ctx.waitUntil, u.origin, cacheKey, res.clone(), 86400);
+    return res;
+  } catch (e) {
+    return fail(c, e);
+  }
+});
+
+/**
+ * 视频封面收录（POST）。由前端注入的脚本在播放器出第一帧时截一张图回传。
+ *
+ * Workers 里没有 ffmpeg、也没有 H.264 解码器，服务端截帧做不到；但播放器
+ * 本身已经把视频解出来了 —— 让浏览器把那一帧画到 canvas 上再传回来，
+ * 就得到真正的「首帧缩略图」，之后的列表页直接用它。
+ *
+ * 请求体 `{ uri: "cloudreve://my/a.mp4", data: "data:image/jpeg;base64,..." }`
+ * （也接受 `entity: <entityHash>`，两者的来源场景不同：页面脚本手上只有
+ * URI，别的地方可能只有实体哈希）。只认文件属主（管理员也行），封面存在
+ * metadata 的 `thumb:cover`。
+ */
+fileRoutes.post('/videocover', async (c) => {
+  const ctx = ctxOf(c);
+  if (!guard(c)) return fail(c, Err.loginRequired());
+  const body = (await c.req.json().catch(() => ({}))) as {
+    uri?: string;
+    entity?: string;
+    data?: string;
+  };
+  if ((!body.uri && !body.entity) || !body.data) {
+    return fail(c, Err.param('uri or entity is required'));
+  }
+
+  const m = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=\s]+)$/.exec(body.data);
+  if (!m) return fail(c, Err.param('data must be an image data URL'));
+  const mime = `image/${m[1]}`;
+  let bytes: Uint8Array;
+  try {
+    const bin = atob(m[2]!.replace(/\s+/g, ''));
+    bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+  } catch {
+    return fail(c, Err.param('data is not valid base64'));
+  }
+  // 一张 640x360 的 JPEG 通常 < 40KB；给到 256KB 已经够宽容
+  if (bytes.byteLength > 256 * 1024) return fail(c, Err.param('cover image is too large'));
+
+  let fileId: number;
+  let ownerId: number;
+  if (body.uri) {
+    // URI 走导航器解析，顺带把权限判掉（别人的 URI 根本解析不出来）
+    let row: FileRow | null = null;
+    try {
+      row = await new FileSystemService(ctx).resolve(URI.parse(body.uri));
+    } catch {
+      row = null;
+    }
+    if (!row || row.type !== FileType.File) return fail(c, Err.fileNotFound());
+    fileId = row.id;
+    ownerId = row.owner_id;
+  } else {
+    const entityId = ctx.codec.decodeEntityID(body.entity!);
+    if (entityId === null) return fail(c, Err.fileNotFound());
+    const found = (await ctx.sql`
+      SELECT id, owner_id FROM files WHERE primary_entity = ${entityId} LIMIT 1
+    `) as unknown as Array<{ id: number; owner_id: number }>;
+    if (!found[0]) return fail(c, Err.fileNotFound());
+    fileId = found[0].id;
+    ownerId = found[0].owner_id;
+  }
+  if (ownerId !== ctx.requireUser().id && !ctx.isAdmin) return fail(c, Err.noPermission());
+
+  await ctx.metadata.upsert(fileId, 'thumb:cover', `data:${mime};base64,${m[2]!.replace(/\s+/g, '')}`, true);
+  // 缩略图是按需现算的（`DownloadService.thumb`），不进列表缓存；这里不用
+  // bumpAuthEpoch —— 播一个视频就让整页列表缓存失效不值当。
+  return ok(c);
+});
+
+/**
+ * 视频封面成像端点（GET）。签名规则与音乐封面一致（签名覆盖 pathname），
+ * 命中边缘缓存后不再回源读库。
+ */
+fileRoutes.get('/videocover/:id/:name', async (c) => {
+  const ctx = ctxOf(c);
+  const entityHash = c.req.param('id') ?? '';
+  const sign = c.req.query('sign');
+  if (!sign) return fail(c, Err.param('missing sign'));
+  try {
+    await ctx.signer.check(new URL(c.req.url).pathname, sign);
+  } catch {
+    return fail(c, Err.noPermission());
+  }
+
+  const entityId = ctx.codec.decodeEntityID(entityHash);
+  if (entityId === null) return fail(c, Err.fileNotFound());
+  const u = new URL(c.req.url);
+  const cacheKey = `/__edge_cache__/videocover/${entityHash}`;
+  const hit = await edgeCacheMatch(u.origin, cacheKey);
+  if (hit) return hit;
+
+  try {
+    const rows = (await ctx.sql`
+      SELECT id FROM files WHERE primary_entity = ${entityId} LIMIT 1
+    `) as unknown as Array<{ id: number }>;
+    if (!rows[0]) return fail(c, Err.fileNotFound());
+    const meta = await ctx.metadata.listByFile(rows[0].id, false);
+    const cover = meta.find((mm) => mm.name === 'thumb:cover')?.value;
+    if (!cover) return fail(c, Err.fileNotFound());
+    const mm = /^data:([^;]+);base64,(.*)$/.exec(cover);
+    if (!mm) return fail(c, Err.fileNotFound());
+    const bin = atob(mm[2]!);
+    const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+
+    const headers = new Headers();
+    headers.set('Content-Type', mm[1]!);
+    headers.set('Content-Length', String(bytes.byteLength));
+    headers.set('Cache-Control', 'public, max-age=86400');
+    headers.set('X-Content-Type-Options', 'nosniff');
+    const res = new Response(bytes.buffer as ArrayBuffer, { status: 200, headers });
     edgeCachePut(ctx.waitUntil, u.origin, cacheKey, res.clone(), 86400);
     return res;
   } catch (e) {
@@ -1644,6 +1761,12 @@ fileRoutes.post('/wopi/:id/contents', async (c) => {
   if (!found) return c.text('invalid access token', 401);
   const { session, file } = found;
   if (file.owner_id !== session.uid) return c.text('not allowed', 403);
+
+  // WOPI 的「另存为」也打在这个端点上，靠 X-WOPI-Override 区分。
+  if ((c.req.header('X-WOPI-Override') ?? '').toUpperCase() === 'PUT_RELATIVE') {
+    return wopiPutRelative(c, ctx, session, file);
+  }
+
   if (!file.primary_entity) return c.text('file has no entity', 404);
 
   // 上游 service/explorer/viewer.go:170-199：保存时确认 X-WOPI-Lock 与当前锁
@@ -1743,6 +1866,101 @@ fileRoutes.post('/wopi/:id', async (c) => {
       });
   }
 });
+
+/**
+ * WOPI PutRelativeFile —— Office 里的「另存为 / 保存副本」。
+ *
+ * 请求体是新文件的完整内容，`X-WPI-SuggestedTarget`（实际头名
+ * `X-WOPI-SuggestedTarget`）给建议文件名，两种形态：
+ *   - `.docx`       只给扩展名 → 原文件名换扩展名
+ *   - `副本.docx`   直接当新文件名
+ * 前缀 `*` 表示「允许换扩展名」，按字面理解即可，星号去掉就行。
+ *
+ * 落点是原文件的同一目录、同一属主，走正规的「建行 + 覆盖写」链路，
+ * 容量与策略约束和手动上传完全一致。
+ */
+async function wopiPutRelative(
+  c: AppRequest,
+  ctx: AppContext,
+  session: WopiSessionCache,
+  file: FileRow,
+) {
+  const length = Number(c.req.header('Content-Length') ?? 0);
+  if (!Number.isFinite(length) || length <= 0) return c.text('content-length is required', 400);
+  if (!c.req.raw.body) return c.text('missing body', 400);
+
+  const suggested = (c.req.header('X-WOPI-SuggestedTarget') ?? '').trim();
+  const newName = relativeTargetName(file.name, suggested);
+  const nameError = validateName(newName);
+  if (nameError) return c.text(nameError, 400);
+
+  const owner = await ctx.users.byIdWithGroup(session.uid);
+  if (!owner) return c.text('owner not found', 404);
+  const ownerCtx = new AppContextClass(ctx.env, ctx.settings, ctx.codec, ctx.jwt, owner);
+  const fsOwner = new FileSystemService(ownerCtx);
+
+  const srcUri = URI.parse(session.fileUri);
+  const dirPath = srcUri.parent().path.replace(/\/+$/, '');
+  const newUri = new URI(
+    srcUri.fsType,
+    srcUri.id,
+    srcUri.password,
+    `${dirPath}/${encodeURIComponent(newName)}`,
+    new URLSearchParams(),
+  );
+
+  try {
+    // 已存在同名文件：按 WOPI 约定回 409，让编辑器提示用户改名
+    // （静默覆盖别人已有的文件是最糟糕的选择）。
+    const existing = await ownerCtx.files.resolvePath(owner.id, [...srcUri.parent().elements, newName]);
+    if (existing) {
+      return new Response('target file already exists', {
+        status: 409,
+        headers: { 'X-WOPI-Result': 'FileAlreadyExists' },
+      });
+    }
+
+    await fsOwner.create(newUri, 'file', {});
+    await new UploadService(ownerCtx, fsOwner).overwriteContent(
+      newUri,
+      c.req.raw.body,
+      length,
+      'application/octet-stream',
+      { ignoreMaxEdit: true },
+    );
+
+    const created = await ownerCtx.files.resolvePath(owner.id, [...srcUri.parent().elements, newName]);
+    if (!created) return c.text('failed to create file', 500);
+
+    // 给新文件签发一条 WOPI 会话：编辑器拿返回的 Url 继续读写这份副本
+    const sessionId = crypto.randomUUID();
+    const token = `${sessionId}.${crypto.randomUUID()}${crypto.randomUUID()}`.replace(/-/g, '');
+    const nextSession: WopiSessionCache = {
+      uid: session.uid,
+      fileId: created.id,
+      fileUri: newUri.toString(),
+      viewerId: session.viewerId,
+      action: session.action,
+      token,
+    };
+    await kvFor(ctx.env, 'upload').put(
+      WOPI_SESSION_PREFIX + sessionId,
+      JSON.stringify(nextSession),
+      { expirationTtl: WOPI_SESSION_TTL },
+    );
+
+    const base = ctx.settings.siteUrl.replace(/\/+$/, '');
+    return new Response(
+      JSON.stringify({
+        Name: newName,
+        Url: `${base}/api/v4/file/wopi/${ctx.codec.encodeFileID(created.id)}?access_token=${encodeURIComponent(token)}`,
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  } catch (e) {
+    return c.text(e instanceof AppError ? e.msg : (e as Error).message || 'failed to save as', 500);
+  }
+}
 
 /**
  * 流式打包下载。

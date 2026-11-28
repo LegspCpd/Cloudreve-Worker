@@ -339,7 +339,17 @@ export class AppContext {
 
   /** 用户容量上限；返回 null 表示不限量。含购买容量包（未过期部分）。 */
   get maxStorage(): number | null {
-    const user = this.requireUser();
+    return this.maxStorageFor(this.requireUser());
+  }
+
+  /**
+   * 指定用户的容量上限。
+   *
+   * 拆出来是因为收尾回调、分享上传这些路径上「上传者」和「文件归属人」不是
+   * 同一个人：可写分享里访客上传的文件记在属主名下，配额也得按属主算，
+   * 否则会拿访客（甚至匿名）的上限去卡属主的空间。
+   */
+  maxStorageFor(user: UserWithGroup): number | null {
     const base =
       user.group.max_storage === null || user.group.max_storage === undefined
         ? null

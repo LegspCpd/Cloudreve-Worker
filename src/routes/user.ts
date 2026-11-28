@@ -293,6 +293,8 @@ userRoutes.delete('/authn', async (c) => {
   if (!credentialId) return fail(c, Err.param('id is required'));
   const service = new PasskeyService(ctx, c.env, ctx.codec);
   try {
+    // 删通行密钥 = 削弱账号安全，站点开了二次验证时要验码
+    await new UserService(ctx).assertReauth(c.req.query('two_fa_code'));
     await service.remove(ctx.user, credentialId);
     return ok(c);
   } catch (e) {

@@ -244,6 +244,16 @@ MT管理器、Alist / OpenList、rclone、Cyberduck 都验证过，账号密码�
 
 网页端上传由浏览器加密，WebDAV 上传由服务端加密，两条都会落成密文。服务端自己生成的写入——压缩到网盘、离线下载落盘、从节点存储——目前不加密。
 
+### 视频封面和媒体信息
+
+文件上传完，后端读它的头和尾，把时长、分辨率、ID3 标签、EXIF 写进 `metadata`；文件信息面板、音频内嵌封面都靠这份数据。纯 JS 解析，不用装 ffmpeg。
+
+| 事 | 怎么做 |
+|---|---|
+| 视频封面 | 播放时页面自己截一帧传回来，存成 `thumb:cover`，之后列表直接显示。跨域直链播放、且桶没配 CORS 的视频拿不到（canvas 被污染），走中转或节点存储的没问题 |
+| 老文件没有元数据 | `POST /api/v4/admin/media/backfill`，一次 200 个，返回里的 `remaining` 是还剩多少，调到 0 就补完 |
+| 关掉 | 后台设置 `thumb_video_cover_enabled=0` 不再注入截图脚本；`media_meta_ffprobe` / `media_meta_music` / `media_meta_exif` 控制上传时的解析 |
+
 ## 7. 多 KV
 
 单 KV 并发一高会撞写入限速。`KV_COUNT` 设成 2 到 5 之后按角色分开：

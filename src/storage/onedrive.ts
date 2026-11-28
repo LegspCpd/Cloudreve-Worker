@@ -296,13 +296,19 @@ export class OneDriveDriver implements StorageDriver {
   }
 
   /** 生成授权 URL（后台配置策略时用）。 */
-  authorizeUrl(scopes: string[]): string {
+  /**
+   * 授权页地址。
+   *
+   * `state` 由调用方传入（签名过的 `signOauthState`），不再裸放策略 ID ——
+   * 裸 ID 可被拿来构造 CSRF 回调，把管理员的策略绑到攻击者账号上。
+   */
+  authorizeUrl(scopes: string[], state: string): string {
     const url = new URL(this.oauth.authorize);
     url.searchParams.set('client_id', this.policy.bucket_name ?? '');
     url.searchParams.set('scope', scopes.join(' '));
     url.searchParams.set('response_type', 'code');
     url.searchParams.set('redirect_uri', this.settings.od_redirect ?? '');
-    url.searchParams.set('state', String(this.policy.id));
+    url.searchParams.set('state', state);
     return url.toString();
   }
 

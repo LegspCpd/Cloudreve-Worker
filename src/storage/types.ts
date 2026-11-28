@@ -48,6 +48,14 @@ export interface UploadSession {
   /** 创建会话时目标文件是否已存在（决定收尾时是新建还是新版本） */
   newFileCreated: boolean;
   mimeType: string;
+  /**
+   * 会话是从「可写分享」里发起的。
+   *
+   * 这种会话的 `uid` 是**分享属主**（文件要落在属主配额和属主目录下），
+   * 但写分片、取消会话的是访客 —— 所以那些方法里的
+   * `session.uid === 当前用户` 校验对它不成立，改成认会话 ID + 回调密钥。
+   */
+  viaShare?: boolean;
 }
 
 /** 返回给客户端的上传凭证。字段名与原版 `fs.UploadCredential` 一致。 */
