@@ -157,6 +157,8 @@ userRoutes.get('/avatar/:id', async (c) => {
 userRoutes.get('/setting', async (c) => {
   const ctx = ctxOf(c);
   if (!ctx.user) return fail(c, Err.loginRequired());
+  // 上游 routers/router.go:1279-1286：setting 组整体要 UserInfo.Read
+  if (!ctx.hasScopes(['UserInfo.Read'])) return fail(c, Err.scopeInsufficient('UserInfo.Read'));
   const settings = ctx.user.settings ?? {};
   return ok(c, {
       version_retention_enabled: settings.version_retention === true,
@@ -196,6 +198,8 @@ userRoutes.get('/setting/policies', async (c) => {
 userRoutes.patch('/setting', async (c) => {
   const ctx = ctxOf(c);
   if (!ctx.user) return fail(c, Err.loginRequired());
+  // 上游 routers/router.go:1286：改用户设置（含改密码/2FA）要 UserInfo.Write
+  if (!ctx.hasScopes(['UserInfo.Write'])) return fail(c, Err.scopeInsufficient('UserInfo.Write'));
   const body = (await readJsonLimited(c.req.raw, USER_BODY_LIMIT)) as Record<string, unknown>;
   try {
     const res = await new UserService(ctx).updateSettings({
@@ -247,6 +251,10 @@ userRoutes.get('/setting/2fa', async (c) => {
 userRoutes.put('/authn', async (c) => {
   const ctx = ctxOf(c);
   if (!ctx.user) return fail(c, Err.loginRequired());
+  // 上游 routers/router.go:1261：WebAuthn 注册/删除要 UserSecurityInfo.Write
+  if (!ctx.hasScopes(['UserSecurityInfo.Write'])) {
+    return fail(c, Err.scopeInsufficient('UserSecurityInfo.Write'));
+  }
   const service = new PasskeyService(ctx, c.env, ctx.codec);
   try {
     return ok(c, await service.prepareRegister(ctx.user));
@@ -258,6 +266,10 @@ userRoutes.put('/authn', async (c) => {
 userRoutes.post('/authn', async (c) => {
   const ctx = ctxOf(c);
   if (!ctx.user) return fail(c, Err.loginRequired());
+  // 上游 routers/router.go:1261：WebAuthn 注册/删除要 UserSecurityInfo.Write
+  if (!ctx.hasScopes(['UserSecurityInfo.Write'])) {
+    return fail(c, Err.scopeInsufficient('UserSecurityInfo.Write'));
+  }
   const body = (await readJsonLimited(c.req.raw, USER_BODY_LIMIT)) as { response?: string; name?: string };
   if (!body.response || !body.name) {
     return fail(c, Err.param('response and name are required'));
@@ -273,6 +285,10 @@ userRoutes.post('/authn', async (c) => {
 userRoutes.delete('/authn', async (c) => {
   const ctx = ctxOf(c);
   if (!ctx.user) return fail(c, Err.loginRequired());
+  // 上游 routers/router.go:1261：WebAuthn 注册/删除要 UserSecurityInfo.Write
+  if (!ctx.hasScopes(['UserSecurityInfo.Write'])) {
+    return fail(c, Err.scopeInsufficient('UserSecurityInfo.Write'));
+  }
   const credentialId = c.req.query('id');
   if (!credentialId) return fail(c, Err.param('id is required'));
   const service = new PasskeyService(ctx, c.env, ctx.codec);
@@ -288,6 +304,8 @@ userRoutes.delete('/authn', async (c) => {
 userRoutes.put('/setting/avatar', async (c) => {
   const ctx = ctxOf(c);
   if (!ctx.user) return fail(c, Err.loginRequired());
+  // 上游 routers/router.go:1286：改用户设置（含改密码/2FA）要 UserInfo.Write
+  if (!ctx.hasScopes(['UserInfo.Write'])) return fail(c, Err.scopeInsufficient('UserInfo.Write'));
   const contentType = c.req.header('Content-Type') ?? 'application/octet-stream';
   if (!contentType.startsWith('image/')) {
     return fail(c, Err.param('Avatar must be an image'));

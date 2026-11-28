@@ -33,8 +33,11 @@ callbackRoutes.post('/onedrive/:sessionID/:key', handleCallback);
  * driver ∈ s3/oss/cos/obs/qiniu/ks3。客户端已自行用 completeURL 完成
  * CompleteMultipartUpload，这里只负责实体转正 + 容量记账。
  */
-for (const driver of ['s3', 'oss', 'cos', 'obs', 'qiniu', 'ks3'] as const) {
+for (const driver of ['s3', 'oss', 'cos', 'obs', 'qiniu', 'ks3', 'upyun', 'remote'] as const) {
   callbackRoutes.get(`/${driver}/:sessionID/:key`, handleCallback);
+  // 又拍云与远程策略的上游回调是 POST（routers/router.go:482-497），两种
+  // 方法都收，前端用哪种都不会 40019。鉴权仍靠 sessionID + key 这对随机值。
+  callbackRoutes.post(`/${driver}/:sessionID/:key`, handleCallback);
 }
 
 async function handleCallback(c: AppRequest) {

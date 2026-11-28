@@ -34,6 +34,11 @@ export class HashIDCodec {
   private readonly hashids: Hashids;
 
   constructor(salt: string) {
+    // 空盐 = 无盐混淆：任何人都能离线枚举出 [id, type]，再伪造任意 hashid
+    // （JWT 的 sub、分享 ID、文件 ID 全在内）。appContext 里检测到空盐会
+    // waitUntil 异步补随机值，但**本次请求不能继续用空盐**，必须当场失败。
+    // 同理 secret_key 空也在 settings provider 里直接抛错。
+    if (!salt) throw new Error('hash_id_salt must not be empty');
     this.hashids = new Hashids(salt);
   }
 

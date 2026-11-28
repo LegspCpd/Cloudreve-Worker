@@ -70,7 +70,7 @@ import {
 } from '../lib/errors';
 import { attachmentDisposition, safeContentType } from '../lib/disposition';
 import { checkEmojiPatch } from '../lib/emojiPresets';
-import { acquireLock, readLock, releaseLock } from '../lib/atomicLock';
+import { acquireLock, forceReleaseLocks, readLock, releaseLock } from '../lib/atomicLock';
 import { throttleStream } from '../lib/throttle';
 import { sseClientId } from '../lib/sse';
 
@@ -724,8 +724,26 @@ fileRoutes.delete('/trash', async (c) => {
   }
 });
 
-/** 强制解锁（边缘版没有文件锁，直接成功） */
-fileRoutes.delete('/lock', async (c) => ok(c));
+/**
+ * 强制解锁（上游 UnlockFileService）。管理端传 tokens[]，不检查持有者直接删。
+ * edge 的锁在 key_values 里（DAV + WOPI 两套），之前这里是空操作，按钮点了没效果。
+ */
+fileRoutes.delete('/lock', async (c) => {
+  const ctx = ctxOf(c);
+  if (!ctx.user) return fail(c, Err.loginRequired());
+  if (!ctx.hasScopes(['Files.Write'])) return fail(c, Err.scopeInsufficient('Files.Write'));
+  const body = (await c.req.json().catch(() => ({}))) as { tokens?: unknown };
+  const tokens = Array.isArray(body.tokens)
+    ? body.tokens.map(String).filter(Boolean)
+    : [];
+  if (tokens.length === 0) return fail(c, Err.param('tokens are required'));
+  try {
+    for (const token of tokens) await forceReleaseLocks(ctx.sql, token);
+    return ok(c);
+  } catch (e) {
+    return fail(c, e);
+  }
+});
 
 // ---------------------------------------------------------------------------
 // 元数据与视图
@@ -1430,6 +1448,9 @@ function buildWopiSrc(template: string, fileSrc: string): string {
 const viewerSessionHandler = async (c: AppRequest) => {
   const ctx = ctxOf(c);
   if (!guard(c)) return fail(c, Err.loginRequired());
+  // 上游 routers/router.go:755-759 是 `file.PUT("viewerSession", RequiredScopes(FilesWrite))`。
+  // 这里 POST 被归进「语义读」白名单，但建会话是编辑的入口，只读 token 不能建。
+  if (!ctx.hasScopes(['Files.Write'])) return fail(c, Err.scopeInsufficient('Files.Write'));
 
   const body = (await c.req.json().catch(() => ({}))) as {
     uri?: string;
@@ -1624,6 +1645,23 @@ fileRoutes.post('/wopi/:id/contents', async (c) => {
   const { session, file } = found;
   if (file.owner_id !== session.uid) return c.text('not allowed', 403);
   if (!file.primary_entity) return c.text('file has no entity', 404);
+
+  // 上游 service/explorer/viewer.go:170-199：保存时确认 X-WOPI-Lock 与当前锁
+  // 一致，否则 409 并把持有者回给客户端。原来我们的 LOCK/UNLOCK 存了锁却不
+  // 校验，锁形同虚设（两个编辑器能同时覆盖）。
+  const submittedLock = c.req.header('X-WOPI-Lock') ?? '';
+  if (submittedLock) {
+    const held = await readLock(ctx.sql, `wopi_lock:${file.id}`);
+    if (held && held !== submittedLock) {
+      return new Response(null, {
+        status: 409,
+        headers: {
+          'X-WOPI-Lock': held,
+          'X-WOPI-LockFailureReason': 'File is locked by another session',
+        },
+      });
+    }
+  }
 
   const length = Number(c.req.header('Content-Length') ?? 0);
   if (!Number.isFinite(length) || length <= 0) {

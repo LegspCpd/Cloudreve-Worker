@@ -135,7 +135,11 @@ const USER_MANIFEST = {
 {
   const html = readFileSync(path.join(ROOT, 'dist/index.html'), 'utf8');
   const tag = `<script>${script}</script>`;
-  const injected = html.replace('</head>', `  ${tag}\n  </head>`);
+  // 预构建包的 index.html 已经烘焙过注入脚本，patchIndexHtml 检测到标记就
+  // 整段替换、不会再插一份。测试要模拟同样的幂等行为，否则必然数出两份。
+  const injected = html.includes('__edge_site_icons')
+    ? html
+    : html.replace('</head>', `  ${tag}\n  </head>`);
   check('脚本注入后 </head> 前有一份', (injected.match(/__edge_site_icons/g) || []).length === 1);
   check('注入的脚本能被 JS 解析', (() => { try { new Function(script); return true; } catch { return false; } })());
 }

@@ -71,6 +71,24 @@ export async function acquireLock(sql: Sql, key: string, token: string): Promise
 }
 
 /**
+ * 强制解锁：不检查持有者，按 token 删除 DAV / WOPI 锁。
+ *
+ * 对应上游 `service/explorer/file.go:603-615` 的 UnlockFileService —— 管理端
+ * 「强制解锁」按钮传 tokens[]，锁住文件的人无法自己释放时才用。
+ */
+export async function forceReleaseLocks(sql: Sql, token: string): Promise<void> {
+  if (!token) return;
+  await ensureTable(sql);
+  // DAV 锁的 key 就是 dav_lock:<token>；WOPI 锁的 key 是 wopi_lock:<fileId>，
+  // value 才是 token，所以按前缀 + value 匹配。
+  await sql`
+    DELETE FROM key_values
+    WHERE key = ${`dav_lock:${token}`}
+       OR (key LIKE 'wopi_lock:%' AND value = ${token})
+  `;
+}
+
+/**
  * 释放锁。仅当锁是自己的时候删成功；无锁也返回 true（对齐原来「无锁时
  * delete 成功」的行为），返回 false 表示别人持有。
  */
