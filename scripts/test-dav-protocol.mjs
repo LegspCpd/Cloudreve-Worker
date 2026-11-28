@@ -62,6 +62,7 @@ try {
     '../services/context': path.join(ROOT, 'scripts/fixtures/dav-ctx.ts'),
     '../services/audit': path.join(ROOT, 'scripts/fixtures/dav-audit.ts'),
     '../lib/kvRouter': path.join(ROOT, 'scripts/fixtures/dav-kv.ts'),
+    '../lib/davLocks': path.join(ROOT, 'scripts/fixtures/dav-locks.ts'),
     '../middleware/app': path.join(ROOT, 'scripts/fixtures/dav-ctx.ts'),
   };
   await build({
@@ -93,7 +94,7 @@ try {
   process.exit(1);
 }
 
-const { davRoutes, FakeAppContext, resetStore, resetKv, seedFile, seedFolder, contentOf, allPaths } =
+const { davRoutes, FakeAppContext, resetStore, resetKv, resetDavLocks, seedFile, seedFolder, contentOf, allPaths } =
   bundle;
 
 /** 每次重置后装配一个 app；opts 用来切「账号无效 / 无 WebDAV 权限」。 */
@@ -120,6 +121,7 @@ try {
   console.log('\n[1] OPTIONS / 认证');
   resetStore();
   resetKv();
+  resetDavLocks();
   let app = makeApp();
 
   {
@@ -202,6 +204,7 @@ try {
   console.log('\n[2] PROPFIND');
   resetStore();
   resetKv();
+  resetDavLocks();
   app = makeApp();
   seedFolder('/docs');
   seedFile('/readme.txt', 'hello');
@@ -379,6 +382,7 @@ try {
   console.log('\n[7] LOCK / UNLOCK / 423');
   resetStore();
   resetKv();
+  resetDavLocks();
   app = makeApp();
   seedFile('/locked.txt', 'v1');
 
@@ -438,6 +442,7 @@ try {
   console.log('\n[8] 路径穿越');
   resetStore();
   resetKv();
+  resetDavLocks();
   {
     // 账号根限定在 /scoped，任何跑出去的路径都必须拒绝
     const scoped = new Hono();

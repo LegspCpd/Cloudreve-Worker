@@ -32,6 +32,7 @@ import { getStorageDriver, isPolicyTypeSupported } from '../storage';
 import { isLoadBalancePolicy, pickSlavePolicy } from '../storage/loadBalance';
 import { normalizePolicy } from '../db/repo';
 import { coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
+import { beginLocalRefill } from '../lib/cacheFence';
 import type { StorageDriver } from '../storage/types';
 
 /**
@@ -259,6 +260,8 @@ export class AppContext {
     // 见函数尾部的写入点：300s colo 缓存，命中零往返。
     const cached = await coloCacheGetJson<Record<string, unknown>[]>(`grouppol:${u.group_users}`, 300);
     if (cached) return cached.map((r) => normalizePolicy(r));
+    // 回填栅栏：拼装期间若有人改了组绑定或策略并失效，别把旧视图写回 colo。
+    const fence = beginLocalRefill('group-policy');
     const ids = await this.groups.listPolicyIds(u.group_users);
     const rows = (await this.policies.byIds(ids)) as StoragePolicyRow[];
     // 负载均衡虚拟策略不下发：展开成 slave 并集（去重、过滤无驱动的类型），
@@ -282,7 +285,8 @@ export class AppContext {
     // assertPolicyAllowed 每个请求都要走这里，没有缓存就是每请求一跳跨区查询。
     // 存原始行 JSON，读出来重新 normalize（Date 字段要从字符串复原）。
     if (policies.length > 0) {
-      void coloCachePutJson(`grouppol:${u.group_users}`, policies, 600);
+      // await：void 的写会与紧随其后的失效删除竞争，谁后落地谁赢。
+      if (fence.valid()) await coloCachePutJson(`grouppol:${u.group_users}`, policies, 600);
       return policies;
     }
     if (!user) return [await this.resolvePolicy(null)];
