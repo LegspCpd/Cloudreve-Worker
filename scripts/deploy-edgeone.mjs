@@ -1,0 +1,229 @@
+#!/usr/bin/env node
+/**
+ * 部署到 EdgeOne Makers（Pages）。
+ *
+ * 为什么不用 `npx edgeone makers deploy`：官方 CLI 只认控制台
+ * 「API Token」页签签发的 Token，填腾讯云 CAM 的 SecretId / SecretKey 会被
+ * 直接拒（Invalid EDGEONE_PAGES_API_TOKEN）。官方 SDK（@edgeone/makers-sdk）
+ * 两种凭据都认，所以这里走 SDK。
+ *
+ * 环境变量（两种凭据二选一，都有时优先 Token）：
+ *   EDGEONE_API_TOKEN             Makers 控制台的 API Token
+ *   或
+ *   TENCENTCLOUD_SECRET_ID        腾讯云 SecretId
+ *   TENCENTCLOUD_SECRET_KEY       腾讯云 SecretKey
+ *   EDGEONE_MAKERS_ZONE_ID        Makers 工作空间 ZoneId（缺省时用
+ *                                 DescribeZones 按 zone-type=pages 自动查）
+ *
+ * 其它：
+ *   EDGEONE_PROJECT        项目名，默认 cloudreve-worker-edgeone
+ *   EDGEONE_ENV            部署环境 slug，默认 Production
+ *   EDGEONE_REGION         china | global，默认 global
+ *   EDGEONE_PUBLISH_DIR    待部署目录，默认 edgeone-publish
+ *
+ * 用法：node scripts/deploy-edgeone.mjs [--dry-run]
+ */
+import { createHash, createHmac } from 'node:crypto';
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const DRY = process.argv.includes('--dry-run');
+
+const SECRET_ID = (process.env.TENCENTCLOUD_SECRET_ID ?? '').trim();
+const SECRET_KEY = (process.env.TENCENTCLOUD_SECRET_KEY ?? '').trim();
+const API_TOKEN = (process.env.EDGEONE_API_TOKEN ?? '').trim();
+let ZONE_ID = (process.env.EDGEONE_MAKERS_ZONE_ID ?? '').trim();
+const PROJECT_NAME = (process.env.EDGEONE_PROJECT ?? 'cloudreve-worker-edgeone').trim();
+const ENV_SLUG = (process.env.EDGEONE_ENV ?? 'Production').trim();
+const REGION = (process.env.EDGEONE_REGION ?? 'global').trim();
+const PUBLISH_DIR = path.resolve(ROOT, process.env.EDGEONE_PUBLISH_DIR ?? 'edgeone-publish');
+
+function die(msg) {
+  console.error(`✗ ${msg}`);
+  process.exit(1);
+}
+
+// ---------------------------------------------------------------------------
+// 腾讯云 API 3.0 签名（TC3-HMAC-SHA256）
+//
+// 只为了查 ZoneId：Makers 工作空间 ID 没有别的地方能拿到，开通 Pages 时
+// 自动建一个 zone，DescribeZones 按 zone-type=pages 过滤即可。
+// ---------------------------------------------------------------------------
+
+const TEO_HOST = 'teo.tencentcloudapi.com';
+const TEO_SERVICE = 'teo';
+const TEO_VERSION = '2022-09-01';
+const TEO_CONTENT_TYPE = 'application/json; charset=utf-8';
+
+const sha256hex = (s) => createHash('sha256').update(s, 'utf8').digest('hex');
+const hmac = (key, s) => createHmac('sha256', key).update(s, 'utf8').digest();
+
+async function teoCall(action, payload) {
+  const body = JSON.stringify(payload);
+  const now = Math.floor(Date.now() / 1000);
+  const date = new Date(now * 1000).toISOString().slice(0, 10);
+  const signedHeaders = 'content-type;host;x-tc-action';
+  const canonicalHeaders =
+    `content-type:${TEO_CONTENT_TYPE}\n` + `host:${TEO_HOST}\n` + `x-tc-action:${action.toLowerCase()}\n`;
+  const canonicalRequest = [
+    'POST',
+    '/',
+    '',
+    canonicalHeaders,
+    signedHeaders,
+    sha256hex(body),
+  ].join('\n');
+  const scope = `${date}/${TEO_SERVICE}/tc3_request`;
+  const stringToSign = ['TC3-HMAC-SHA256', String(now), scope, sha256hex(canonicalRequest)].join('\n');
+  const kDate = hmac(`TC3${SECRET_KEY}`, date);
+  const kService = hmac(kDate, TEO_SERVICE);
+  const kSigning = hmac(kService, 'tc3_request');
+  const signature = createHmac('sha256', kSigning).update(stringToSign, 'utf8').digest('hex');
+
+  const res = await fetch(`https://${TEO_HOST}`, {
+    method: 'POST',
+    headers: {
+      Authorization:
+        `TC3-HMAC-SHA256 Credential=${SECRET_ID}/${scope}, ` +
+        `SignedHeaders=${signedHeaders}, Signature=${signature}`,
+      'Content-Type': TEO_CONTENT_TYPE,
+      Host: TEO_HOST,
+      'X-TC-Action': action,
+      'X-TC-Version': TEO_VERSION,
+      'X-TC-Timestamp': String(now),
+    },
+    body,
+  });
+  const text = await res.text();
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    die(`${action} 返回的不是 JSON（HTTP ${res.status}）：${text.slice(0, 300)}`);
+  }
+  const err = json?.Response?.Error;
+  if (err) die(`${action} 失败：${err.Code} ${err.Message}`);
+  if (!res.ok) die(`${action} 失败：HTTP ${res.status} ${text.slice(0, 300)}`);
+  return json.Response;
+}
+
+async function discoverZoneId() {
+  const resp = await teoCall('DescribeZones', {
+    Offset: 0,
+    Limit: 100,
+    Filters: [{ Name: 'zone-type', Values: ['pages'] }],
+  });
+  const zones = resp?.Zones ?? [];
+  if (zones.length === 0) {
+    die(
+      'DescribeZones 没查到 pages 类型的 Makers 工作空间。\n' +
+        '  账号需要先开通 EdgeOne Pages，或者手动把工作空间 ID 填进 EDGEONE_MAKERS_ZONE_ID。',
+    );
+  }
+  if (zones.length > 1) {
+    console.log(
+      `  发现 ${zones.length} 个 Makers 工作空间：` +
+        zones.map((z) => `${z.ZoneName ?? '(无名)'}=${z.ZoneId}`).join(', '),
+    );
+    console.log(`  取第一个：${zones[0].ZoneId}（要换就设 EDGEONE_MAKERS_ZONE_ID）`);
+  }
+  return zones[0].ZoneId;
+}
+
+// ---------------------------------------------------------------------------
+
+async function main() {
+  if (!existsSync(PUBLISH_DIR)) die(`找不到待部署目录：${PUBLISH_DIR}`);
+  if (!existsSync(path.join(PUBLISH_DIR, 'index.html'))) {
+    die(`${PUBLISH_DIR} 里没有 index.html —— EdgeOne 会把根目录当站点入口，缺了首页 404`);
+  }
+  const fileCount = countFiles(PUBLISH_DIR);
+  console.log(`▶ 待部署目录 ${path.relative(ROOT, PUBLISH_DIR)}（${fileCount} 个文件）`);
+
+  const useToken = API_TOKEN.length > 0;
+  if (!useToken && (!SECRET_ID || !SECRET_KEY)) {
+    die(
+      '没有部署凭据。二选一：\n' +
+        '  · EDGEONE_API_TOKEN（Makers 控制台 → 设置 → API Token）\n' +
+        '  · TENCENTCLOUD_SECRET_ID + TENCENTCLOUD_SECRET_KEY（腾讯云 CAM 密钥，可再加 EDGEONE_MAKERS_ZONE_ID）',
+    );
+  }
+
+  if (DRY) {
+    console.log(`  凭据：${useToken ? 'API Token' : '腾讯云 AK/SK'}`);
+    console.log(`  项目：${PROJECT_NAME}  环境：${ENV_SLUG}  区域：${REGION}`);
+    console.log('  --dry-run，不上传');
+    return;
+  }
+
+  const { Makers } = await import('@edgeone/makers-sdk');
+
+  let makers;
+  if (useToken) {
+    makers = new Makers({ token: API_TOKEN, region: REGION });
+  } else {
+    if (!ZONE_ID) {
+      console.log('▶ 未提供 EDGEONE_MAKERS_ZONE_ID，用 DescribeZones 查一次');
+      ZONE_ID = await discoverZoneId();
+      console.log(`  工作空间 ZoneId：${ZONE_ID}`);
+    }
+    makers = new Makers({
+      credentials: { secretId: SECRET_ID, secretKey: SECRET_KEY },
+      zoneId: ZONE_ID,
+      region: REGION,
+    });
+  }
+
+  // 项目已存在就复用。同名项目按理只有一个，但列表接口不保证，取第一个。
+  const page = await makers.projects.list({ name: PROJECT_NAME, page: 0, pageSize: 20 });
+  let project = (page.items ?? []).find((p) => p.name === PROJECT_NAME);
+  if (project) {
+    console.log(`▶ 复用项目 ${project.name}（${project.projectId}）`);
+  } else {
+    project = await makers.projects.create({ name: PROJECT_NAME });
+    console.log(`▶ 新建项目 ${project.name}（${project.projectId}）`);
+  }
+
+  console.log(`▶ 上传并部署到 ${ENV_SLUG}…`);
+  const deployed = await makers.deployments.deploy({
+    projectId: project.projectId,
+    artifact: { directory: PUBLISH_DIR },
+    env: ENV_SLUG,
+    wait: true,
+    timeout: 900,
+    pollInterval: 5,
+    onUploadProgress: (e) => {
+      if (e.totalBytes) {
+        console.log(`  已上传 ${e.completedFiles}/${e.totalFiles} 个文件（${e.uploadedBytes}B）`);
+      }
+    },
+    onStatusChange: (e) => console.log(`  状态：${e.deployment.status}`),
+  });
+
+  if (deployed.status !== 'Success') {
+    const log = await makers.deployments
+      .getLog({ projectId: project.projectId, deploymentId: deployed.deploymentId })
+      .catch(() => null);
+    die(
+      `部署未成功：${deployed.status}（exit ${deployed.code ?? '?'}）` +
+        (log?.logUrl ? `\n  构建日志：${log.logUrl}` : ''),
+    );
+  }
+  console.log(`✔ 部署成功 ${deployed.deploymentId}`);
+  if (deployed.previewUrl) console.log(`  预览地址：${deployed.previewUrl}`);
+  console.log(`  项目地址：https://${REGION === 'china' ? 'console.cloud.tencent.com' : 'console.intl.cloud.tencent.com'}/edgeone/pages/project/${project.projectId}`);
+}
+
+function countFiles(dir) {
+  let n = 0;
+  for (const entry of readdirSync(dir)) {
+    const full = path.join(dir, entry);
+    if (statSync(full).isDirectory()) n += countFiles(full);
+    else n++;
+  }
+  return n;
+}
+
+main().catch((e) => die(e instanceof Error ? `${e.message}\n${e.stack ?? ''}` : String(e)));
