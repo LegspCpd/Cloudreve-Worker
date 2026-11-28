@@ -54,6 +54,7 @@ import {
   AppError,
   CodeFeatureNotEnabled,
   CodeInternalSetting,
+  CodeInvalidSign,
   describeError,
   Err,
 } from '../lib/errors';
@@ -64,6 +65,8 @@ import { loadNodeById } from '../db/nodes';
 import { validateLoadBalanceSettings } from '../storage/loadBalance';
 import { BACKEND_VERSION } from './site';
 import { adminContentRoutes } from './admin-content';
+import { backfillMediaMeta } from '../services/media/backfill';
+import { signOauthState, verifyOauthState } from '../lib/oauthState';
 import { numericId, paginationArgs, paginationOf, unwrapBody } from './shared';
 import { toByteaLiteral, type Sql } from '../db';
 import type { HashIDCodec } from '../lib/hashid';
@@ -1142,8 +1145,10 @@ adminRoutes.post('/policy/oauth/signin', async (c) => {
     const updated = await ctx.policies.byId(id);
     const { OneDriveDriver } = await import('../storage/onedrive');
     const driver = new OneDriveDriver(ctx.env, updated!);
+    // state 必须签名并绑定当前管理员：回调只认这份签名，别人构造的回调验不过
+    const state = await signOauthState(ctx.settings.secretKey, id, ctx.requireUser().id);
     // scope 与上游一致
-    return ok(c, driver.authorizeUrl(['offline_access', 'files.readwrite.all']));
+    return ok(c, driver.authorizeUrl(['offline_access', 'files.readwrite.all'], state));
   } catch (e) {
     return fail(c, e);
   }
@@ -1184,9 +1189,10 @@ adminRoutes.post('/policy/oauth/callback', async (c) => {
     return fail(c, Err.param('code and state are required'));
   }
 
-  const id = Number(body.state);
-  if (!Number.isFinite(id) || id <= 0) {
-    return fail(c, Err.param('Invalid state'));
+  const id = await verifyOauthState(ctx.settings.secretKey, String(body.state), ctx.requireUser().id);
+  if (id === null) {
+    // 不区分「过期 / 签名不对 / 换了个人」：三种都只说明这次回调不是本会话发起的
+    return fail(c, new AppError(CodeInvalidSign, 'OAuth state is invalid or expired, restart the authorization'));
   }
 
   const policy = await ctx.policies.byId(id);
@@ -1249,7 +1255,8 @@ adminRoutes.get('/policy/:id/oauth', async (c) => {
 
   const { OneDriveDriver } = await import('../storage/onedrive');
   const driver = new OneDriveDriver(ctx.env, policy);
-  return ok(c, driver.authorizeUrl(['offline_access', 'files.readwrite.all']));
+  const state = await signOauthState(ctx.settings.secretKey, id, ctx.requireUser().id);
+  return ok(c, driver.authorizeUrl(['offline_access', 'files.readwrite.all'], state));
 });
 
 
@@ -1279,6 +1286,28 @@ adminRoutes.post('/tool/mail', async (c) => {
   try {
     await new MailService(ctx).sendTestEmail(body.to, body.settings ?? {});
     return ok(c);
+  } catch (e) {
+    return fail(c, e);
+  }
+});
+
+/**
+ * 存量文件的媒体元数据补扫。
+ *
+ * `hookMediaMeta` 只在上传完成时跑一次，功能上线前传的文件永远没有元数据。
+ * 这个接口按 id 升序扫描，一次最多 200 个文件，返回还剩多少；反复调到
+ * `remaining === 0` 就补完了。三个 `media_meta_*` 开关全关时直接报错 ——
+ * 否则会一直把同一批文件扫成 0 条，看起来像卡住了。
+ */
+adminRoutes.post('/media/backfill', async (c) => {
+  const ctx = ctxOf(c);
+  const s = ctx.settings;
+  if (!s.getBool('media_meta_exif', false) && !s.getBool('media_meta_music', false) && !s.getBool('media_meta_ffprobe', false)) {
+    return fail(c, Err.param('All media_meta_* switches are off, nothing to extract'));
+  }
+  const body = (await c.req.json().catch(() => ({}))) as { limit?: number; afterId?: number };
+  try {
+    return ok(c, await backfillMediaMeta(ctx, { limit: body.limit, afterId: body.afterId }));
   } catch (e) {
     return fail(c, e);
   }

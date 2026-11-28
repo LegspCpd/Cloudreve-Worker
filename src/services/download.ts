@@ -474,6 +474,23 @@ export class DownloadService {
       }
     }
 
+    // 视频封面：服务端没有解码器，封面由前端在播放时截首帧回传
+    // （POST /file/videocover），存在 metadata 的 thumb:cover 里。
+    // 取过封面就直接用，没取过就退回到默认图标（不影响列表渲染）。
+    const isVideo = ['mp4', 'm4v', 'mov', '3gp', '3g2'].includes(ext);
+    if (isVideo && this.ctx.settings.getBool('thumb_video_cover_enabled', true)) {
+      const meta = await this.ctx.metadata.listByFile(file.id, false).catch(() => []);
+      if (meta.some((m) => m.name === 'thumb:cover')) {
+        const entityHash = this.ctx.codec.encodeEntityID(entity.id);
+        const path = `/api/v4/file/videocover/${entityHash}/${encodeURIComponent(file.name)}`;
+        const sign = await this.ctx.signer.sign(path, expires);
+        return {
+          url: `${base}${path}?w=${w}&h=${h}&sign=${encodeURIComponent(sign)}`,
+          expires: null,
+        };
+      }
+    }
+
     // R2/S3 等无原生缩略图：对图片走 Cloudflare Image Resizing 实时缩放
     const isImage = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'avif', 'tif', 'tiff'].includes(
       ext,

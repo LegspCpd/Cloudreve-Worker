@@ -312,6 +312,18 @@ export interface ShareProps {
    * 写入以分享属主身份执行，路径严格限制在分享子树内。
    */
   writable?: boolean;
+  /**
+   * 访问白名单（官方 Pro「仅指定用户/组可访问」）。
+   * 为空或未设置 = 公开；设置后只有列表里的用户/用户组（以及属主本人）
+   * 能通过 `share/info` 与文件导航，其他人一律按「分享不存在」处理。
+   */
+  acl?: ShareAcl;
+}
+
+/** 分享访问白名单。两组都是**用户 id / 组 id**，不是邮箱或组名。 */
+export interface ShareAcl {
+  users?: number[];
+  groups?: number[];
 }
 
 export interface EntityProps {

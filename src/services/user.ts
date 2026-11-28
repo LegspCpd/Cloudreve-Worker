@@ -818,6 +818,25 @@ export class UserService {
     };
   }
 
+  /**
+   * 敏感操作二次验证。
+   *
+   * 站点设置 `reauth_2fa` 打开时生效：开了两步验证的账号，改密码 / 删通行密钥
+   * 这类操作必须带当前 TOTP 验证码。没开两步验证的账号不额外要求 —— 密码本身
+   * 就是那第二因素，再要一次没意义。
+   *
+   * 默认关闭是因为官方前端这些表单没有验证码输入框，开了会让操作直接失败；
+   * 客户端能带上 `two_fa_code` 时再打开。
+   */
+  async assertReauth(code: string | undefined): Promise<void> {
+    if (!this.ctx.settings.getBool('reauth_2fa', false)) return;
+    const user = this.ctx.requireUser();
+    if (!user.two_factor_secret) return;
+    if (!code || !(await validateTotp(code, user.two_factor_secret))) {
+      throw new AppError(Code2FACodeErr, '2FA code required for this operation');
+    }
+  }
+
   async updateSettings(patch: {
     nick?: string;
     language?: string;
@@ -860,6 +879,9 @@ export class UserService {
     }
 
     if (patch.new_password) {
+      // 站点开了「敏感操作二次验证」时，改密码除了当前密码还要 TOTP 验证码：
+      // 会话被偷 + 密码被偷（共用密码、浏览器存的密码）时还有一道坎。
+      await this.assertReauth(patch.two_fa_code);
       if (patch.new_password.length < 6 || patch.new_password.length > 128) {
         throw new AppError(CodeParamErr, 'Password must be between 6 and 128 characters');
       }

@@ -170,6 +170,9 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   thumb_music_cover_enabled: '1',
   thumb_music_cover_exts: 'mp3,m4a,ogg,flac',
   thumb_music_cover_max_size: '1073741824',
+  // 视频封面：Workers 跑不了 ffmpeg，改由播放器截一帧回传（见 services/edge-runtime.ts）。
+  // 关掉之后页面里不再注入抓取脚本，缩略图退回默认图标。
+  thumb_video_cover_enabled: '1',
   thumb_libraw_enabled: '0',
   thumb_libraw_path: 'simple_dcraw',
   thumb_libraw_max_size: '78643200',
@@ -190,6 +193,12 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   media_meta_ffprobe_size_remote: '0',
   media_meta_geocoding: '0',
   media_meta_geocoding_mapbox_ak: '',
+
+  // --- 敏感操作二次验证 ---
+  // 打开后，改密码 / 删通行密钥 / 关两步验证除了原有凭证，还必须带当前
+  // TOTP 验证码（请求体或查询串里的 two_fa_code）。
+  // 默认关：官方前端这几个表单没有验证码输入框，开了会让操作直接失败。
+  reauth_2fa: '0',
 
   // --- 前端展示 ---
   explorer_icons: '[]',

@@ -8,8 +8,10 @@
  * 抽成独立模块是因为 `fs.ts`（share navigator）与 `share.ts`（列表/详情）
  * 都要用；放在任一者里都会形成循环依赖。
  */
-import type { FileRow, GroupRow, ShareRow, UserRow } from '../db/types';
+import type { FileRow, GroupRow, ShareAcl, ShareRow, UserRow } from '../db/types';
 import { BooleanSet, GroupPermission } from '../lib/boolset';
+
+export type { ShareAcl };
 
 /** `inventory.IsShareExpired`。 */
 export function isShareExpired(share: ShareRow): boolean {
@@ -45,4 +47,49 @@ export function isShareInvalid(
   if (file.file_children === null) return true;
   if (file.owner_id !== owner.id) return true;
   return false;
+}
+
+/**
+ * 白名单判定。返回 true 表示放行。
+ *
+ * - 没配白名单（或两个数组都空）= 不限制，行为与以前完全一致；
+ * - 配了就只认名单里的用户 id 和用户组 id，**属主自己不受限**（否则分享者
+ *   自己都打不开自己的分享）；
+ * - 匿名访客永远不放行（白名单是按身份列的，没有身份就无从匹配）。
+ *
+ * 之所以叠在 props 里而不是新建表：分享本来就是「一份 props + 一个源文件」，
+ * 白名单是同一份数据的可见性属性，单独建表只会多一次 JOIN。
+ */
+export function shareAclAllows(
+  acl: ShareAcl | undefined | null,
+  viewer: { id: number; groupId?: number } | null | undefined,
+  ownerId: number | null | undefined,
+): boolean {
+  const users = Array.isArray(acl?.users) ? acl!.users! : [];
+  const groups = Array.isArray(acl?.groups) ? acl!.groups! : [];
+  if (users.length === 0 && groups.length === 0) return true;
+  if (!viewer) return false;
+  if (ownerId != null && viewer.id === ownerId) return true;
+  if (users.includes(viewer.id)) return true;
+  if (viewer.groupId != null && groups.includes(viewer.groupId)) return true;
+  return false;
+}
+
+/** 把外部传入的白名单洗成 `{users, groups}`，非法值一律忽略。 */
+export function normalizeShareAcl(raw: unknown): ShareAcl | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const src = raw as { users?: unknown; groups?: unknown };
+  const pick = (v: unknown): number[] => {
+    if (!Array.isArray(v)) return [];
+    const out: number[] = [];
+    for (const item of v) {
+      const n = Number(item);
+      if (Number.isInteger(n) && n > 0) out.push(n);
+    }
+    return [...new Set(out)].slice(0, 200);
+  };
+  const users = pick(src.users);
+  const groups = pick(src.groups);
+  if (users.length === 0 && groups.length === 0) return undefined;
+  return { users, groups };
 }

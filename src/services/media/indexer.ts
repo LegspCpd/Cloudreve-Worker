@@ -36,56 +36,85 @@ async function readBytes(body: ReadableStream | null): Promise<Uint8Array | null
  * 由路由层在 onUploadFinished 钩子里调用；本函数内部自行 ctx.waitUntil。
  */
 export function hookMediaMeta(ctx: AppContext, file: FileRow): void {
+  const plan = planFor(ctx, file);
+  if (!plan) return;
+
+  const task = probeAndStore(ctx, file, plan).catch((e) =>
+    console.error('media meta extract after upload failed', e),
+  );
+  ctx.waitUntil?.(task);
+}
+
+/** 这个文件该抽什么（按设置开关 + 扩展名决定）；不该抽返回 null。 */
+function planFor(
+  ctx: AppContext,
+  file: FileRow,
+): { exif: boolean; music: boolean; ffprobe: boolean; ext: string } | null {
   const s = ctx.settings;
   const exifOn = s.getBool('media_meta_exif', false);
   const musicOn = s.getBool('media_meta_music', false);
   const probeOn = s.getBool('media_meta_ffprobe', false);
-  if (!exifOn && !musicOn && !probeOn) return;
+  if (!exifOn && !musicOn && !probeOn) return null;
 
   const ext = extOf(file.name);
   const wantsExif = exifOn && EXIF_EXTS.has(ext);
   const wantsMusic = musicOn && MUSIC_EXTS.has(ext);
   const wantsProbe = probeOn && PROBE_EXTS.has(ext);
-  if (!wantsExif && !wantsMusic && !wantsProbe) return;
-  if (!file.primary_entity || file.size > MAX_PROBE_SIZE) return;
+  if (!wantsExif && !wantsMusic && !wantsProbe) return null;
+  if (!file.primary_entity || file.size > MAX_PROBE_SIZE) return null;
+  return { exif: wantsExif, music: wantsMusic, ffprobe: wantsProbe, ext };
+}
 
-  const task = (async () => {
-    const entity = await ctx.entities.byId(file.primary_entity!);
-    if (!entity || entity.enc_meta) return; // 密文解析不了
-    const policy = await ctx.policies.byId(entity.storage_policy_entities);
-    if (!policy) return;
-    const driver = ctx.driverFor(policy);
+/**
+ * 抽一个文件的元数据并落库，返回写入条数。
+ *
+ * 抽出来是为了让「存量补扫」（admin 接口 / cron）能复用同一套逻辑 ——
+ * 原来这段只能在上传完成时跑一次，老文件永远拿不到元数据。
+ */
+export async function probeAndStore(
+  ctx: AppContext,
+  file: FileRow,
+  plan = planFor(ctx, file),
+): Promise<number> {
+  if (!plan || !file.primary_entity) return 0;
+  const { ext, exif: wantsExif, music: wantsMusic, ffprobe: wantsProbe } = plan;
 
-    const head = await readBytes(
-      (await driver.get(entity.source, `bytes=0-${HEAD_BYTES - 1}`).catch(() => null))?.body ?? null,
+  const entity = await ctx.entities.byId(file.primary_entity);
+  if (!entity || entity.enc_meta) return 0; // 密文解析不了
+  const policy = await ctx.policies.byId(entity.storage_policy_entities);
+  if (!policy) return 0;
+  const driver = ctx.driverFor(policy);
+
+  const head = await readBytes(
+    (await driver.get(entity.source, `bytes=0-${HEAD_BYTES - 1}`).catch(() => null))?.body ?? null,
+  );
+  if (!head || head.byteLength === 0) return 0;
+  // 只有 ID3v1 / 非 faststart MP4 才需要尾部；图片、faststart 视频省下一次回源。
+  let tail: Uint8Array | null = null;
+  const needTail = (wantsMusic && ext === 'mp3') || (wantsProbe && PROBE_EXTS.has(ext));
+  if (needTail && file.size > HEAD_BYTES) {
+    tail = await readBytes(
+      (
+        await driver
+          .get(entity.source, `bytes=-${Math.min(TAIL_BYTES, file.size)}`)
+          .catch(() => null)
+      )?.body ?? null,
     );
-    if (!head || head.byteLength === 0) return;
-    // 只有 ID3v1 / 非 faststart MP4 才需要尾部；图片、faststart 视频省下一次回源。
-    let tail: Uint8Array | null = null;
-    const needTail = (wantsMusic && ext === 'mp3') || (wantsProbe && PROBE_EXTS.has(ext));
-    if (needTail && file.size > HEAD_BYTES) {
-      tail = await readBytes(
-        (
-          await driver
-            .get(entity.source, `bytes=-${Math.min(TAIL_BYTES, file.size)}`)
-            .catch(() => null)
-        )?.body ?? null,
-      );
-    }
+  }
 
-    const result = extractMediaMeta({
-      name: file.name,
-      head,
-      tail,
-      totalSize: file.size,
-      enabled: { exif: wantsExif, music: wantsMusic, ffprobe: wantsProbe },
-    });
-    if (!result) return;
+  const result = extractMediaMeta({
+    name: file.name,
+    head,
+    tail,
+    totalSize: file.size,
+    enabled: { exif: wantsExif, music: wantsMusic, ffprobe: wantsProbe },
+  });
+  if (!result) return 0;
 
-    for (const [name, value] of Object.entries(result.metadata)) {
-      await ctx.metadata.upsert(file.id, name, value, true);
-    }
-  })().catch((e) => console.error('media meta extract after upload failed', e));
-
-  ctx.waitUntil?.(task);
+  let written = 0;
+  for (const [name, value] of Object.entries(result.metadata)) {
+    await ctx.metadata.upsert(file.id, name, value, true);
+    written++;
+  }
+  return written;
 }

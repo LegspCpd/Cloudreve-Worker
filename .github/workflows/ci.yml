@@ -146,6 +146,15 @@ jobs:
       - name: 存储后端回归
         run: npm run test:storage-matrix
 
+      # 「还原 Pro 功能」那批：分享白名单、OAuth state 签名、WOPI 另存为文件名
+      # 真跑一遍，其余挂在路由里的做接线断言。
+      - name: Pro 功能还原回归
+        run: npm run test:edge-pro
+
+      # 视频封面抓取脚本（在浏览器里跑的 ES5），用假 DOM 跑一遍
+      - name: 视频封面脚本回归
+        run: npm run test:video-cover
+
       - name: 构建 + dry-run 检查（含拉取官方前端）
         run: npm run build
 

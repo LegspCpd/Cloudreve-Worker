@@ -28,6 +28,7 @@ import { runCronTasks, CRON_TICK_THROTTLE_MS } from '../services/cron';
 import { purgeAllCaches, warmAllCaches } from '../services/cacheWarmer';
 import { CACHE_ENTRIES, purgeableEntries } from '../lib/cacheRegistry';
 import { DEFAULT_FILE_VIEWERS, parseFileViewers } from '../settings/fileViewers';
+import { edgeRuntimeScripts } from '../services/edge-runtime';
 import { coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
 
 const CAPTCHA_PREFIX = 'captcha:';
@@ -422,9 +423,15 @@ siteRoutes.get('/cache-status', async (c) => {
  * 这里把设置暴露给页面里的 `__edge_site_script` 注入脚本，由它运行时插到
  * body 末尾 —— 三个平台、所有前端路由行为一致。内容站点级、与用户无关，
  * 匿名缓存 60s（见 `middleware/cachePublic.ts`）。
+ *
+ * 返回值里还拼了**边缘运行时脚本**（`edgeRuntimeScripts`，目前只有视频封面
+ * 抓取）。这么做是因为这条注入通道已经躺在所有已部署实例的产物里了，把脚本
+ * 塞进返回值就能立刻生效，不用重打前端包。管理员自己的页脚代码排在后面，
+ * 顺序不影响行为。
  */
 siteRoutes.get('/footer', (c) => {
-  return ok(c, { script: ctxOf(c).settings.siteScript }) as never;
+  const ctx = ctxOf(c);
+  return ok(c, { script: edgeRuntimeScripts(ctx.settings) + ctx.settings.siteScript }) as never;
 });
 
 siteRoutes.get('/config/:section', async (c) => {

@@ -35,6 +35,7 @@ import {
   CodeInvalidChunkIndex,
   CodeInvalidContentLength,
   CodeMetaMismatch,
+  CodeNoPermissionErr,
   CodeObjectExist,
   CodeOwnerOnly,
   CodeParamErr,
@@ -109,21 +110,17 @@ export class UploadService {
   // -------------------------------------------------------------------------
 
   async createSession(params: CreateUploadSessionParams): Promise<UploadSessionResponse> {
-    const user = this.ctx.requireUser();
-
     if (!params.uri) throw Err.param('uri is required');
     if (params.size < 0) throw Err.param('Invalid file size');
 
     const uri = URI.parse(params.uri);
+    if (uri.fsType === FileSystemType.Share) return this.createShareSession(uri, params);
     if (uri.fsType !== FileSystemType.My) {
       throw new AppError(CodePolicyNotAllowed, 'Upload is only supported in personal file system');
     }
 
-    const name = uri.elements.at(-1);
-    if (!name) throw new AppError(CodeRootProtected, 'Cannot upload to root as a file');
-
-    const nameError = validateName(name);
-    if (nameError) throw new AppError(CodeIllegalObjectName, nameError);
+    const user = this.ctx.requireUser();
+    const name = this.fileNameOf(uri);
 
     // 策略：请求指定（必须属于用户组策略集，防越权用任意策略落盘）
     //       > 用户选中/组绑定的默认策略。
@@ -137,6 +134,60 @@ export class UploadService {
     return this.startSession(policy, uri, name, params, user);
   }
 
+  /**
+   * 可写分享里的上传。
+   *
+   * 文件必须落在**属主**名下（配额、目录、策略都是属主的），所以这里先把
+   * 上下文切成属主，再用属主的身份跑一遍正常建会话流程；父目录直接用
+   * 访客视角解析出来的那一行，免得把 share 相对路径当成属主的绝对路径。
+   *
+   * 匿名访客不允许上传：写分片要登录态，而且匿名上传等于给所有人一个
+   * 往别人网盘里塞东西的入口。
+   */
+  private async createShareSession(
+    uri: URI,
+    params: CreateUploadSessionParams,
+  ): Promise<UploadSessionResponse> {
+    const visitor = this.ctx.user;
+    if (!visitor) {
+      throw new AppError(CodeNoPermissionErr, 'Sign in to upload into a shared folder');
+    }
+
+    // resolveShare 会顺手填 activeShare，闸门才有东西可比
+    const parent = await this.fs.resolve(uri.parent());
+    if (!parent) throw new AppError(40016, 'Parent folder does not exist');
+    if (parent.type !== FileType.Folder) throw new AppError(40016, 'Parent is not a folder');
+
+    const ownerId = await this.fs.shareWriteOwner(uri, true);
+    if (ownerId === null) throw new AppError(CodeNoPermissionErr, 'This share is read-only');
+
+    const owner = await this.ctx.users.byIdWithGroup(ownerId);
+    if (!owner) throw new AppError(CodeNoPermissionErr, 'Share owner is unavailable');
+
+    const actor = this.ctx.withUser(owner);
+    const service = new UploadService(actor, new FileSystemService(actor));
+
+    // 策略按属主的组策略集解析：访客多半根本没有属主那条策略
+    const name = this.fileNameOf(uri);
+    let policy: StoragePolicyRow;
+    if (params.policyId) {
+      const policyId = actor.codec.decodePolicyID(params.policyId);
+      if (policyId === null) throw new AppError(40035, 'Storage policy not found');
+      policy = await actor.assertPolicyAllowed(policyId);
+    } else {
+      policy = await actor.preferredPolicy();
+    }
+    return service.startSession(policy, uri, name, params, owner, { parent, viaShare: true });
+  }
+
+  private fileNameOf(uri: URI): string {
+    const name = uri.elements.at(-1);
+    if (!name) throw new AppError(CodeRootProtected, 'Cannot upload to root as a file');
+    const nameError = validateName(name);
+    if (nameError) throw new AppError(CodeIllegalObjectName, nameError);
+    return name;
+  }
+
   /** 策略确定后的公共流程：约束校验 → 建会话。 */
   private async startSession(
     policy: StoragePolicyRow,
@@ -144,13 +195,16 @@ export class UploadService {
     name: string,
     params: CreateUploadSessionParams,
     user: UserWithGroup,
+    opts: { parent?: FileRow | null; viaShare?: boolean } = {},
   ): Promise<UploadSessionResponse> {
 
     this.assertPolicyConstraints(policy, name, params.size);
     this.ctx.assertCapacity(params.size);
 
     const parentUri = uri.parent();
-    let parent = await this.ctx.files.resolvePath(user.id, parentUri.elements);
+    // 分享上传的父目录已经由访客视角解析好了（share 相对路径 != 属主绝对路径），
+    // 直接用那一行，不能再拿 uri.elements 去属主树里查一遍。
+    let parent = opts.parent ?? (await this.ctx.files.resolvePath(user.id, parentUri.elements));
     if (!parent) {
       // 上游语义：上传会话创建时若父目录缺失会自动补齐（前端文件夹上传依赖此）。
       // 单文件上传到已存在的目录不受影响。
@@ -265,6 +319,7 @@ export class UploadService {
       expireAt,
       newFileCreated,
       mimeType: params.mimeType ?? '',
+      viaShare: opts.viaShare === true,
     };
 
     const driver = this.ctx.driverFor(policy);
@@ -375,7 +430,9 @@ export class UploadService {
   ): Promise<void> {
     const session = await this.loadSession(sessionId);
     if (!session) throw new AppError(CodeUploadSessionExpired, 'Upload session expired');
-    if (session.uid !== this.ctx.requireUser().id) throw Err.noPermission();
+    // 分享上传的会话 uid 是属主，上传者是访客 —— 这种会话只能靠「会话 ID +
+    // 回调密钥」这对随机值来认，别再比对 uid（否则访客传第一片就 403）。
+    if (!session.viaShare && session.uid !== this.ctx.requireUser().id) throw Err.noPermission();
 
     if (!Number.isInteger(index) || index < 0) {
       throw new AppError(CodeInvalidChunkIndex, 'Invalid chunk index');
@@ -529,10 +586,17 @@ export class UploadService {
     // 先查后记在并发下会让多个上传同时通过检查、最后一起超配额；预占把判定和
     // 自增压进同一条 UPDATE，由行锁串行化（对应上游 UsersRepo.ReserveStorage）。
     // 预占失败必须把上面三步「转正」回滚：容量没记上，内容就不能留在文件上。
+    // 配额上限按**文件归属人**算。普通上传时就是当前用户（零额外查询）；
+    // 分享上传时属主 != 上传者，甚至可能没有登录态（直传回调），必须回查属主。
+    const storageOwner =
+      session.uid === this.ctx.user?.id
+        ? this.ctx.user
+        : await this.ctx.users.byIdWithGroup(session.uid).catch(() => null);
+    const maxStorage = storageOwner ? this.ctx.maxStorageFor(storageOwner) : null;
     const reserved = await this.ctx.users.reserveStorage(
       session.uid,
       session.size,
-      this.ctx.maxStorage,
+      maxStorage,
     );
     if (!reserved) {
       await this.ctx.entities.unlinkFile(session.fileId, session.entityId);
@@ -804,8 +868,9 @@ export class UploadService {
     const session = await this.loadSession(sessionId);
     if (session) {
       // 会话属主校验：与 uploadChunk 同款（原版 UseUploadSession 中间件
-      // 对会话 UID 与请求者做一致性检查，防登录用户互删上传会话）
-      if (session.uid !== this.ctx.requireUser().id) throw Err.noPermission();
+      // 对会话 UID 与请求者做一致性检查，防登录用户互删上传会话）。
+      // 分享上传例外：属主是分享主、请求者是访客，只能靠会话 ID 认。
+      if (!session.viaShare && session.uid !== this.ctx.requireUser().id) throw Err.noPermission();
       await this.discardSession(session);
       return;
     }
