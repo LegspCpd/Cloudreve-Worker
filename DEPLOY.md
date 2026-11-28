@@ -92,13 +92,29 @@ Workers & Pages → Create → 选你 fork 的仓库，只填两格：
 | 类型 | 填什么 |
 |---|---|
 | **R2** | 类型选 **`s3`**（R2 走 S3 协议），填桶名、Endpoint（`https://<accountid>.r2.cloudflarestorage.com`）、AccessKey / SecretKey，区域填 `auto` |
-| S3 / OSS / COS / OBS / KS3 / 七牛 | 选对应类型，填桶名、Endpoint、AK/SK、区域 |
+| AWS S3 / MinIO | 类型 `s3`，填桶名、Endpoint、AK/SK、区域 |
+| 阿里云 OSS | 类型 `oss`，Endpoint `https://oss-cn-hangzhou.aliyuncs.com`，区域也填 `oss-cn-hangzhou`，桶名不要带域名 |
+| 腾讯云 COS | 类型 `cos`，Endpoint `https://cos.ap-guangzhou.myqcloud.com`，区域 `ap-guangzhou` |
+| 华为云 OBS | 类型 `obs`，Endpoint `https://obs.cn-north-4.myhuaweicloud.com`，**区域必填**，不填会按 `us-east-1` 签名然后全部 403 |
+| 金山 KS3 | 类型 `ks3`，Endpoint `https://s3.cn-beijing.ksyun.com`，区域 `cn-beijing` |
+| 七牛 Kodo | 类型 `qiniu`，Endpoint 必须是 **S3 兼容端点** `https://s3.cn-east-1.qiniucs.com`，不是 `upload.qiniup.com`；桶名填**「S3 空间名」**（空间名全局唯一时跟显示名一样，否则七牛另分配一个，填错 404，空间概览里能查到） |
 | OneDrive / SharePoint | 类型 `onedrive`，还得在策略页点授权跳微软登录。授权过期了要重新授权 |
 | 又拍云 | 类型 `upyun`，填空间名、操作员、密码、加速域名 |
 | 本机磁盘 | 类型 `local` 或 `remote`，**必须绑一个从节点**，见下面「节点存储」 |
 | 负载均衡 | 类型 `load_balance`，在几个策略之间按权重分流 |
 
 加完别忘了去**用户组 → 编辑**把这个策略绑给用户组。组没绑策略，上传会报 `No policy selected`。
+
+各后端能力不一样，别默认「都能直传」：
+
+| 后端 | 浏览器直传 | 分片 | 下载 | 列举导入 | 备注 |
+|---|---|---|---|---|---|
+| S3 / R2 / OSS / COS / OBS / KS3 / 七牛 | 是 | 是 | 预签名直出 | 支持 | 桶要配 CORS，否则浏览器直传被拦；也可以开中转（`relay`）绕开 |
+| OneDrive | 是 | 是 | 预签名直出 | 支持 | 收尾回调走 POST，其余走 GET |
+| 又拍云 | 否 | 否 | Worker 中转 | **不支持** | 自有 REST 协议、没有 S3 兼容层，上传下载都过 Worker；单文件受 Workers 请求体上限约束，无断点续传 |
+| 节点存储（`local` / `remote`） | 否 | 否 | Worker 转发节点 | **不支持** | 从节点离线就整片不可用 |
+
+七牛走的是七牛的 S3 兼容层，只覆盖 S3 的一个子集（官方《兼容 API》有明细）。对象读写、分块上传、预签名都在支持范围内；签名不认的那些 `x-amz-*` 扩展（存储类型、服务端加密、tagging）在策略里配了也没效果。
 
 ### 节点存储（把文件放到自己机器的磁盘上）
 

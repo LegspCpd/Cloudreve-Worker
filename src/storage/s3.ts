@@ -6,7 +6,9 @@
  *   - `oss`   → 阿里云 OSS（`https://oss-cn-*.aliyuncs.com`，兼容层支持 SigV4）
  *   - `cos`   → 腾讯云 COS（`https://cos.ap-*.myqcloud.com`）
  *   - `obs`   → 华为云 OBS（`https://obs.*.myhuaweicloud.com`）
- *   - `qiniu` → 七牛（`https://s3.<region>.qiniucs.com`）
+ *   - `qiniu` → 七牛 Kodo（S3 兼容端点 `https://s3.<region>.qiniucs.com`。
+ *     官方兼容文档只覆盖 S3 的一个子集：桶名必须填**「S3 空间名」**——空间名
+ *     全局唯一时两者相同，否则七牛会另分配一个名字，填展示名会 404）
  *   - `ks3`   → 金山 KS3（`https://s3.<region>.ksyun.com`）
  *
  * 与上游驱动共享同一套策略字段（见 inventory/policy.go）：
@@ -127,7 +129,12 @@ export class S3CompatibleDriver implements StorageDriver {
     this.type = typeOverride ?? policy.type;
     this.settings = policy.settings ?? {};
     this.chunkSize = Math.max(5 * 1024 * 1024, resolveChunkSize(this.settings, 25 << 20));
-    this.pathStyle = this.settings.s3_path_style === true;
+    // 七牛官方兼容文档给的访问形式是 path-style
+    // （`https://s3.<region>.qiniucs.com/<bucket>/<key>`），virtual-host 形态
+    // 吃不到 `*.qiniucs.com` 的通配证书；管理员没显式设置时按 path-style 走。
+    this.pathStyle =
+      this.settings.s3_path_style === true ||
+      (this.settings.s3_path_style === undefined && policy.type === 'qiniu');
     this.cname = this.settings.use_cname === true;
     this.deleteBatchSize = Math.min(
       1000,

@@ -1,12 +1,14 @@
 /**
  * 上传回调路由。对应 Cloudreve v4 `routers/router.go:472-546` 的 callback 分组。
  *
- * 边缘版只实现 **OneDrive** 一条：它的上传是客户端直传微软，字节不经过 Worker，
- * 所以「实体转正 + 容量记账」必须由客户端打完最后一字节后回调这里触发
- * （原版同样如此，见 `service/callback/upload.go:44-60` 的 `ProcessCallback`）。
+ * 所有「字节不经过 Worker」的直传驱动都要这里收尾：S3 系
+ * （s3/oss/cos/obs/qiniu/ks3）由前端自己打完 CompleteMultipartUpload 后
+ * 用 GET 调这里，OneDrive 打完最后一个分片后用 POST 调这里，又拍云/远程
+ * 策略同理。回调做的是「占位对象转正 + 容量记账 + 送索引」。
  *
- * 其余驱动（remote / oss / upyun / cos / s3 / ks3 / obs / qiniu）边缘版不实现，
- * 统一返回 `CodeFeatureNotEnabled`，避免前端拿到 404 后误判。
+ * 注意：上游 OSS/OBS 驱动还会在预签名 completeURL 上挂 `callback` 参数，
+ * 让对象存储自己回源通知。我们这条链路用不到 —— 前端会显式请求本路由，
+ * 再挂参数就会变成「对象存储 + 前端」各回调一次（重复转正/重复扣容量）。
  *
  * 鉴权：URL 里的 `:key` 必须等于上传会话的 `callbackSecret`。原版在
  * `middleware/auth.go:194-219` 做常量时间比较，不匹配报 `CodeCredentialInvalid`；
@@ -67,7 +69,7 @@ callbackRoutes.all('/*', (c) =>
       c,
       new AppError(
         CodeFeatureNotEnabled,
-        'Only the OneDrive upload callback is implemented in the edge build',
+        'Unsupported upload callback driver',
       ),
     ),
 );
