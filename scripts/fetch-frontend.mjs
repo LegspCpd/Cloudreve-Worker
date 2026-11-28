@@ -36,7 +36,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
  *               EdgeOne 在 edgeone.json 里自己声明了 /assets/* 缓存，ESA 也是
  *               自己的静态配置；CF 那套自愈是治 SPA fallback 回 200 HTML 的坑，
  *               别的平台没这毛病，带过去只会多一次无意义的 6s 定时检查。
- *   vanilla     纯上游 c7b6fa5，一个补丁都不叠（对照/回滚用）。
+ *   vanilla     纯上游 f36227ec，一个补丁都不叠（对照/回滚用）。
  *
  * 本地开发默认 cloudflare；CI 的 build-frontend 工作流显式传三个值。
  */
@@ -48,7 +48,7 @@ const TARBALL_PATH = path.join(ROOT, '_frontend.tar.gz');
 const SRC_DIR = path.join(ROOT, '_frontend-src');
 
 /** 上游 .gitmodules 固定的前端提交，更新前端版本就改这里。 */
-const COMMIT = 'c7b6fa5288ed0490a5589ddff4f56ea1f96a5315';
+const COMMIT = 'f36227ec4b3d6fb42a4468f7a1a23dc1e422148a';
 const UPSTREAM_TARBALL = `https://codeload.github.com/cloudreve/frontend/tar.gz/${COMMIT}`;
 
 /**
@@ -132,7 +132,7 @@ function patchFingerprint(variant = VARIANT) {
  *
  * 平台放最前面，一是 Release 资产列表里按名字排序就能把同一平台的包聚在
  * 一起，二是下载/排查时一眼能看出这个包是给哪个平台用的（以前平台夹在
- * 中间，`frontend-c7b6fa5-cloudflare-xxxx` 扫一眼分不出来）。
+ * 中间，`frontend-c7b6fa5-cloudflare-xxxx` 那种名字扫一眼分不出来）。
  */
 const RELEASE_ASSET = `${VARIANT}-frontend-${COMMIT.slice(0, 7)}-${patchFingerprint()}.tar.gz`;
 
