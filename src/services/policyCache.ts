@@ -35,6 +35,9 @@ import type { StoragePolicyRow } from '../db/types';
 import { kvFor } from '../lib/kvRouter';
 import { normalizePolicy } from '../db/repo';
 import type { Sql } from '../db';
+import { beginRefill, bumpCacheGeneration } from '../lib/cacheFence';
+
+const FENCE_DOMAIN = 'policy';
 
 const L1_TTL_MS = 300_000;
 const L2_TTL_S = 300;
@@ -109,10 +112,12 @@ export async function getCachedPolicy(sql: Sql, id: number): Promise<StoragePoli
     }
   }
 
+  const fence = beginRefill(FENCE_DOMAIN);
   const row = await queryUncached(sql, id);
   if (!row) return null;
   l1Set(id, row);
-  if (env) {
+  // 查询期间若有人改了策略并失效，这一份是旧快照，不写 KV。
+  if (fence.valid() && env) {
     try {
       await kvFor(env, 'session').put(KEY(id), JSON.stringify(row), { expirationTtl: L2_TTL_S });
     } catch {
@@ -165,6 +170,7 @@ export async function getCachedPoliciesByIds(sql: Sql, ids: number[]): Promise<S
 }
 
 export async function evictPolicyCache(id: number): Promise<void> {
+  bumpCacheGeneration(FENCE_DOMAIN);
   l1.delete(id);
   const env = currentEnv;
   if (!env) return;
@@ -195,7 +201,11 @@ export function policyCacheSize(): number {
 export async function warmPolicyCache(env: Env): Promise<number> {
   const { PolicyRepo } = await import('../db/repo');
   const { getSql } = await import('../db');
+  // cron 的 list() 拿全量快照要几十~几百毫秒，期间管理端完全可能改掉某条
+  // 策略并失效它。栅栏保证 warm 不会把那条旧快照泡回缓存。
+  const fence = beginRefill(FENCE_DOMAIN);
   const rows = await new PolicyRepo(getSql(env)).list();
+  if (!fence.valid()) return rows.length;
   const kv = kvFor(env, 'session');
   for (const row of rows) {
     l1Set(row.id, row);
