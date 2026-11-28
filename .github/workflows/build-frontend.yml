@@ -1,13 +1,18 @@
 name: Build Frontend
 
 # 前端构建全部在 Actions 里做，本机不跑 yarn/vite。
-# 一次构建三个版本，打到同一个 Release（tag: frontend-assets）供各平台拉取：
+# 一次构建三个版本，**每次构建发一个新 release**（tag: frontend-<日期>-<run号>），
+# 三个包都挂在那一个 release 上：
 #   cloudflare  全补丁 + _headers + 白屏自愈（CF Workers 默认）
 #   universal   前端源码补丁，无 CF 专有的 _headers / 自愈（EdgeOne、ESA）
 #   vanilla     纯上游 c7b6fa5，无补丁（对照/回滚）
 #
-# 本地 fetch-frontend.mjs 默认拉 cloudflare；EdgeOne/ESA 构建时传
-# FRONTEND_VARIANT=universal，就能拿到自己的包。
+# 为什么不再往固定的 frontend-assets 里追加：那个 release 攒了 40 多个历史包、
+# 500 多 MB，既看不出哪一版是最新的，也没法回滚。现在一个 release = 一次构建，
+# 旧的在 publish 末尾按数量清理（保留最近 3 个）。
+#
+# 本地 fetch-frontend.mjs 默认从 `releases/latest` 拉 cloudflare 包（找不到时
+# 再查 API 回退到更早的 release）；EdgeOne/ESA 构建时传 FRONTEND_VARIANT=universal。
 
 on:
   workflow_dispatch:
@@ -18,7 +23,7 @@ on:
       - '.github/workflows/build-frontend.yml'
 
 permissions:
-  contents: write # 上传 Release asset
+  contents: write # 创建 release / 上传 asset / 删除旧 release
 
 jobs:
   build:
@@ -49,14 +54,14 @@ jobs:
           CLOUDREV_FE_RELEASE: '0'
         run: node scripts/fetch-frontend.mjs
 
-      - name: 打包并上传 Release
+      - name: 打包
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FRONTEND_VARIANT: ${{ matrix.variant }}
         run: |
           set -euo pipefail
           ASSET=$(node scripts/fetch-frontend.mjs --asset-name)
           echo "包名：$ASSET"
+          echo "ASSET=$ASSET" >> "$GITHUB_ENV"
           rm -rf _pack && mkdir -p _pack/_frontend-src
           # 包内目录名必须和 fetch-frontend.mjs 的期待完全一致：
           #   _frontend-src/<ASSET 去掉 .tar.gz>/index.html
@@ -74,9 +79,57 @@ jobs:
           # vanilla 多套目录，下载到的 universal 包实际装的是 cloudflare 内容。
           DIRS=$(printf '%s\n' "$LIST" | awk -F/ 'NF>=2 && $2!="" {print $2}' | sort -u | wc -l)
           [ "$DIRS" -eq 1 ] || { echo "包内有 $DIRS 个版本目录：$ASSET"; exit 1; }
-          gh release view frontend-assets >/dev/null 2>&1 || \
-            gh release create frontend-assets --title "Frontend assets" \
-              --notes "前端三版本预构建包：cloudflare / universal / vanilla，commit + 补丁哈希 + 版本各一包"
-          gh release upload frontend-assets "$ASSET" --clobber
-          echo "已发布 $ASSET"
 
+      # 三个 variant 各自上传成 workflow artifact，等全部成功后再由 publish
+      # 统一建 release —— 打包失败时不会留下一个缺包的「最新版」。
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-${{ matrix.variant }}
+          path: ${{ env.ASSET }}
+          retention-days: 3
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-assets
+          merge-multiple: true
+
+      - name: 新建 release 并上传三个包
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="frontend-$(date -u +%Y%m%d)-${{ github.run_number }}"
+          ls -lh dist-assets
+          echo "新 release：$TAG"
+          gh release create "$TAG" dist-assets/*.tar.gz \
+            --repo "${{ github.repository }}" \
+            --title "Frontend ${{ github.sha }}" \
+            --notes "前端预构建包（cloudflare / universal / vanilla），commit ${{ github.sha }}，由 run #${{ github.run_number }} 构建。"
+          echo "已发布 $TAG"
+
+      # 一个 release ≈ 540MB（三个包），留太多没意义。保留最近 3 个，其余连
+      # git tag 一起删；legacy 的 frontend-assets 也会在这条规则下被清掉。
+      - name: 清理旧 release（保留最近 3 个）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # 按创建时间倒序，跳过前 3 个
+          OLD=$(gh release list --repo "${{ github.repository }}" --limit 100 \
+                  --exclude-drafts --json tagName --jq '.[3:][] | .tagName')
+          if [ -z "$OLD" ]; then
+            echo "没有需要清理的 release"
+            exit 0
+          fi
+          printf '%s\n' "$OLD" | while read -r tag; do
+            [ -n "$tag" ] || continue
+            echo "删除旧 release：$tag"
+            gh release delete "$tag" --repo "${{ github.repository }}" --yes --cleanup-tag
+          done

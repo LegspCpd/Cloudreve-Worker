@@ -4,8 +4,9 @@
  * [assets] 使用。前端源码不入库，按以下顺序获取：
  *
  *   1. frontend/index.html 已存在 → 直接用（上次构建/部署留下的产物）。
- *   2. 本仓库 GitHub Release（tag `frontend-assets`）里的 frontend.tar.gz
- *      → 下载解压，秒级完成。私有仓库或没发过 Release 会 404，自动走 3。
+ *   2. 本仓库 GitHub Release 里的预构建包（每次构建新建一个 release，
+ *      tag 形如 frontend-20261129-57）→ 下载解压，秒级完成。
+ *      私有仓库或没发过 Release 会 404，自动走 3。
  *   3. 拉取上游 cloudreve/frontend 源码（固定 COMMIT，与上游 .gitmodules
  *      一致），在本机/构建机上 yarn install + vite build。
  *
@@ -49,7 +50,43 @@ const SRC_DIR = path.join(ROOT, '_frontend-src');
 /** 上游 .gitmodules 固定的前端提交，更新前端版本就改这里。 */
 const COMMIT = 'c7b6fa5288ed0490a5589ddff4f56ea1f96a5315';
 const UPSTREAM_TARBALL = `https://codeload.github.com/cloudreve/frontend/tar.gz/${COMMIT}`;
-const RELEASE_TAG = 'frontend-assets';
+
+/**
+ * 预构建包挂在「每次构建新建的那个 release」上（tag 形如
+ * `frontend-20261129-57`），所以优先用 `releases/latest/download` —— GitHub
+ * 会把它解析到最新的一个非预发布 release，不需要知道具体 tag。
+ *
+ * 找不到时再查一次 API 往更早的 release 里翻：分支构建也会发 release，
+ * 如果最新那个是别的补丁指纹构建的，main 需要的包就在更前面的某个 release 里。
+ * `FRONTEND_RELEASE_TAG` 可以强制指定（回滚到某个旧包时用）。
+ */
+function releaseDownloadUrl(slug, asset, tag) {
+  const pinned = (tag ?? process.env.FRONTEND_RELEASE_TAG ?? '').trim();
+  return pinned
+    ? `https://github.com/${slug}/releases/download/${pinned}/${asset}`
+    : `https://github.com/${slug}/releases/latest/download/${asset}`;
+}
+
+/** 在最近若干个 release 里找带这个包的 tag。失败（离线 / 限流）就返回 null。 */
+async function findAssetReleaseTag(slug, asset, limit = 10) {
+  const token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN || '';
+  try {
+    const res = await fetch(`https://api.github.com/repos/${slug}/releases?per_page=${limit}`, {
+      headers: {
+        Accept: 'application/vnd.github+json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+    });
+    if (!res.ok) return null;
+    const rels = await res.json();
+    for (const r of rels) {
+      if (Array.isArray(r.assets) && r.assets.some((a) => a.name === asset)) return r.tag_name;
+    }
+  } catch {
+    /* 交给源码构建兜底 */
+  }
+  return null;
+}
 
 /**
  * 预构建包名 = commit + 补丁内容哈希。
@@ -580,9 +617,17 @@ try {
     console.log('  没能解析出仓库标识（GITHUB_REPOSITORY / git remote 都不可用），跳过预构建包。');
   }
   if (slug && process.env.CLOUDREV_FE_RELEASE !== '0') {
-    const url = `https://github.com/${slug}/releases/download/${RELEASE_TAG}/${RELEASE_ASSET}`;
+    const url = releaseDownloadUrl(slug, RELEASE_ASSET);
     console.log(`  尝试从 Release 下载预构建包：${url}`);
-    const res = await fetchWithRetry(url);
+    let res = await fetchWithRetry(url);
+    // latest 里没有（最新那个 release 是别的补丁指纹构建的）→ 往前翻几个
+    if (!res.ok && !(process.env.FRONTEND_RELEASE_TAG || '').trim()) {
+      const tag = await findAssetReleaseTag(slug, RELEASE_ASSET);
+      if (tag) {
+        console.log(`  最新 release 里没有这个包，改从 ${tag} 下载。`);
+        res = await fetchWithRetry(releaseDownloadUrl(slug, RELEASE_ASSET, tag), 2);
+      }
+    }
     if (res.ok) {
       writeFileSync(TARBALL_PATH, Buffer.from(await res.arrayBuffer()));
       // tar 的路径参数一律用**相对名 + cwd**：Windows 自带的 bsdtar 会把

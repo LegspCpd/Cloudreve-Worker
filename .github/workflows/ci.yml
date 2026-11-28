@@ -147,9 +147,9 @@ jobs:
       - name: EdgeOne 云函数产物一致性
         run: node scripts/build-edgeone.mjs --check
 
-      # 前端预构建包（三版本）统一由 build-frontend.yml 构建并发布到
-      # Release（tag frontend-assets）。这里只消费，不再自己发布 —— 两边
-      # 各发一份会在 Release 上互相覆盖，且本地无法构建导致产物对不上。
+      # 前端预构建包（三版本）统一由 build-frontend.yml 构建并发布（每次构建
+      # 新建一个 release）。这里只消费，不再自己发布 —— 两边各发一份会在
+      # Release 上互相覆盖，且本地无法构建导致产物对不上。
 
   # 真的把 Worker 发布到 Cloudflare；没配 CF secrets 时部署步骤跳过。
   deploy-check:
