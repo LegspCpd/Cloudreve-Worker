@@ -26,8 +26,54 @@ permissions:
   contents: write # 创建 release / 上传 asset / 删除旧 release
 
 jobs:
+  # 同一份补丁指纹只该发一次包。合并分支、改本工作流、手动重跑都会再次触发
+  # 这个 workflow，如果三个包已经躺在某个 release 里，直接跳过，别再花 4 分钟
+  # 和 500MB 重复发一份一模一样的。
+  check:
+    name: Check existing assets
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 三个包是否都已发布过
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          WANT=""
+          for v in cloudflare universal vanilla; do
+            WANT="$WANT $(node scripts/fetch-frontend.mjs --asset-name "$v")"
+          done
+          echo "本次指纹对应的包：$WANT"
+          HAVE=$(gh api "repos/${{ github.repository }}/releases?per_page=10" \
+                   --jq '.[].assets[].name' || true)
+          MISSING=0
+          for a in $WANT; do
+            if printf '%s\n' "$HAVE" | grep -qx "$a"; then
+              echo "已有 $a"
+            else
+              echo "缺 $a"
+              MISSING=1
+            fi
+          done
+          if [ "$MISSING" -eq 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "三个包都已存在，跳过本次构建。"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build ${{ matrix.variant }}
+    needs: check
+    if: needs.check.outputs.skip != 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
