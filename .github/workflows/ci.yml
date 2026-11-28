@@ -311,59 +311,6 @@ jobs:
             exit 1
           }
 
-  # -------------------------------------------------------------------------
-  # 阿里云 ESA（函数和 Pages）：构建校验
-  #
-  #   ESA 是 V8 isolate + 部分 Node APIs，跟 EdgeOne 的 Node 云函数不是一回事：
-  #   没有 net/tls（数据库只能 Neon HTTP、SMTP 直连不可用）、没有 KV 绑定
-  #   （走 DB 兜底）、SPA 导航由 esa.jsonc 的 notFoundStrategy 处理。
-  #   build-esa.mjs 用 platform=browser 打包并把 TCP 相关模块替换成 stub，
-  #   产物 dist-server/esa.js 必须小于 ESA 的 4MB 代码包上限。
-  #
-  #   部署走 ESA 控制台的 GitHub 集成（esa.jsonc 自动生效），或本地
-  #   esa-cli login/deploy。这里不塞没实测过的非交互部署命令。
-  # -------------------------------------------------------------------------
-  esa-build:
-    name: ESA Build Check
-    runs-on: ubuntu-latest
-    env:
-      FRONTEND_VARIANT: cloudflare
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: 缓存前端产物
-        uses: actions/cache@v4
-        with:
-          path: frontend
-          key: frontend-${{ hashFiles('scripts/fetch-frontend.mjs', 'frontend-patches/**') }}-cloudflare
-
-      - name: 安装依赖
-        run: npm install
-
-      - name: 完整构建（前端 + ESA 函数入口）
-        run: node scripts/build-esa.mjs
-
-      - name: 校验产物与 4MB 代码包上限
-        run: |
-          test -s dist/index.html
-          test -s dist-server/esa.js
-          node -e "const b=require('fs').statSync('dist-server/esa.js').size; if(b>4*1024*1024) throw new Error('超过 ESA 4MB 代码包上限: '+b); console.log('esa.js', (b/1024).toFixed(0)+' KiB < 4MB')"
-          grep -q 'singlePageApplication' esa.jsonc
-          ! grep -q 'cloudflare:sockets' dist-server/esa.js
-          ! grep -q 'node:net' dist-server/esa.js
-          ! grep -q 'node:tls' dist-server/esa.js
-
-      - name: 上传部署产物
-        uses: actions/upload-artifact@v4
-        with:
-          name: esa-publish
-          path: |
-            dist/
-            dist-server/
-            esa.jsonc
-          retention-days: 7
+  # 阿里云 ESA 已弃用：控制台 GitHub 集成失效（仓库 0 webhook）、域名 NXDOMAIN，
+  # 不再维护构建与部署。代码文件保留在 api/esa.ts / scripts/build-esa.mjs /
+  # esa.jsonc / src/esa/，哪天要复活直接从 main 构建即可。
