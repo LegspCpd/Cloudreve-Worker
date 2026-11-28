@@ -83,6 +83,24 @@ const fakeUser = (id) => ({
   group: { id: 2, name: 'Default', permission: 'abc' },
 });
 
+/**
+ * cacheFence 会拿 Sql 读写 site_state 里的缓存版本号。这里只实现它用到的
+ * 三条语句（建表 / 读版本号 / 递增版本号），其它 SQL 出现就报错 —— 说明
+ * 测试覆盖的路径变了，需要补 fixture。
+ */
+function makeFakeSql() {
+  const tag = (strings, ...values) => {
+    const text = Array.isArray(strings) ? strings.join('?') : String(strings);
+    if (/CREATE TABLE IF NOT EXISTS site_state/i.test(text)) return Promise.resolve([]);
+    if (/SELECT value FROM site_state/i.test(text)) return Promise.resolve([]);
+    if (/INSERT INTO site_state/i.test(text)) return Promise.resolve([{ value: '1' }]);
+    throw new Error(`测试不应触发其它 SQL：${text.trim().slice(0, 80)}`);
+  };
+  tag.transaction = async () => [];
+  return tag;
+}
+const fakeSql = makeFakeSql();
+
 /** 造一个只在 byIdWithGroup 上计数的假 Sql/Repo 环境。 */
 function makeEnv(kv, dbHits) {
   const sql = () => {
@@ -117,14 +135,14 @@ console.log('── 用户缓存 ──');
     return fakeUser(id);
   };
 
-  const u1 = await getCachedUser(env, {}, 7);
+  const u1 = await getCachedUser(env, fakeSql, 7);
   assert.equal(u1.id, 7);
   assert.equal(dbHits, 1, '首次应回源一次');
   assert.equal(kv.stats.put, 1, '应回填 L2');
 
   // L1 命中：不再打 KV、不再回源
   const kvGetsBefore = kv.stats.get;
-  const u2 = await getCachedUser(env, {}, 7);
+  const u2 = await getCachedUser(env, fakeSql, 7);
   assert.equal(u2.id, 7);
   assert.equal(dbHits, 1, 'L1 命中不该回源');
   assert.equal(kv.stats.get, kvGetsBefore, 'L1 命中不该打 KV');
@@ -134,7 +152,7 @@ console.log('── 用户缓存 ──');
   // 直接把 L1 清掉，模拟 TTL 到期（比 sleep 3s 快）
   clearUserCacheMemory();
   kv.stats.get = 0;
-  const u3 = await getCachedUser(env, {}, 7);
+  const u3 = await getCachedUser(env, fakeSql, 7);
   assert.equal(u3.id, 7);
   assert.equal(dbHits, 1, 'L2 命中后仍不该回源');
   assert.equal(kv.stats.get, 1, 'L1 未命中应查一次 L2');
@@ -146,7 +164,7 @@ console.log('── 用户缓存 ──');
   assert.equal(kv.stats.delete, 1, 'L2 应被删一次');
   clearUserCacheMemory();
   kv.stats.get = 0;
-  await getCachedUser(env, {}, 7);
+  await getCachedUser(env, fakeSql, 7);
   assert.equal(kv.stats.get, 1, '失效后应重新查 L2');
   assert.equal(dbHits, 2, '失效后应重新回源');
   console.log('  ✓ 失效清掉 L1+L2，下次请求重新回源');
@@ -180,7 +198,7 @@ console.log('── 用户缓存 ──');
     await kv2.ns.put('user:v2:7', JSON.stringify(u));
     const repoHit = UserRepo.prototype.byIdWithGroup;
     UserRepo.prototype.byIdWithGroup = async (id) => fakeUser(id);
-    await getCachedUser(env2, {}, 7); // 填 L1
+    await getCachedUser(env2, fakeSql, 7); // 填 L1
     assert.equal(userCacheSize(), 1, `${name}: 前置缓存应存在`);
 
     UserRepo.prototype.byIdWithGroup = repoHit;
@@ -247,7 +265,7 @@ console.log('── 用户缓存 ──');
   // （kvRouter 的角色隔离规则），裸键写进去 getCachedUser 永远读不到。
   await kvFor(env, 'session').put('user:v2:42', JSON.stringify(realUser));
 
-  const revived = await getCachedUser(env, {}, 42);
+  const revived = await getCachedUser(env, fakeSql, 42);
   assert.equal(revived.id, 42);
   assert.ok(revived.created_at instanceof Date, 'created_at 应复原为 Date');
   assert.equal(revived.created_at.toISOString(), '2026-09-21T00:00:00.000Z');
@@ -261,7 +279,7 @@ console.log('── 用户缓存 ──');
   // 损坏的 L2 条目（缺 group）→ 按未命中回源兜底
   clearUserCacheMemory();
   await kvFor(env, 'session').put('user:v2:43', JSON.stringify({ id: 43, email: 'x@x.com' }));
-  const u43 = await getCachedUser(env, {}, 43);
+  const u43 = await getCachedUser(env, fakeSql, 43);
   assert.equal(u43.id, 43);
   assert.equal(dbHits, 1, '坏形状条目应回源兜底');
   console.log('  ✓ 损坏的 L2 条目按未命中处理，安全回源');
@@ -278,13 +296,13 @@ console.log('── 用户缓存 ──');
   await warmUserCache(env2, realUser);
   assert.equal(kv2.stats.put, 1, '预热应写一次 L2');
   assert.equal(userCacheSize(), 1, '预热应写 L1');
-  const warm = await getCachedUser(env2, {}, 42);
+  const warm = await getCachedUser(env2, fakeSql, 42);
   assert.equal(warm.id, 42);
   assert.equal(dbHits, 1, '预热后命中，不该回源');
   assert.equal(kv2.stats.get, 0, 'L1 直接命中，连 KV 都不用读');
   // 预热写入的 L2 条目也要能被另一 isolate 复活（形状正确）
   clearUserCacheMemory();
-  const warm2 = await getCachedUser(env2, {}, 42);
+  const warm2 = await getCachedUser(env2, fakeSql, 42);
   assert.ok(warm2.created_at instanceof Date, '预热条目复活后 Date 应保留');
   assert.ok(warm2.group.permissions instanceof Uint8Array, '预热条目复活后权限位应保留');
   console.log('  ✓ warmUserCache：L1/L2 双写，跨 isolate 复活形状正确');
