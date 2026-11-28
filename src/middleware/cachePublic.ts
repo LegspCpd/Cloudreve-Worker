@@ -29,6 +29,9 @@ const SHARE_LIST_PATH = '/api/v4/file';
 function isCacheable(c: Context<Bindings>): boolean {
   if (c.req.method !== 'GET') return false;
   const p = c.req.path;
+  // 自定义页脚代码：站点级、与用户无关，登录态拿到的也是同一份，可以跨用户缓存
+  // （所以这里不看 Authorization）。
+  if (p === FOOTER_PATH) return true;
   // 站点配置里含登录态用户的私有信息（email/组权限/容量/个人设置），绝不能
   // 进跨用户的 public 边缘缓存，否则用户 A 的隐私会被用户 B 命中、登录/匿名
   // 态也会互相错乱。只缓存匿名版（未带 Authorization）；登录版由 cacheAuthed
@@ -61,6 +64,8 @@ function ttlOf(c: Context<Bindings>): number {
 
 const CONFIG_RE = /^\/api\/v4\/site\/config\//;
 const PING_RE = /^\/api\/v4\/site\/ping$/;
+/** 页面里的 __edge_site_script 注入脚本每次加载都会拉一次（见 site.ts）。 */
+const FOOTER_PATH = '/api/v4/site/footer';
 
 /**
  * 缓存键：路径 + 请求的 Origin。
