@@ -267,6 +267,18 @@ function patchIndexHtml({ platformExtras = true } = {}) {
     finalHtml = finalHtml.replace('</head>', `  ${iconsTag}\n  </head>`);
   }
 
+  // 自定义页脚代码运行时注入（设置键 siteScript）。见 SITE_SCRIPT_SYNC_SCRIPT。
+  // 有标记就整段替换：预构建包里可能烘焙过旧版逻辑，跳过的话更新永远上不去。
+  const footerTag = `<script>${SITE_SCRIPT_SYNC_SCRIPT}</script>`;
+  if (/<script>\s*\/\* __edge_site_script \*\/[\s\S]*?<\/script>/.test(finalHtml)) {
+    finalHtml = finalHtml.replace(
+      /<script>\s*\/\* __edge_site_script \*\/[\s\S]*?<\/script>/,
+      footerTag,
+    );
+  } else {
+    finalHtml = finalHtml.replace('</body>', `  ${footerTag}\n</body>`);
+  }
+
   // 白屏自愈只在 cloudflare 版本注入：这是治 CF Assets 的
   // `not_found_handling = "single-page-application"` 把缺失 chunk 回成 200 HTML
   // 的坑，EdgeOne/ESA 没有这个行为，注进去只会多一次无意义的 6s 定时检查。
@@ -348,6 +360,85 @@ const SELF_HEAL_SCRIPT = `/* __edge_self_heal */
       setTimeout(function () { location.reload(); }, 800);
     }).catch(function () {});
   }, 6000);
+})();`;
+
+/**
+ * 自定义页脚代码的运行时注入（后台「站点信息 → 自定义页脚」，设置键 siteScript）。
+ *
+ * 原版 Go 在 middleware/frontend.go 每次返回 index.html 时把模板里的
+ * `{siteScript}` 换成这段内容。边缘版是静态前端，构建期只能填空串，服务端
+ * 替换又只覆盖走 Worker 的 HTML 路由 —— 静态层直出的页面（CF 的 /home 等
+ * 前端路由、EO 的全部页面）拿不到，后台填了页脚代码却毫无变化。
+ *
+ * 这里运行时拉 /api/v4/site/footer 自己插到 body 末尾，三个平台、所有路由一致。
+ * innerHTML 插进来的 <script> 是惰性的不会执行，所以脚本节点要逐个重建。
+ * ES5、零依赖。
+ */
+const SITE_SCRIPT_SYNC_SCRIPT = `/* __edge_site_script */
+(function () {
+  var ENDPOINT = '/api/v4/site/footer';
+  var applied = null;
+  var nodes = [];
+
+  function clear() {
+    for (var i = 0; i < nodes.length; i++) {
+      if (nodes[i].parentNode) nodes[i].parentNode.removeChild(nodes[i]);
+    }
+    nodes = [];
+  }
+
+  function apply(html) {
+    if (html === applied) return;
+    applied = html;
+    clear();
+    if (!html) return;
+    // 用游离容器解析，再把子节点逐个搬到 body：不额外套 div，CSS 里的
+    // body > footer 这类选择器不会失效；也保住原有兄弟顺序。
+    var holder = document.createElement('div');
+    holder.innerHTML = html;
+    var scripts = [];
+    var node = holder.firstChild;
+    while (node) {
+      var next = node.nextSibling;
+      if (node.tagName && String(node.tagName).toLowerCase() === 'script') {
+        scripts.push(node);
+        holder.removeChild(node);
+      } else {
+        document.body.appendChild(node);
+        nodes.push(node);
+      }
+      node = next;
+    }
+    // 脚本最后按原顺序重建。动态插入的脚本默认 async，src 的置 false 才保序。
+    for (var j = 0; j < scripts.length; j++) {
+      var old = scripts[j];
+      var el = document.createElement('script');
+      for (var k = 0; k < old.attributes.length; k++) {
+        el.setAttribute(old.attributes[k].name, old.attributes[k].value);
+      }
+      if (el.src) el.async = false;
+      el.text = old.textContent || old.text || '';
+      document.body.appendChild(el);
+      nodes.push(el);
+    }
+  }
+
+  function load() {
+    if (!window.fetch) return;
+    fetch(ENDPOINT, { headers: { Accept: 'application/json' } })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (j) {
+        if (!j || j.code !== 0 || !j.data) return;
+        apply(j.data.script || '');
+      })
+      .catch(function () {});
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', load);
+  } else {
+    load();
+  }
 })();`;
 
 /**

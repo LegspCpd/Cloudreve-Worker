@@ -411,6 +411,22 @@ siteRoutes.get('/cache-status', async (c) => {
 });
 
 
+/**
+ * 自定义页脚 HTML/JS（后台「站点信息 → 自定义页脚」）。
+ *
+ * 原版 Go 在 `middleware/frontend.go` 每次返回 index.html 时把模板里的
+ * `{siteScript}` 换成这段内容。边缘版的前端是静态产物，占位符在构建期就
+ * 被填成了空串，服务端又只对走 Worker 的 HTML 路由做替换（静态层直出的
+ * 页面替换跑不到），结果后台填了页脚代码但页面毫无变化。
+ *
+ * 这里把设置暴露给页面里的 `__edge_site_script` 注入脚本，由它运行时插到
+ * body 末尾 —— 三个平台、所有前端路由行为一致。内容站点级、与用户无关，
+ * 匿名缓存 60s（见 `middleware/cachePublic.ts`）。
+ */
+siteRoutes.get('/footer', (c) => {
+  return ok(c, { script: ctxOf(c).settings.siteScript }) as never;
+});
+
 siteRoutes.get('/config/:section', async (c) => {
   const ctx = ctxOf(c);
   const section = c.req.param('section');
