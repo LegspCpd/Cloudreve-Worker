@@ -30,11 +30,14 @@ name: Build & Deploy
 #
 # 凭据（都是可选的，没配就跳过对应部署）：
 #   CF：       CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID
-#   EdgeOne：  EDGEONE_API_TOKEN —— 必须是 EdgeOne Makers 控制台
-#              「API Token」页签创建的 Token。⚠️ 腾讯云 CAM 的
-#              SecretId / SecretKey 不是这个东西，填进去 CLI 会报
-#              「Invalid EDGEONE_PAGES_API_TOKEN」。
-#              EDGEONE_SECRET_ID 当前不参与部署，仅预留。
+#   EdgeOne：  二选一
+#              · EDGEONE_API_TOKEN —— Makers 控制台「API Token」页签签发
+#              · TENCENTCLOUD_SECRET_ID + TENCENTCLOUD_SECRET_KEY（腾讯云 CAM
+#                密钥）。官方 CLI 不认 AK/SK，所以部署改走 scripts/deploy-edgeone.mjs
+#                （官方 @edgeone/makers-sdk 两种都认）。用 AK/SK 时工作空间 ID
+#                由 DescribeZones(zone-type=pages) 自动查，也可用 vars
+#                EDGEONE_MAKERS_ZONE_ID 指定；账号在哪个站用 vars EDGEONE_REGION
+#                指定（china / global，默认 global）。
 #   ESA：      部署走 ESA 控制台的 GitHub 集成（esa.jsonc），CI 不部署。
 
 on:
@@ -284,18 +287,28 @@ jobs:
     if: github.event_name != 'pull_request'
     env:
       FRONTEND_VARIANT: cloudflare
+      # 两种凭据二选一：API Token（控制台签发）或腾讯云 AK/SK。
+      # 官方 CLI 只吃 Token，所以两条路都走 scripts/deploy-edgeone.mjs（内部用官方 SDK）。
       EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
+      TENCENTCLOUD_SECRET_ID: ${{ secrets.TENCENTCLOUD_SECRET_ID }}
+      TENCENTCLOUD_SECRET_KEY: ${{ secrets.TENCENTCLOUD_SECRET_KEY }}
+      EDGEONE_MAKERS_ZONE_ID: ${{ vars.EDGEONE_MAKERS_ZONE_ID }}
       EDGEONE_PROJECT: ${{ vars.EDGEONE_PROJECT }}
       EDGEONE_ENV: ${{ vars.EDGEONE_ENV }}
+      EDGEONE_REGION: ${{ vars.EDGEONE_REGION }}
     steps:
       - name: 检查部署凭据
         id: creds
         run: |
           if [ -n "$EDGEONE_API_TOKEN" ]; then
             echo "ok=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::用 EDGEONE_API_TOKEN 部署"
+          elif [ -n "$TENCENTCLOUD_SECRET_ID" ] && [ -n "$TENCENTCLOUD_SECRET_KEY" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::用腾讯云 AK/SK 部署"
           else
             echo "ok=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::未配置 EDGEONE_API_TOKEN，跳过 EdgeOne 部署"
+            echo "::notice::未配置 EdgeOne 凭据（EDGEONE_API_TOKEN 或 TENCENTCLOUD_SECRET_ID/KEY），跳过部署"
           fi
 
       - name: 下载构建产物
@@ -305,16 +318,13 @@ jobs:
           name: edgeone-publish
           path: edgeone-publish
 
+      - name: 安装依赖
+        if: steps.creds.outputs.ok == 'true'
+        run: npm install
+
       - name: 部署到 EdgeOne Makers
         if: steps.creds.outputs.ok == 'true'
-        run: |
-          PROJECT="${EDGEONE_PROJECT:-cloudreve-worker-edgeone}"
-          npx --yes edgeone makers deploy ./edgeone-publish \
-            -n "$PROJECT" -t "$EDGEONE_API_TOKEN" \
-            -e "${EDGEONE_ENV:-production}" -a global || {
-            echo "::error::EdgeOne 部署失败。EDGEONE_API_TOKEN 必须是 Makers 控制台「API Token」页签创建的 Token，不是腾讯云 CAM 的 SecretId / SecretKey。"
-            exit 1
-          }
+        run: node scripts/deploy-edgeone.mjs
 
   # 阿里云 ESA 已弃用：控制台 GitHub 集成失效（仓库 0 webhook）、域名 NXDOMAIN，
   # 不再维护构建与部署。代码文件保留在 api/esa.ts / scripts/build-esa.mjs /
