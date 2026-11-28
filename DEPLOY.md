@@ -96,7 +96,7 @@ Workers & Pages → Create → 选你 fork 的仓库，只填两格：
 | 阿里云 OSS | 类型 `oss`，Endpoint `https://oss-cn-hangzhou.aliyuncs.com`，区域也填 `oss-cn-hangzhou`，桶名不要带域名 |
 | 腾讯云 COS | 类型 `cos`，Endpoint `https://cos.ap-guangzhou.myqcloud.com`，区域 `ap-guangzhou` |
 | 华为云 OBS | 类型 `obs`，Endpoint `https://obs.cn-north-4.myhuaweicloud.com`，**区域必填**，不填会按 `us-east-1` 签名然后全部 403 |
-| 金山 KS3 | 类型 `ks3`，Endpoint `https://s3.cn-beijing.ksyun.com`，区域 `cn-beijing` |
+| 金山 KS3 | 类型 `ks3`，Endpoint `https://ks3-cn-beijing.ksyuncs.com`（按地区换 `cn-shanghai` / `cn-guangzhou` 等），区域填 `BEIJING` 这种大写英文名。2022-07-08 之后建的桶只能用三级域名（`<桶名>.ks3-cn-beijing.ksyuncs.com`）访问，别再勾 path style |
 | 七牛 Kodo | 类型 `qiniu`，Endpoint 必须是 **S3 兼容端点** `https://s3.cn-east-1.qiniucs.com`，不是 `upload.qiniup.com`；桶名填**「S3 空间名」**（空间名全局唯一时跟显示名一样，否则七牛另分配一个，填错 404，空间概览里能查到） |
 | OneDrive / SharePoint | 类型 `onedrive`，还得在策略页点授权跳微软登录。授权过期了要重新授权 |
 | 又拍云 | 类型 `upyun`，填空间名、操作员、密码、加速域名 |

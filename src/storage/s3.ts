@@ -9,7 +9,8 @@
  *   - `qiniu` → 七牛 Kodo（S3 兼容端点 `https://s3.<region>.qiniucs.com`。
  *     官方兼容文档只覆盖 S3 的一个子集：桶名必须填**「S3 空间名」**——空间名
  *     全局唯一时两者相同，否则七牛会另分配一个名字，填展示名会 404）
- *   - `ks3`   → 金山 KS3（`https://s3.<region>.ksyun.com`）
+ *   - `ks3`   → 金山 KS3（`https://ks3-cn-beijing.ksyuncs.com`，region 用
+ *     `BEIJING` 这种大写英文名；2022-07-08 后创建的桶只支持三级域名）
  *
  * 与上游驱动共享同一套策略字段（见 inventory/policy.go）：
  *   - 端点 `policy.server`（或 `settings.server_side_endpoint`）
