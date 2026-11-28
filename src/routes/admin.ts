@@ -389,11 +389,17 @@ adminRoutes.patch('/settings', async (c) => {
     } else {
       saved[key] = strValue;
     }
-
-    await sql`
-      INSERT INTO settings (name, value) VALUES (${key}, ${saved[key]})
-      ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = now()
-    `;
+  }
+  // 一次 PATCH 的所有键必须在同一个事务里提交。逐条自提交时，并发的
+  // loadSettings 回源可能读到「A 已改、B 未改」的混合快照，而这次读又会被
+  // 回填进 KV —— 于是半数改动被旧值盖掉，且看起来像随机失效。
+  if (Object.keys(saved).length > 0) {
+    await sql.transaction(
+      Object.entries(saved).map(([key, value]) => sql`
+        INSERT INTO settings (name, value) VALUES (${key}, ${value})
+        ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = now()
+      `),
+    );
   }
   await invalidateSettings(ctx.env);
 

@@ -943,6 +943,34 @@ async function moveLockRoots(c: AppRequest, fromPath: string, toPath: string): P
   }
 }
 
+/**
+ * 同一个 principal 的锁操作在本 isolate 内串行。
+ *
+ * 原来的 LOCK 是 check-then-set：`loadLocks` 读到无冲突 → `putLock` 写入，
+ * 两个并发 LOCK 都能读到「无冲突」再各自写，exclusive 互斥失效。KV 没有
+ * CAS，DB 方案又要把整个锁表搬走（DAV 的多锁 overlap 无法用单条 SQL 表达）。
+ * 这里在 isolate 内把检查+写入串成一个临界区；跨 isolate 仍靠 KV 传播 +
+ * 客户端 LOCK 成功才写文件的惯例兜底（与既有锁一致性取舍一致）。
+ */
+const lockQueues = new Map<number, Promise<unknown>>();
+
+async function withLockQueue<T>(key: number, fn: () => Promise<T>): Promise<T> {
+  const prev = lockQueues.get(key) ?? Promise.resolve();
+  // 前一任务失败也要让后面的跑起来（then 的第二参数）。
+  const run = prev.then(fn, fn);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  lockQueues.set(key, tail);
+  try {
+    return await run;
+  } finally {
+    // 只有自己仍是队尾时才删，避免把后一个任务的前驱引用清掉
+    if (lockQueues.get(key) === tail) lockQueues.delete(key);
+  }
+}
+
 davRoutes.on('LOCK', '*', async (c) => {
   const ctx = ctxOf(c);
   const uri = targetUri(c);
@@ -954,67 +982,69 @@ davRoutes.on('LOCK', '*', async (c) => {
   const bodyText = await c.req.text();
   const info = parseLockInfo(bodyText);
 
-  // —— 续期：无实体，token 在 If 头里 ——
-  if (!info) {
-    const lists = parseIfHeader(c.req.header('If'));
-    const tokens = new Set<string>();
-    for (const list of lists) {
-      for (const cond of list.conditions) if (!cond.not && cond.token) tokens.add(cond.token);
+  return withLockQueue(davAccountOf(c).owner_id, async () => {
+    // —— 续期：无实体，token 在 If 头里 ——
+    if (!info) {
+      const lists = parseIfHeader(c.req.header('If'));
+      const tokens = new Set<string>();
+      for (const list of lists) {
+        for (const cond of list.conditions) if (!cond.not && cond.token) tokens.add(cond.token);
+      }
+      const hit = (await loadLocks(kv, davAccountOf(c).owner_id)).find(
+        (lock) => tokens.has(lock.token) && lockCovers(lock.path, lock.depth, decodedPath(uri)),
+      );
+      if (!hit) return c.body(null, 412);
+      if (hit.principal !== ctx.user!.id) return c.body(null, 403);
+      const raw = await kv.get(lockKey(hit.token));
+      if (!raw) return c.body(null, 412);
+      const lock = JSON.parse(raw) as DavLock;
+      lock.expiresAt = Date.now() + ttl * 1000;
+      await putLock(kv, lock, ttl);
+      return lockResponse(c, lock, 200);
     }
-    const hit = (await loadLocks(kv, davAccountOf(c).owner_id)).find(
-      (lock) => tokens.has(lock.token) && lockCovers(lock.path, lock.depth, decodedPath(uri)),
+
+    // —— 新建锁 ——
+    const depth: LockDepth = (c.req.header('Depth') ?? 'infinity').trim() === '0' ? '0' : 'infinity';
+
+    let file = await fs.resolve(uri);
+    let created = false;
+    if (!file) {
+      // RFC 4918 §7.3：锁一个还不存在的 URL → 先建一个空资源
+      try {
+        await fs.create(uri, 'file', { errOnConflict: true });
+        file = await fs.mustResolve(uri);
+        created = true;
+      } catch {
+        return c.body(null, 409);
+      }
+    }
+    const isDir = isFolderRow(fs, file);
+
+    const path = decodedPath(uri);
+    const existingLocks = await loadLocks(kv, davAccountOf(c).owner_id);
+    const overlap = existingLocks.filter(
+      (lock) => lockCovers(lock.path, lock.depth, path) || lockCovers(path, depth, lock.path),
     );
-    if (!hit) return c.body(null, 412);
-    if (hit.principal !== ctx.user!.id) return c.body(null, 403);
-    const raw = await kv.get(lockKey(hit.token));
-    if (!raw) return c.body(null, 412);
-    const lock = JSON.parse(raw) as DavLock;
-    lock.expiresAt = Date.now() + ttl * 1000;
-    await putLock(kv, lock, ttl);
-    return lockResponse(c, lock, 200);
-  }
-
-  // —— 新建锁 ——
-  const depth: LockDepth = (c.req.header('Depth') ?? 'infinity').trim() === '0' ? '0' : 'infinity';
-
-  let file = await fs.resolve(uri);
-  let created = false;
-  if (!file) {
-    // RFC 4918 §7.3：锁一个还不存在的 URL → 先建一个空资源
-    try {
-      await fs.create(uri, 'file', { errOnConflict: true });
-      file = await fs.mustResolve(uri);
-      created = true;
-    } catch {
-      return c.body(null, 409);
+    // exclusive 与任何锁冲突；shared 只在撞上 exclusive 时冲突（RFC 4918 §6.1）
+    if (overlap.some((lock) => lock.scope === 'exclusive' || info.scope === 'exclusive')) {
+      return c.body(null, 423);
     }
-  }
-  const isDir = isFolderRow(fs, file);
 
-  const path = decodedPath(uri);
-  const existingLocks = await loadLocks(kv, davAccountOf(c).owner_id);
-  const overlap = existingLocks.filter(
-    (lock) => lockCovers(lock.path, lock.depth, path) || lockCovers(path, depth, lock.path),
-  );
-  // exclusive 与任何锁冲突；shared 只在撞上 exclusive 时冲突（RFC 4918 §6.1）
-  if (overlap.some((lock) => lock.scope === 'exclusive' || info.scope === 'exclusive')) {
-    return c.body(null, 423);
-  }
-
-  const now = Date.now();
-  const lock: DavLock = {
-    token: crypto.randomUUID(),
-    path,
-    isDir,
-    depth,
-    scope: info.scope,
-    owner: info.owner,
-    principal: ctx.user!.id,
-    createdAt: now,
-    expiresAt: now + ttl * 1000,
-  };
-  await putLock(kv, lock, ttl);
-  return lockResponse(c, lock, created ? 201 : 200);
+    const now = Date.now();
+    const lock: DavLock = {
+      token: crypto.randomUUID(),
+      path,
+      isDir,
+      depth,
+      scope: info.scope,
+      owner: info.owner,
+      principal: ctx.user!.id,
+      createdAt: now,
+      expiresAt: now + ttl * 1000,
+    };
+    await putLock(kv, lock, ttl);
+    return lockResponse(c, lock, created ? 201 : 200);
+  });
 });
 
 davRoutes.on('UNLOCK', '*', async (c) => {
@@ -1025,12 +1055,16 @@ davRoutes.on('UNLOCK', '*', async (c) => {
   const kv = kvFor(ctx.env, 'upload');
   const token = parseLockToken(c.req.header('Lock-Token'));
   if (!token) return c.body(null, 409);
-  const raw = await kv.get(lockKey(token));
-  if (!raw) return c.body(null, 409);
-  const lock = JSON.parse(raw) as DavLock;
-  // Lock-Token 必须指向覆盖该资源的锁（RFC 4918 §9.11）
-  if (!lockCovers(lock.path, lock.depth, decodedPath(uri))) return c.body(null, 409);
-  if (lock.principal !== ctx.user!.id) return c.body(null, 403);
-  await kv.delete(lockKey(token));
-  return c.body(null, 204);
+  // 与 LOCK 共用队列：解锁的「读→校验→删」也是 check-then-set，
+  // 不串行的话可能越过一个正在建立的锁，或删掉别人的新锁。
+  return withLockQueue(davAccountOf(c).owner_id, async () => {
+    const raw = await kv.get(lockKey(token));
+    if (!raw) return c.body(null, 409);
+    const lock = JSON.parse(raw) as DavLock;
+    // Lock-Token 必须指向覆盖该资源的锁（RFC 4918 §9.11）
+    if (!lockCovers(lock.path, lock.depth, decodedPath(uri))) return c.body(null, 409);
+    if (lock.principal !== ctx.user!.id) return c.body(null, 403);
+    await kv.delete(lockKey(token));
+    return c.body(null, 204);
+  });
 });

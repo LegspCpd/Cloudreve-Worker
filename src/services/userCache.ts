@@ -33,6 +33,9 @@ import { kvFor } from '../lib/kvRouter';
 import { coloCacheDelete, coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
 import { UserRepo, reviveUserWithGroup } from '../db/repo';
 import type { Sql } from '../db';
+import { beginRefill, bumpCacheGeneration } from '../lib/cacheFence';
+
+const FENCE_DOMAIN = 'user';
 
 /** L1 内存存活时间。短 TTL：只吸收同一 isolate 内的突发并发。 */
 const L1_TTL_MS = 3_000;
@@ -143,25 +146,30 @@ export async function getCachedUser(
     }
   }
 
+  // 回源前开栅栏：查询期间若有人封禁/改组并失效，下面的回填必须放弃。
+  const fence = beginRefill(FENCE_DOMAIN);
   const user = await new UserRepo(sql).byIdWithGroup(id);
   if (!user) return null;
 
   const safe = sanitizeUserForKv(user);
-  // 回填 colo（本地几毫秒）与 KV（远端）。KV 写不阻塞响应：与 settings 的
-  // refill 同款，能拿到 waitUntil 就挂后台；拿不到（测试/无 executionCtx）
-  // 才 await，保证写入不会因请求结束被取消。
-  void coloCachePutJson(COLO_KEY(id), safe, COLO_TTL_S);
-  if (kv) {
-    try {
-      const put = kv
-        .put(USER_KEY(id), JSON.stringify(safe), { expirationTtl: L2_TTL_S })
-        .catch(() => undefined);
-      if (waitUntil) waitUntil(put);
-      else await put;
-    } catch {
-      // KV 绑定异常时静默跳过
+  // 回填 colo（本地几毫秒）与 KV（远端）。栅栏校验放在 writeBack 内部：
+  // waitUntil 是后台执行的，挂后台前的那一次校验挡不住随后插入的失效。
+  const writeBack = async (): Promise<void> => {
+    if (!fence.valid()) return;
+    await coloCachePutJson(COLO_KEY(id), safe, COLO_TTL_S);
+    if (!fence.valid()) return;
+    if (kv) {
+      try {
+        await kv.put(USER_KEY(id), JSON.stringify(safe), { expirationTtl: L2_TTL_S });
+      } catch {
+        // KV 绑定异常时静默跳过
+      }
     }
-  }
+  };
+  // KV 写不阻塞响应：能拿到 waitUntil 就挂后台；拿不到（测试/无 executionCtx）
+  // 才 await，保证写入不会因请求结束被取消。
+  if (waitUntil) waitUntil(writeBack().catch(() => undefined));
+  else await writeBack().catch(() => undefined);
   l1Set(id, user);
   return user;
 }
@@ -191,9 +199,11 @@ export async function invalidateUser(env: Env, id: number): Promise<void> {
  */
 export async function warmUserCache(env: Env, user: UserWithGroup): Promise<void> {
   if (!user || !user.id) return;
+  const fence = beginRefill(FENCE_DOMAIN);
   l1Set(user.id, user);
   const safe = sanitizeUserForKv(user);
-  void coloCachePutJson(COLO_KEY(user.id), safe, COLO_TTL_S);
+  await coloCachePutJson(COLO_KEY(user.id), safe, COLO_TTL_S).catch(() => undefined);
+  if (!fence.valid()) return;
   try {
     await kvFor(env, 'session').put(USER_KEY(user.id), JSON.stringify(safe), {
       expirationTtl: L2_TTL_S,
@@ -234,12 +244,43 @@ export function rememberEnv(env: Env): void {
   currentEnv = env;
 }
 
+/**
+ * 改了组之后失效该组全部用户的缓存。
+ *
+ * UserWithGroup 缓存行里嵌着 group 快照（容量、权限、绑定策略），只清组行
+ * 本身没用 —— 用户缓存里那份还是旧的。管理端改组是低频操作，这里多一次
+ * `SELECT id` 换正确性，值得。
+ */
+export async function evictUsersByGroup(sql: Sql, groupId: number): Promise<void> {
+  let ids: number[] = [];
+  try {
+    const rows = (await sql`SELECT id FROM users WHERE group_users = ${groupId}`) as Array<{
+      id: number | string;
+    }>;
+    ids = rows.map((r) => Number(r.id)).filter((n) => Number.isFinite(n));
+  } catch {
+    // 查不到就只清 L1 里能对上的（见下），KV/colo 靠 TTL 兜底
+  }
+  bumpCacheGeneration(FENCE_DOMAIN);
+  // 遍历 L1 兜底：跨 isolate 的跨组用户查不全时，本 isolate 至少不漏。
+  for (const cachedId of Array.from(l1.keys())) {
+    const u = l1.get(cachedId)?.user;
+    if (u && (u as unknown as { group_users?: number }).group_users === groupId) ids.push(cachedId);
+  }
+  for (const id of new Set(ids)) {
+    await evictUserCache(id);
+  }
+}
+
 /** 清掉某用户的 L1 + L2 缓存。repo 写方法内部调用。 */
 export async function evictUserCache(id: number): Promise<void> {
+  // 先抬代际在途回填才会自我否决；必须在清缓存之前。
+  bumpCacheGeneration(FENCE_DOMAIN);
   l1.delete(id);
   // 本 colo 的副本必须同步删，否则改了容量/权限后同节点后续请求还能从
   // colo 读到旧用户（最长 COLO_TTL_S）。其它 colo 靠 TTL 与 KV 传播兜底。
-  void coloCacheDelete(COLO_KEY(id));
+  // 必须 await：void 的删除会与紧随其后的回填竞争，谁后落地谁赢。
+  await coloCacheDelete(COLO_KEY(id));
   const env = currentEnv;
   if (!env) return;
   try {

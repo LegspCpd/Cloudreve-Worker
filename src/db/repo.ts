@@ -708,6 +708,24 @@ const GROUP_POLICY_CACHE_TTL_MS = 60_000;
 const groupPolicyIdCache = new Map<number, { at: number; ids: number[] }>();
 
 export class GroupRepo {
+  /**
+   * 改组后失效该组全部用户的缓存。
+   *
+   * UserWithGroup 缓存行里嵌了 group 快照（权限/容量/绑定策略），只动组表
+   * 不清用户缓存的话，用户侧最长 L2_TTL 看到的还是旧组。fail-open：失效
+   * 失败不该让管理端的写操作失败，TTL 会兜底。
+   */
+  private async touchUsersCache(groupId: number): Promise<void> {
+    try {
+      const { evictUsersByGroup } = await import('../services/userCache');
+      await evictUsersByGroup(this.sql, groupId);
+      const { coloCacheDelete } = await import('../lib/coloCache');
+      await coloCacheDelete(`grouppol:${groupId}`);
+    } catch {
+      // 失效失败不影响写操作
+    }
+  }
+
   private sql: Sql;
   /** 绑定到一个具体的数据库客户端；库的选择由调用方决定（见 db/shard.ts）。 */
   constructor(sql: Sql) {
@@ -782,6 +800,7 @@ export class GroupRepo {
         updated_at        = now()
       WHERE id = ${id}
     `;
+    await this.touchUsersCache(id);
   }
 
   /** 只更新非 null 的字段版本，供后台表单使用。 */
@@ -822,12 +841,14 @@ export class GroupRepo {
         UPDATE groups SET storage_policy_id = ${args.storagePolicyId}, updated_at = now() WHERE id = ${id}
       `;
     }
+    await this.touchUsersCache(id);
   }
 
   async softDelete(id: number): Promise<void> {
     await this.sql`
       UPDATE groups SET deleted_at = now(), updated_at = now() WHERE id = ${id}
     `;
+    await this.touchUsersCache(id);
   }
 
   async countUsers(id: number): Promise<number> {
@@ -865,8 +886,14 @@ export class GroupRepo {
   /** 整体替换组的策略集；空数组 = 清空全部绑定。 */
   async setPolicyIds(id: number, policyIds: number[]): Promise<void> {
     groupPolicyIdCache.delete(id);
-    void coloCacheDelete(`grouppol:${id}`);
-    groupPolicyIdCache.delete(id);
+    await coloCacheDelete(`grouppol:${id}`);
+    // 用户缓存行里嵌了这个组的 storage_policy_id，也要失效
+    try {
+      const { evictUsersByGroup } = await import('../services/userCache');
+      await evictUsersByGroup(this.sql, id);
+    } catch {
+      /* TTL 兜底 */
+    }
     await this.sql.transaction([
       this.sql`DELETE FROM group_storage_policies WHERE group_id = ${id}`,
       ...policyIds.map(
@@ -974,6 +1001,25 @@ export class PolicyRepo {
       await evictPolicyCache(id);
     } catch {
       // 缓存失效失败不该让写操作失败：TTL 会兜底
+    }
+    // 组→策略视图的 colo 副本里存的是完整策略行，改了策略内容（server /
+    // 密钥 / 上传限制）后这份也是旧的。查出引用它的组并清掉，否则用户侧
+    // 列目录/上传仍用老策略，最长 300s。
+    try {
+      const rows = (await this.sql`
+        SELECT group_id FROM group_storage_policies WHERE policy_id = ${id}
+        UNION
+        SELECT id AS group_id FROM groups WHERE storage_policy_id = ${id}
+      `) as Array<{ group_id: number | string }>;
+      const { coloCacheDelete } = await import('../lib/coloCache');
+      for (const r of rows) {
+        const gid = Number(r.group_id);
+        if (!Number.isFinite(gid)) continue;
+        groupPolicyIdCache.delete(gid);
+        await coloCacheDelete(`grouppol:${gid}`);
+      }
+    } catch {
+      // 同上，TTL 兜底
     }
   }
 

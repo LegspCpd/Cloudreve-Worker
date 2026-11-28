@@ -13,6 +13,10 @@ import { randomString } from '../lib/crypto';
 import { resolveDb, type DbHandle } from '../db/shard';
 import { kvFor } from '../lib/kvRouter';
 import { coloCacheDelete, coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
+import { beginRefill, bumpCacheGeneration } from '../lib/cacheFence';
+
+/** 代际栅栏域名。所有 settings 缓存的失效/回填都用它。 */
+const FENCE_DOMAIN = 'settings';
 
 const KV_CACHE_KEY = 'settings:all:v1';
 /**
@@ -356,6 +360,9 @@ async function refillSettingsFromDb(
   db: DbHandle = resolveDb(env),
   waitUntil?: WaitUntil,
 ): Promise<Map<string, string>> {
+  // 回源前开栅栏。读库到写缓存之间若有人改了设置并失效，下面写回时
+  // fence.valid() 为 false，这份旧快照就只用于本次请求，绝不污染缓存。
+  const fence = beginRefill(FENCE_DOMAIN);
   const sql = db.sql;
   // 空闲后（Neon 免费版会自动休眠计算节点）第一条查询偶尔会撞上瞬态错误，
   // 定时任务一小时才来一次，正好踩在这个场景上 —— 限流/网络抖动统一退避重试。
@@ -371,20 +378,26 @@ async function refillSettingsFromDb(
     if (!map.has(k)) map.set(k, v);
   }
 
+  if (!fence.valid()) return map; // 读库期间已被失效：旧快照只本次用，不写回
+
   const obj: Record<string, string> = {};
   for (const [k, v] of map) obj[k] = v;
-  // KV 写是这条冷不路径上最后一个大开销（跨区写入几百毫秒），而响应并不需要
-  // 等它 —— 有 waitUntil 就挂后台，让「设置已就绪」与「KV 回填」解耦。
-  // 没传 waitUntil（cron / 测试）时照旧 await，行为不变。
-  const put = kvFor(env, 'site')
-    .put(KV_CACHE_KEY, JSON.stringify(obj), { expirationTtl: KV_CACHE_TTL })
-    .catch(() => {
+  // waitUntil 里的回填在**后台**落地，校验必须在那个 Promise 内部再做一次
+  // —— 在挂后台之前查一次、后台真正写时已经过了几十毫秒，失效仍可能插进来。
+  const writeBack = async (): Promise<void> => {
+    if (!fence.valid()) return;
+    try {
+      await kvFor(env, 'site').put(KV_CACHE_KEY, JSON.stringify(obj), {
+        expirationTtl: KV_CACHE_TTL,
+      });
+    } catch {
       /* 回填失败只是下次还得回源，不影响本次结果 */
-    });
-  if (waitUntil) waitUntil(put);
-  else await put;
-  // 顺手写一份 colo 副本，给本节点后续的冷 isolate 用（Cache API 写是本地的，几毫秒）
-  await coloCachePutJson(COLO_CACHE_KEY, obj, COLO_CACHE_TTL_S);
+    }
+    if (!fence.valid()) return;
+    await coloCachePutJson(COLO_CACHE_KEY, obj, COLO_CACHE_TTL_S);
+  };
+  if (waitUntil) waitUntil(writeBack());
+  else await writeBack();
   return map;
 }
 
@@ -426,7 +439,14 @@ export async function refreshSettingsCache(env: Env): Promise<boolean> {
 
 /** 后台改设置后调用，让 KV 缓存失效（内存缓存与 colo 副本一并清掉）。 */
 export async function invalidateSettings(env: Env): Promise<void> {
+  // 顺序：先抬代际 → 再清三层缓存。反过来时，在途回填可能在「清完缓存」
+  // 与「抬代际」之间落地，写成旧值且不再被栅栏否决。
+  bumpCacheGeneration(FENCE_DOMAIN);
   memoryCache = null;
+  // 预取的 Promise 同样握着一份旧快照：冷启动时 prefetch 与自举失效并发，
+  // 不清它的话消费端仍能拿到失效前读的那份（provider 直接持有那个 Map，
+  // 不再经过任何缓存层）。清掉后消费端会回退到 loadSettings 重新读。
+  prefetched = null;
   await Promise.all([
     kvFor(env, 'site').delete(KV_CACHE_KEY),
     // 只删得掉当前 colo 的副本，其它节点最多晚 COLO_MAX_AGE_S 秒（与 KV 的
