@@ -5,7 +5,7 @@ name: Build Frontend
 # 三个包都挂在那一个 release 上：
 #   cloudflare  全补丁 + _headers + 白屏自愈（CF Workers 默认）
 #   universal   前端源码补丁，无 CF 专有的 _headers / 自愈（EdgeOne、ESA）
-#   vanilla     纯上游 c7b6fa5，无补丁（对照/回滚）
+#   vanilla     纯上游 f36227ec，无补丁（对照/回滚）
 #
 # 为什么不再往固定的 frontend-assets 里追加：那个 release 攒了 40 多个历史包、
 # 500 多 MB，既看不出哪一版是最新的，也没法回滚。现在一个 release = 一次构建，
