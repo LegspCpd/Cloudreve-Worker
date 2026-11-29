@@ -22,7 +22,7 @@ import {
   type ShareAcl,
 } from './share-rules';
 import { hitRateLimit, RATE_LIMITS } from '../lib/rateLimit';
-import type { FileRow, GroupRow, ShareRow, UserRow } from '../db/types';
+import type { FileRow, GroupRow, ShareProps, ShareRow, UserRow } from '../db/types';
 import { FileType, GroupPermission } from '../lib/boolset';
 import {
   AppError,
@@ -163,6 +163,7 @@ export class ShareService {
     // 上限防御：避免有人填极大值把下载者积分一次性扣爆
     if (score > 1_000_000_000) throw Err.param('Score is too large');
 
+    const acl = normalizeShareAcl(params.acl);
     const share = await this.ctx.shares.create({
       fileId: file.id,
       userId: user.id,
@@ -175,7 +176,7 @@ export class ShareService {
         show_read_me: params.show_readme === true,
         disable_download: params.disable_download === true,
         writable: params.writable === true,
-        ...(normalizeShareAcl(params.acl) ? { acl: normalizeShareAcl(params.acl) } : {}),
+        ...(acl ? { acl } : {}),
       },
     });
 
@@ -233,18 +234,31 @@ export class ShareService {
     if (Number.isNaN(score)) throw Err.param('Invalid score');
     if (score > 1_000_000_000) throw Err.param('Score is too large');
 
+    // props 是整列覆盖。官方前端的编辑对话框只回传 password / expire /
+    // downloads 这几项，`writable` 和 `acl` 它根本不发 —— 直接按 params 重建
+    // 就会把这两个静默清掉（改个过期时间，可写分享就变只读了）。
+    // 所以先把旧值铺开，再按「传了才改」的语义叠上去。
+    const prev = (share.props ?? {}) as ShareProps;
+    const nextProps: ShareProps = {
+      ...prev,
+      share_view: params.share_view === true,
+      show_read_me: params.show_readme === true,
+      disable_download: params.disable_download === true,
+      writable: params.writable !== undefined ? params.writable === true : prev.writable === true,
+    };
+    // acl 传了才动：空数组 / 不合法 = 显式清空，没传 = 保持原样。
+    if (params.acl !== undefined) {
+      const acl = normalizeShareAcl(params.acl);
+      if (acl) nextProps.acl = acl;
+      else delete nextProps.acl;
+    }
+
     await this.ctx.shares.update(shareId, {
       password,
       expires,
       remainDownloads,
       score,
-      props: {
-        share_view: params.share_view === true,
-        show_read_me: params.show_readme === true,
-        disable_download: params.disable_download === true,
-        writable: params.writable === true,
-        ...(normalizeShareAcl(params.acl) ? { acl: normalizeShareAcl(params.acl) } : {}),
-      },
+      props: nextProps as unknown as Record<string, unknown>,
     });
 
     logAudit(this.ctx, 'edit_share', user.id, { share_id: shareId });

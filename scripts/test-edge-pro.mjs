@@ -162,8 +162,27 @@ console.log('接线:');
   // --- 分享白名单 ---
   const share = read('src/services/share.ts');
   check('创建分享接收 acl', /acl\?: unknown/.test(share));
-  check('创建与编辑都写入 props.acl', (share.match(/normalizeShareAcl\(params\.acl\)/g) || []).length >= 4);
+  check('创建时写入 props.acl', /\.\.\.\(acl \? \{ acl \} : \{\}\)/.test(share));
+  check('编辑时写入 props.acl', /nextProps\.acl = acl/.test(share));
+  check('编辑不冲掉旧的 writable', /prev\.writable === true/.test(share));
   check('分享详情拒绝名单外的人', /shareAclAllows\(/.test(share));
+
+  // --- 可写分享的按钮显隐 ---
+  // 前端完全靠 capability 位决定显示哪些按钮，后端不补位的话分享页永远只读
+  const shareStart = fsSrc.lastIndexOf('case FileSystemType.Share:');
+  const shareBranch = fsSrc.slice(
+    shareStart,
+    fsSrc.indexOf('case FileSystemType.Trash:', shareStart),
+  );
+  check(
+    '写能力位只在可写分享里加',
+    /if \(this\.activeShare\?\.writable\) \{\s*flags\.push\(NC\.CreateFile, NC\.RenameFile, NC\.UploadFile/.test(
+      shareBranch,
+    ),
+  );
+  check('只读分享的初始能力位不含写', !/DownloadFile,\s*NC\.ListChildren[\s\S]{0,200}?NC\.UploadFile/.test(
+    shareBranch.slice(0, shareBranch.indexOf('if (this.activeShare')),
+  ));
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

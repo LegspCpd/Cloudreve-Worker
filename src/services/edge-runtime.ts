@@ -11,9 +11,6 @@
  * 登录页和分享页，任何一处抛错都可能影响页面本身。
  */
 
-/** 前端视频播放器用的伪协议前缀（`VideoViewer.tsx` 的 CrMaskedPrefix）。 */
-const MASKED_PREFIX = 'https://cloudreve_masked/';
-
 /**
  * 视频封面抓取。
  *
@@ -21,20 +18,22 @@ const MASKED_PREFIX = 'https://cloudreve_masked/';
  * 所以让播放器自己截一帧回传，存进 `metadata` 的 `thumb:cover`，之后缩略图接口
  * 直接吐这张图（`DownloadService.thumb`）。
  *
- * 定位当前播放的是哪个文件：播放器会先把 `src` 设成
- * `https://cloudreve_masked/cloudreve://my/a.mp4` 再换成真实签名地址，所以钩
- * `HTMLMediaElement.prototype.src` 的 setter 把 URI 记在元素上，比解析真实
- * URL（可能是存储桶直链，认不出文件）可靠。
+ * 定位当前播放的是哪个文件：mp4 走的是 `art.switchUrl(真实地址)`，那个地址长
+ * `https://<站点>/api/v4/file/content/<entityHash>/<speed>/<name>?sign=…`
+ * （`DownloadService.buildProxyUrl`），entityHash 就明摆在路径里。m3u8 才用
+ * `https://cloudreve_masked/…` 伪协议，而那条路 video.src 会被 hls.js 换成
+ * blob:，本来就截不了 —— 所以只认 content 路径。
  *
- * 已知限制：如果视频是**跨域直链**播放且存储桶没给 CORS，canvas 会被污染，
- * `toDataURL` 抛 SecurityError，这种情况直接放弃 —— 宁可没有封面，也不能为了
- * 封面去改 `crossOrigin` 把播放本身弄挂。
+ * 已知限制：
+ * - 存储桶直链播放（策略开了 download_url 之类）地址里没有 entityHash，跳过。
+ * - 跨域直链且桶没给 CORS 时 canvas 被污染，`toDataURL` 抛 SecurityError，
+ *   直接放弃 —— 宁可没有封面，也不能为了封面去改 `crossOrigin` 把播放弄挂。
  */
 const VIDEO_COVER_SCRIPT = `(function () {
   if (window.__edgeVideoCover) return;
   window.__edgeVideoCover = 1;
-  var MASK = ${JSON.stringify(MASKED_PREFIX)};
-  var ENDPOINT = '/api/v4/videocover';
+  var ENDPOINT = '/api/v4/file/videocover';
+  var RE_ENTITY = new RegExp('/file/content/([A-Za-z0-9_-]{4,64})/');
   var MAXW = 640;
   var QUALITY = 0.72;
   var auth = '';
@@ -42,6 +41,11 @@ const VIDEO_COVER_SCRIPT = `(function () {
   var tries = {};
 
   function lower(k) { return String(k || '').toLowerCase(); }
+
+  function entityOf(s) {
+    var m = RE_ENTITY.exec(String(s || ''));
+    return m ? m[1] : '';
+  }
 
   function headerOf(h, name) {
     try {
@@ -98,9 +102,8 @@ const VIDEO_COVER_SCRIPT = `(function () {
         get: desc.get,
         set: function (v) {
           try {
-            var s = String(v || '');
-            var uri = s.indexOf(MASK) === 0 ? s.slice(MASK.length) : s;
-            if (uri.indexOf('cloudreve://') === 0) this.__crUri = uri;
+            var ent = entityOf(v);
+            if (ent) this.__crEntity = ent;
           } catch (e) {}
           return desc.set.call(this, v);
         }
@@ -142,8 +145,8 @@ const VIDEO_COVER_SCRIPT = `(function () {
     return { data: cv.toDataURL('image/jpeg', QUALITY), dark: dark };
   }
 
-  function upload(uri, data) {
-    done[uri] = 1;
+  function upload(entity, data) {
+    done[entity] = 1;
     var headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
     if (auth) headers.Authorization = auth;
     var send = window.fetch;
@@ -151,15 +154,15 @@ const VIDEO_COVER_SCRIPT = `(function () {
     send(ENDPOINT, {
       method: 'POST',
       headers: headers,
-      body: JSON.stringify({ uri: uri, data: data }),
+      body: JSON.stringify({ entity: entity, data: data }),
       credentials: 'same-origin'
     })
       .then(function (r) {
         if (r && r.ok) return;
         // 没登进来、被限速、封面已经存在之外的失败都允许下次再试
-        done[uri] = 0;
+        done[entity] = 0;
       })
-      .catch(function () { done[uri] = 0; });
+      .catch(function () { done[entity] = 0; });
   }
 
   function attach(video) {
@@ -168,11 +171,11 @@ const VIDEO_COVER_SCRIPT = `(function () {
     var seeked = false;
 
     function attempt() {
-      var uri = video.__crUri;
-      if (!uri || done[uri]) return;
+      var ent = video.__crEntity;
+      if (!ent || done[ent]) return;
       if (!video.videoWidth) return;
-      if ((tries[uri] = (tries[uri] || 0) + 1) > 6) {
-        done[uri] = 1;
+      if ((tries[ent] = (tries[ent] || 0) + 1) > 6) {
+        done[ent] = 1;
         return;
       }
       var shot;
@@ -180,7 +183,7 @@ const VIDEO_COVER_SCRIPT = `(function () {
         shot = grab(video);
       } catch (e) {
         // canvas 被跨域内容污染 —— 这个文件放弃
-        done[uri] = 1;
+        done[ent] = 1;
         return;
       }
       if (!shot) return;
@@ -189,7 +192,7 @@ const VIDEO_COVER_SCRIPT = `(function () {
         try { video.currentTime = Math.min(1, video.duration / 10); } catch (e) {}
         return; // seeked 事件会再调一次
       }
-      upload(uri, shot.data);
+      upload(ent, shot.data);
     }
 
     var events = ['loadeddata', 'seeked', 'playing'];

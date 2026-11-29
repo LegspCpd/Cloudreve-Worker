@@ -254,6 +254,31 @@ MT管理器、Alist / OpenList、rclone、Cyberduck 都验证过，账号密码�
 | 老文件没有元数据 | `POST /api/v4/admin/media/backfill`，一次 200 个，返回里的 `remaining` 是还剩多少，调到 0 就补完 |
 | 关掉 | 后台设置 `thumb_video_cover_enabled=0` 不再注入截图脚本；`media_meta_ffprobe` / `media_meta_music` / `media_meta_exif` 控制上传时的解析 |
 
+### 分享与权限
+
+| 事 | 怎么做 |
+|---|---|
+| 可写分享 | 分享设置里勾「允许访客上传与编辑」。访客能看到上传 / 新建文件夹 / 重命名 / 删除，写入以**你的身份**落盘、占**你的**容量 |
+| 可写分享的限制 | 只能操作分享目录以内；必须登录（不给匿名写）；同一次上传的分片跟属主配额算 |
+| 分享白名单 | 只有 API，官方前端没有这个界面。见下 |
+| 2FA 二次验证 | `reauth_2fa=1` 后改密码、删账号要带 TOTP。**官方前端那两个表单没有验证码输入框**，开了会直接失败，除非你自己打了前端补丁 |
+
+白名单的用法 —— 建分享或改分享时传 `acl`：
+
+```bash
+# 只给 3、7 号用户和 2 号用户组看
+curl -X PUT https://pan.example.com/api/v4/share \
+  -H "Authorization: Bearer <token>" -H 'Content-Type: application/json' \
+  -d '{"uri":"cloudreve://my/docs","acl":{"users":[3,7],"groups":[2]}}'
+
+# 清空白名单（变回谁拿到链接都能看）
+curl -X POST https://pan.example.com/api/v4/share/<shareId> \
+  -H "Authorization: Bearer <token>" -H 'Content-Type: application/json' \
+  -d '{"uri":"cloudreve://my/docs","acl":{}}'
+```
+
+名单外的人打开分享链接一律看到「链接已过期」，看不到分享是否存在、有没有密码。属主自己不受名单限制。
+
 ## 7. 多 KV
 
 单 KV 并发一高会撞写入限速。`KV_COUNT` 设成 2 到 5 之后按角色分开：
