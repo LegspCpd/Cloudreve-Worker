@@ -1077,8 +1077,8 @@ export class FileSystemService {
           NC.EnterFolder,
           NC.ModifyProps,
         );
-      case FileSystemType.Share:
-        return BooleanSet.fromFlags(
+      case FileSystemType.Share: {
+        const flags: number[] = [
           NC.DownloadFile,
           NC.ListChildren,
           NC.GenerateThumb,
@@ -1087,7 +1087,20 @@ export class FileSystemService {
           NC.VersionControl,
           NC.EnterFolder,
           NC.ModifyProps,
-        );
+        ];
+        // 可写分享：前端**完全**靠 capability 位决定按钮显隐（右键菜单的
+        // `canUpdate` 查的就是 upload_file，新建目录查 create_file），所以这里
+        // 补上写位，分享页自己就会冒出「上传 / 新建文件夹 / 重命名 / 删除」，
+        // 一行前端代码都不用改。
+        //
+        // `activeShare` 由 resolveShare 填 —— 列目录、buildFileResponse 之前都
+        // 解析过父目录，不额外打库。真没解析到（单文件分享直取 file/info）就
+        // 退化成只读，前端少几个按钮而已，写接口那边仍会再闸一次。
+        if (this.activeShare?.writable) {
+          flags.push(NC.CreateFile, NC.RenameFile, NC.UploadFile, NC.DeleteFile, NC.SoftDelete);
+        }
+        return BooleanSet.fromFlags(...flags);
+      }
       case FileSystemType.Trash:
         return BooleanSet.fromFlags(
           NC.ListChildren,

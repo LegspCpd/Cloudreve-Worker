@@ -71,7 +71,8 @@ console.log('语法:');
 // ---------------------------------------------------------------------------
 // 最小 DOM / 媒体元素 / canvas
 // ---------------------------------------------------------------------------
-const MASK = 'https://cloudreve_masked/';
+const contentUrl = (hash, name = 'a.mp4') =>
+  `https://pan.test/api/v4/file/content/${hash}/0/${name}?sign=x`;
 
 /**
  * @param {object} opt
@@ -208,7 +209,7 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 const settle = () => new Promise((r) => setTimeout(r, 400));
 
 // ---------------------------------------------------------------------------
-// [2] 基本链路：masked src → 记 URI → loadeddata → 回传封面
+// [2] 基本链路：content 地址 → 记 entity → loadeddata → 回传封面
 // ---------------------------------------------------------------------------
 console.log('封面回传:');
 {
@@ -218,15 +219,15 @@ console.log('封面回传:');
   w.window.fetch('/api/v4/file', { headers: { Authorization: 'Bearer app-token' } });
   await tick();
 
-  video.src = `${MASK}cloudreve://my/videos/a.mp4`;
-  check('masked src 被记录成 URI', video.__crUri === 'cloudreve://my/videos/a.mp4', String(video.__crUri));
+  video.src = contentUrl('EaAAaa11', 'a.mp4');
+  check('content 地址里的 entity 被记下', video.__crEntity === 'EaAAaa11', String(video.__crEntity));
 
   video.emit('loadeddata');
   await tick();
   check('截到一帧并回传', w.state.posts.length === 1, `posts=${w.state.posts.length}`);
   const post = w.state.posts[0];
-  check('回传地址是 /api/v4/videocover', post?.url === '/api/v4/videocover', String(post?.url));
-  check('带上了 URI', post?.body?.uri === 'cloudreve://my/videos/a.mp4', JSON.stringify(post?.body?.uri));
+  check('回传地址是 /api/v4/file/videocover', post?.url === '/api/v4/file/videocover', String(post?.url));
+  check('带上了 entity', post?.body?.entity === 'EaAAaa11', JSON.stringify(post?.body?.entity));
   check('带上了页面自己的 Authorization', post?.headers?.Authorization === 'Bearer app-token', String(post?.headers?.Authorization));
   check('是 JPEG data URL', String(post?.body?.data).startsWith('data:image/jpeg;base64,'));
 
@@ -235,9 +236,9 @@ console.log('封面回传:');
   await tick();
   check('同一文件不重复回传', w.state.posts.length === 1, `posts=${w.state.posts.length}`);
 
-  // 真实签名地址覆盖 src 时不能把记下的 URI 弄丢
-  video.src = '/api/v4/file/content/abc/s/a.mp4?sign=x';
-  check('换成真实地址后 URI 还在', video.__crUri === 'cloudreve://my/videos/a.mp4', String(video.__crUri));
+  // 换视频时 entity 要跟着换（否则第二个文件会顶掉第一个的封面）
+  video.src = contentUrl('EbBBbb22', 'b.mp4');
+  check('换视频后 entity 跟着换', video.__crEntity === 'EbBBbb22', String(video.__crEntity));
 }
 
 // ---------------------------------------------------------------------------
@@ -247,7 +248,7 @@ console.log('黑场处理:');
 {
   const w = makeWorld({ luma: 2, videos: 1 });
   const video = w.video;
-  video.src = `${MASK}cloudreve://my/b.mp4`;
+  video.src = contentUrl('EcCCcc33', 'c.mp4');
   video.emit('loadeddata');
   await tick();
   check('全黑首帧不回传', w.state.posts.length === 0, `posts=${w.state.posts.length}`);
@@ -266,7 +267,7 @@ console.log('跨域污染:');
 {
   const w = makeWorld({ tainted: true, videos: 1 });
   const video = w.video;
-  video.src = `${MASK}cloudreve://my/c.mp4`;
+  video.src = contentUrl('EdDDdd44', 'd.mp4');
   let threw = false;
   try {
     video.emit('loadeddata');
@@ -286,7 +287,7 @@ console.log('失败重试:');
   const w = makeWorld({ videos: 1 });
   w.state.ok = false;
   const video = w.video;
-  video.src = `${MASK}cloudreve://my/d.mp4`;
+  video.src = contentUrl('EeEEee55', 'e.mp4');
   video.emit('loadeddata');
   await tick();
   check('第一次回传失败', w.state.posts.length === 1, `posts=${w.state.posts.length}`);
@@ -304,7 +305,7 @@ console.log('后插入的播放器:');
 {
   const w = makeWorld();
   const video = w.makeVideo(); // 脚本已经跑完，这条是后加的
-  video.src = `${MASK}cloudreve://my/e.mp4`;
+  video.src = contentUrl('EfFFff66', 'f.mp4');
   video.emit('loadeddata');
   await tick();
   check('没扫到之前不动作', w.state.posts.length === 0, `posts=${w.state.posts.length}`);
@@ -324,7 +325,25 @@ console.log('空页面:');
 }
 
 // ---------------------------------------------------------------------------
-// [8] 静态接线检查
+// [8] 认不出的地址：直链 / 伪协议都不动作
+// ---------------------------------------------------------------------------
+console.log('认不出的地址:');
+{
+  const w = makeWorld({ videos: 1 });
+  const video = w.video;
+  video.src = 'https://bucket.oss-cn-hangzhou.aliyuncs.com/videos/x.mp4?Expires=1';
+  check('直链不记 entity', !video.__crEntity, String(video.__crEntity));
+  video.emit('loadeddata');
+  await tick();
+  check('直链不上传', w.state.posts.length === 0, `posts=${w.state.posts.length}`);
+
+  const w2 = makeWorld({ videos: 1 });
+  w2.video.src = 'https://cloudreve_masked/cloudreve://my/y.m3u8';
+  check('m3u8 伪协议不记 entity', !w2.video.__crEntity, String(w2.video.__crEntity));
+}
+
+// ---------------------------------------------------------------------------
+// [9] 静态接线检查
 // ---------------------------------------------------------------------------
 console.log('接线:');
 {

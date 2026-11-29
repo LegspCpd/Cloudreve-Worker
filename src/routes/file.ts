@@ -562,10 +562,14 @@ fileRoutes.post('/videocover', async (c) => {
     fileId = row.id;
     ownerId = row.owner_id;
   } else {
+    // 按实体哈希反查文件。走 file_entities 而不是 files.primary_entity：
+    // 播放器可能放的是历史版本，那时 primary_entity 指向的是最新版实体。
     const entityId = ctx.codec.decodeEntityID(body.entity!);
     if (entityId === null) return fail(c, Err.fileNotFound());
     const found = (await ctx.sql`
-      SELECT id, owner_id FROM files WHERE primary_entity = ${entityId} LIMIT 1
+      SELECT f.id, f.owner_id FROM file_entities fe
+      JOIN files f ON f.id = fe.file_id
+      WHERE fe.entity_id = ${entityId} LIMIT 1
     `) as unknown as Array<{ id: number; owner_id: number }>;
     if (!found[0]) return fail(c, Err.fileNotFound());
     fileId = found[0].id;
