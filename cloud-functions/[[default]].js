@@ -1833,6 +1833,24 @@ WHERE sp.id = s.id;
     }
   } catch (e) {}
 
+  // \u6709\u7684\u64AD\u653E\u5668\u7528 setAttribute \u800C\u4E0D\u662F .src \u8D4B\u503C\u3002DOM \u89C4\u8303\u91CC setAttribute
+  // **\u4E0D\u4F1A**\u8D70 prototype \u4E0A\u7684 setter\uFF0C\u4E0A\u9762\u90A3\u4E2A\u94A9\u5B50\u5C31\u6293\u4E0D\u5230\uFF0C\u6240\u4EE5\u518D\u6765\u4E00\u6761\u3002
+  try {
+    var elProto = window.Element ? window.Element.prototype : Element.prototype;
+    var setAttr = elProto && elProto.setAttribute;
+    if (setAttr) {
+      elProto.setAttribute = function (name, value) {
+        try {
+          if (this && String(this.tagName).toUpperCase() === 'VIDEO' && lower(name) === 'src') {
+            var ea = entityOf(value);
+            if (ea) this.__crEntity = ea;
+          }
+        } catch (e) {}
+        return setAttr.apply(this, arguments);
+      };
+    }
+  } catch (e) {}
+
   /** \u622A\u4E00\u5E27\u3002\u8FD4\u56DE null \u8868\u793A\u8FD9\u4E2A\u5143\u7D20\u6CA1\u6CD5\u622A\uFF08\u5C3A\u5BF8\u6CA1\u51FA\u6765\uFF09\u3002 */
   function grab(video) {
     var vw = video.videoWidth;
