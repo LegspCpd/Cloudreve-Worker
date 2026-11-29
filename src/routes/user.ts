@@ -168,6 +168,9 @@ userRoutes.get('/setting', async (c) => {
       // `passwordless`（service/user/response.go:30），前端也按 `passwordless` 读。
       passwordless: !ctx.user.password,
       two_fa_enabled: Boolean(ctx.user.two_factor_secret),
+      // edge 扩展：改密码是否需要两步验证码（reauth_2fa 站点开关），
+      // SecuritySetting 补丁据此显示验证码输入框。
+      reauth_2fa: ctx.settings.getBool('reauth_2fa', false),
       passkeys: await new PasskeyService(ctx, c.env, ctx.codec).list(ctx.user),
       disable_view_sync: settings.disable_view_sync === true,
       share_links_in_profile: settings.share_links_in_profile ?? '',

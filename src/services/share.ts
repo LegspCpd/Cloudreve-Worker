@@ -91,8 +91,8 @@ export interface ShareResponse {
   disable_download?: boolean;
   /** 允许访客写入（仅属主可见） */
   writable?: boolean;
-  /** 访问白名单（仅属主可见，没配就不下发） */
-  acl?: ShareAcl;
+  /** 访问白名单（仅属主可见，没配就不下发）。下发的是 hashid，回传时服务端解码。 */
+  acl?: { users?: string[]; groups?: string[] };
   source_uri?: string;
   /** 付费分享价格（积分）。0 表示免费。 */
   score?: number;
@@ -165,7 +165,7 @@ export class ShareService {
     // 上限防御：避免有人填极大值把下载者积分一次性扣爆
     if (score > 1_000_000_000) throw Err.param('Score is too large');
 
-    const acl = normalizeShareAcl(params.acl);
+    const acl = normalizeShareAcl(this.decodeAclIds(params.acl));
     const share = await this.ctx.shares.create({
       fileId: file.id,
       userId: user.id,
@@ -268,7 +268,7 @@ export class ShareService {
     if (params.writable !== undefined) nextProps.writable = params.writable === true;
     // acl 传了才动：空数组 / 不合法 = 显式清空，没传 = 保持原样。
     if (params.acl !== undefined) {
-      const acl = normalizeShareAcl(params.acl);
+      const acl = normalizeShareAcl(this.decodeAclIds(params.acl));
       if (acl) nextProps.acl = acl;
       else delete nextProps.acl;
     }
@@ -600,7 +600,11 @@ export class ShareService {
       // 白名单只对属主下发 —— 访客拿到用户 id 列表等于泄露内部用户表。
       const acl = share.props?.acl as ShareAcl | undefined;
       if (acl && ((acl.users?.length ?? 0) > 0 || (acl.groups?.length ?? 0) > 0)) {
-        res.acl = acl;
+        // 下发 hashid：前端白名单 UI 直接展示/编辑这串字符，回传时再解码。
+        res.acl = {
+          users: (acl.users ?? []).map((id) => this.ctx.codec.encodeUserID(id)),
+          groups: (acl.groups ?? []).map((id) => this.ctx.codec.encodeGroupID(id)),
+        };
       }
       if (includeSource && share.file_shares) {
         const file = await this.ctx.files.byId(share.file_shares);
@@ -733,6 +737,32 @@ export class ShareService {
    * 校验分享可用性，返回分享对应的源文件。规则与 `fs.resolveShare`
    * （share navigator）完全一致，见 `share-rules.ts`。
    */
+  /**
+   * 白名单入参归一：元素可以是数字 id、数字字符串或 hashid（前端 UI 传
+   * hashid）。解不出来的一律给 -1 —— normalizeShareAcl 的 `> 0` 校验会丢掉。
+   */
+  private decodeAclIds(raw: unknown): unknown {
+    if (!raw || typeof raw !== 'object') return raw;
+    const src = raw as { users?: unknown; groups?: unknown };
+    const dec = (v: unknown, kind: 'user' | 'group'): unknown => {
+      if (!Array.isArray(v)) return v;
+      return v.map((item) => {
+        if (typeof item === 'number' && Number.isInteger(item) && item > 0) return item;
+        if (typeof item === 'string') {
+          const t = item.trim();
+          if (/^\d+$/.test(t)) return Number(t);
+          if (t !== '') {
+            const id =
+              kind === 'user' ? this.ctx.codec.decodeUserID(t) : this.ctx.codec.decodeGroupID(t);
+            return id ?? -1;
+          }
+        }
+        return -1;
+      });
+    };
+    return { users: dec(src.users, 'user'), groups: dec(src.groups, 'group') };
+  }
+
   async resolveShareSource(
     shareHashId: string,
     password?: string,
@@ -749,6 +779,18 @@ export class ShareService {
 
     const isOwner = this.ctx.user !== undefined && this.ctx.user.id === share.user_shares;
     if (share.password && !isOwner && (password ?? '') !== share.password) {
+      // /share/save 是独立的匿名入口，导航器那条限速管不到这里；不补就是
+      // 一个无限速的爆破口（和 share/info 同款问题，同款药方）。
+      const gate = await hitRateLimit(this.ctx.env, {
+        ...RATE_LIMITS.sharePassword,
+        id: String(share.id),
+      });
+      if (!gate.ok) {
+        throw new AppError(
+          CodeRateLimited,
+          `Too many password attempts, retry in ${gate.retryAfter}s`,
+        );
+      }
       throw new AppError(CodeIncorrectPassword, 'Incorrect share password');
     }
 

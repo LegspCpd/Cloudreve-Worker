@@ -44,6 +44,11 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
     },
   }),
   maxEditSize: '52428800',
+  // WOPI / Office 在线编辑会话有效期（秒）。上游默认 36000（10h）；
+  // 之前硬编码 3600，长文档编辑到一小时会被打断。
+  viewer_session_timeout: '36000',
+  // 自定义 MIME 映射（`{ "ext": "mime/type" }` 的 JSON），合并进内置表。
+  mime_mapping: '{}',
   custom_nav_items: '[]',
   // 自定义 HTML 注入点，对应 pkg/setting 的 CustomHTML
   headless_footer_html: '',
