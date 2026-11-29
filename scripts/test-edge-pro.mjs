@@ -164,8 +164,11 @@ console.log('接线:');
   check('创建分享接收 acl', /acl\?: unknown/.test(share));
   check('创建时写入 props.acl', /\.\.\.\(acl \? \{ acl \} : \{\}\)/.test(share));
   check('编辑时写入 props.acl', /nextProps\.acl = acl/.test(share));
-  check('编辑不冲掉旧的 writable', /prev\.writable === true/.test(share));
+  check('编辑不冲掉旧的 writable', /if \(params\.writable !== undefined\) nextProps\.writable/.test(share));
   check('分享详情拒绝名单外的人', /shareAclAllows\(/.test(share));
+  // 服务层接了没用 —— 路由不把 body.acl 透传下来的话，这个功能等于不存在
+  check('路由透传 acl', /acl: body\.acl/.test(read('src/routes/share.ts')));
+  check('属主能看到自己配的白名单', /res\.acl = acl/.test(share));
 
   // --- 可写分享的按钮显隐 ---
   // 前端完全靠 capability 位决定显示哪些按钮，后端不补位的话分享页永远只读
