@@ -67,6 +67,8 @@ shareRoutes.put('/', async (c) => {
       score: body.score as number | undefined,
       disable_download: body.disable_download as boolean | undefined,
       writable: body.writable as boolean | undefined,
+      // 访问白名单。不传 = 不动（编辑时保持原样），空对象 = 清空。
+      acl: body.acl,
     });
     // 原版创建分享的 data 是字符串
     return ok(c, url);
@@ -94,6 +96,8 @@ shareRoutes.post('/:id', async (c) => {
       score: body.score as number | undefined,
       disable_download: body.disable_download as boolean | undefined,
       writable: body.writable as boolean | undefined,
+      // 访问白名单。不传 = 不动（编辑时保持原样），空对象 = 清空。
+      acl: body.acl,
     });
     return ok(c, url);
   } catch (e) {

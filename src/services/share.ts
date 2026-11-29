@@ -91,6 +91,8 @@ export interface ShareResponse {
   disable_download?: boolean;
   /** 允许访客写入（仅属主可见） */
   writable?: boolean;
+  /** 访问白名单（仅属主可见，没配就不下发） */
+  acl?: ShareAcl;
   source_uri?: string;
   /** 付费分享价格（积分）。0 表示免费。 */
   score?: number;
@@ -217,35 +219,53 @@ export class ShareService {
       throw new AppError(CodeNotFound, 'share link not found');
     }
 
-    let password = params.password?.trim() || null;
-    if (password && !/^[a-zA-Z0-9]{1,32}$/.test(password)) {
-      throw Err.param('Password must be alphanumeric and at most 32 characters');
+    // repo 层是「undefined = 不动」。这里跟着这个语义走：只有调用方真传了
+    // 才算，否则一个只想改 writable 的 PATCH 会把密码、过期时间、限次、
+    // 价格一起清掉（官方前端每次都全传，不受影响）。
+    let password: string | null | undefined;
+    if (params.password !== undefined) {
+      password = params.password.trim() || null;
+      if (password && !/^[a-zA-Z0-9]{1,32}$/.test(password)) {
+        throw Err.param('Password must be alphanumeric and at most 32 characters');
+      }
     }
     if (params.is_private && !password) {
       password = randomString(8).toLowerCase();
     }
 
-    const expire = Number(params.expire ?? 0);
-    const expires = expire > 0 ? new Date(Date.now() + expire * 1000) : null;
-    const remainDownloads =
-      params.downloads && params.downloads > 0 ? Number(params.downloads) : null;
+    let expires: Date | null | undefined;
+    if (params.expire !== undefined) {
+      const expire = Number(params.expire ?? 0);
+      expires = expire > 0 ? new Date(Date.now() + expire * 1000) : null;
+    }
 
-    const score = params.score !== undefined ? Math.max(0, Math.floor(Number(params.score))) : 0;
-    if (Number.isNaN(score)) throw Err.param('Invalid score');
-    if (score > 1_000_000_000) throw Err.param('Score is too large');
+    let remainDownloads: number | null | undefined;
+    if (params.downloads !== undefined) {
+      remainDownloads =
+        params.downloads && params.downloads > 0 ? Number(params.downloads) : null;
+    }
+
+    let score: number | undefined;
+    if (params.score !== undefined) {
+      score = Math.max(0, Math.floor(Number(params.score)));
+      if (Number.isNaN(score)) throw Err.param('Invalid score');
+      // 上限防御：避免有人填极大值把下载者积分一次性扣爆
+      if (score > 1_000_000_000) throw Err.param('Score is too large');
+    }
 
     // props 是整列覆盖。官方前端的编辑对话框只回传 password / expire /
-    // downloads 这几项，`writable` 和 `acl` 它根本不发 —— 直接按 params 重建
-    // 就会把这两个静默清掉（改个过期时间，可写分享就变只读了）。
-    // 所以先把旧值铺开，再按「传了才改」的语义叠上去。
+    // downloads / share_view / disable_download / writable，`show_readme`
+    // 和 `acl` 它根本不发 —— 直接按 params 重建就会把这几项静默清掉
+    // （改个过期时间，可写分享就变只读、README 就没了）。
+    // 所以先铺开旧值，再按「传了才改」的语义叠上去。
     const prev = (share.props ?? {}) as ShareProps;
-    const nextProps: ShareProps = {
-      ...prev,
-      share_view: params.share_view === true,
-      show_read_me: params.show_readme === true,
-      disable_download: params.disable_download === true,
-      writable: params.writable !== undefined ? params.writable === true : prev.writable === true,
-    };
+    const nextProps: ShareProps = { ...prev };
+    if (params.share_view !== undefined) nextProps.share_view = params.share_view === true;
+    if (params.show_readme !== undefined) nextProps.show_read_me = params.show_readme === true;
+    if (params.disable_download !== undefined) {
+      nextProps.disable_download = params.disable_download === true;
+    }
+    if (params.writable !== undefined) nextProps.writable = params.writable === true;
     // acl 传了才动：空数组 / 不合法 = 显式清空，没传 = 保持原样。
     if (params.acl !== undefined) {
       const acl = normalizeShareAcl(params.acl);
@@ -264,7 +284,10 @@ export class ShareService {
     logAudit(this.ctx, 'edit_share', user.id, { share_id: shareId });
     // 改密码 / 改成私有 / 改过期时间都要让缓存的匿名列表立刻失效
     await bumpShareEpoch(this.ctx.env);
-    return this.shareUrl(shareId, password);
+    // 没改密码就沿用原来的 —— 否则编辑完返回的分享地址会把密码丢掉，
+    // 前端「复制链接」拿到的是个打不开的地址。
+    const effective = password !== undefined ? password : share.password;
+    return this.shareUrl(shareId, effective ?? undefined);
   }
 
   // -------------------------------------------------------------------------
@@ -574,6 +597,11 @@ export class ShareService {
       res.share_view = share.props?.share_view === true;
       res.disable_download = share.props?.disable_download === true;
       res.writable = share.props?.writable === true;
+      // 白名单只对属主下发 —— 访客拿到用户 id 列表等于泄露内部用户表。
+      const acl = share.props?.acl as ShareAcl | undefined;
+      if (acl && ((acl.users?.length ?? 0) > 0 || (acl.groups?.length ?? 0) > 0)) {
+        res.acl = acl;
+      }
       if (includeSource && share.file_shares) {
         const file = await this.ctx.files.byId(share.file_shares);
         if (file) {
