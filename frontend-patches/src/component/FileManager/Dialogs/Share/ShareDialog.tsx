@@ -36,6 +36,8 @@ const shareToSetting = (share: ShareModel, t: TFunction): ShareSetting => {
     show_readme: share.show_readme,
     disable_download: share.disable_download,
     writable: share.writable,
+    acl_users: (share.acl?.users ?? []).join(", "),
+    acl_groups: (share.acl?.groups ?? []).join(", "),
     downloads: share.remain_downloads != undefined && share.remain_downloads > 0,
     paid: (share.score ?? 0) > 0,
     score: share.score ?? 0,

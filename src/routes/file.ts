@@ -1505,9 +1505,10 @@ fileRoutes.get('/events', async (c) => {
 // 在线查看器会话 + WOPI host
 // ---------------------------------------------------------------------------
 
-/** WOPI 会话缓存键前缀与 TTL（秒）。 */
+/** WOPI 会话缓存键前缀。TTL 读设置 `viewer_session_timeout`（上游默认 10h）。 */
 const WOPI_SESSION_PREFIX = 'wopi_session:';
-const WOPI_SESSION_TTL = 3600;
+const WOPI_SESSION_TTL = (ctx: AppContext): number =>
+  Math.max(300, ctx.settings.getInt('viewer_session_timeout', 36000));
 
 interface WopiSessionCache {
   uid: number;
@@ -1626,14 +1627,14 @@ const viewerSessionHandler = async (c: AppRequest) => {
       token,
     };
     await kvFor(ctx.env, 'upload').put(WOPI_SESSION_PREFIX + sessionId, JSON.stringify(session), {
-      expirationTtl: WOPI_SESSION_TTL,
+      expirationTtl: WOPI_SESSION_TTL(ctx),
     });
 
     return ok(c, {
       session: {
         id: sessionId,
         access_token: token,
-        expires: Date.now() + WOPI_SESSION_TTL * 1000,
+        expires: Date.now() + WOPI_SESSION_TTL(ctx) * 1000,
       },
       ...(wopiSrc ? { wopi_src: wopiSrc } : {}),
     });
@@ -1950,7 +1951,7 @@ async function wopiPutRelative(
     await kvFor(ctx.env, 'upload').put(
       WOPI_SESSION_PREFIX + sessionId,
       JSON.stringify(nextSession),
-      { expirationTtl: WOPI_SESSION_TTL },
+      { expirationTtl: WOPI_SESSION_TTL(ctx) },
     );
 
     const base = ctx.settings.siteUrl.replace(/\/+$/, '');

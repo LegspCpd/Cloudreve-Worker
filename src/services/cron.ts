@@ -71,15 +71,16 @@ export async function runCronTasks(env: Env): Promise<void> {
   }
 
   // 2. 回收站到期清理。
+  let cronCtx: AppContext | null = null;
   try {
     const settings = await loadSettings(env);
-    const appCtx = new AppContext(
+    cronCtx = new AppContext(
       env,
       settings,
       new HashIDCodec(settings.hashIdSalt),
       new JWTService(settings.secretKey),
     );
-    const removed = await new FileSystemService(appCtx).purgeExpiredTrash();
+    const removed = await new FileSystemService(cronCtx).purgeExpiredTrash();
     if (removed > 0) {
       console.log(`trash collector: purged ${removed} expired item(s)`);
     }
@@ -106,5 +107,17 @@ export async function runCronTasks(env: Env): Promise<void> {
     }
   } catch (e) {
     console.error('node task sync failed', describeError(e));
+  }
+
+  // 5. 孤儿实体回收（上游 cron_entity_collect）：release → hardDelete 中途
+  //    崩掉的残留行。24h 宽限期 + 上限 200，单轮查询规模可控。
+  try {
+    if (!cronCtx) throw new Error('app context unavailable');
+    const collected = await new FileSystemService(cronCtx).collectStaleEntities(200);
+    if (collected > 0) {
+      console.log(`entity collect: removed ${collected} stale entity row(s)`);
+    }
+  } catch (e) {
+    console.error('entity collect failed', describeError(e));
   }
 }

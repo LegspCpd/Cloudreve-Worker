@@ -10,6 +10,7 @@ import { toJson, withRetry } from '../db';
 import type { SettingRow } from '../db/types';
 import { DEFAULT_SETTINGS, GENERATED_SETTINGS } from './defaults';
 import { randomString } from '../lib/crypto';
+import { applyMimeMapping } from '../lib/mime';
 import { resolveDb, type DbHandle } from '../db/shard';
 import { kvFor } from '../lib/kvRouter';
 import { coloCacheDelete, coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
@@ -99,6 +100,9 @@ export class SettingsProvider {
     private readonly loaded: Map<string, string>,
   ) {
     this.cache = loaded;
+    // 管理员的自定义 MIME 映射喂给 lib/mime 的模块级表。放构造器是因为
+    // loadSettings 的四条返回路径（内存 / colo / KV / DB）都从这里过。
+    applyMimeMapping(loaded.get('mime_mapping'));
   }
 
   /** 读取原始字符串值，缺失时回落到默认值。 */

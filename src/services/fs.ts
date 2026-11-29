@@ -96,6 +96,7 @@ import {
 import { isShareInvalid, shareAclAllows, type ShareAcl } from './share-rules';
 import { publish } from './events';
 import { RATE_LIMITS, hitRateLimit } from '../lib/rateLimit';
+import { parseSearchFilters } from '../lib/searchQuery';
 import { stageMark } from '../lib/timings';
 import { coloCacheDelete, coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
 import { normalizeFile } from '../db/repo';
@@ -904,27 +905,58 @@ export class FileSystemService {
           ? dir.owner_id
           : null;
 
+    // 高级搜索：URI 带搜索条件时走递归子树查询（上游 navigator.search()）。
+    // 回收站是「file_children IS NULL」的孤立行，递归 CTE 够不着，直接不支持；
+    // 单文件分享的目录行也不是目录，同样跳过。找不到目录（my 根未建）也不搜。
+    const searchFilters = parseSearchFilters(uri.query);
+    const searchDir =
+      searchFilters !== null &&
+      !isTrashRoot &&
+      uri.fsType !== FileSystemType.SharedWithMe &&
+      dir !== null &&
+      dir.type === FileType.Folder
+        ? dir
+        : null;
+    const canSearch = searchDir !== null;
+
     // 父路径只依赖 dir（已解析出来），和列目录彼此无关 —— 并行发，省掉
     // 一整次跨区往返。扁平列表（trash / sharedWithMe）不适用，见下面注释。
     const flatList =
       isTrashRoot || uri.fsType === FileSystemType.SharedWithMe;
 
     t0 = performance.now();
-    const [listed, parentPath] = await Promise.all([
-      this.ctx.files.list({
-        parentId: dir ? dir.id : null,
-        ownerId,
-        trash: isTrashRoot,
-        // 「分享给我」是一棵扁平树，不走 parentId 过滤
-        sharedWithMe: uri.fsType === FileSystemType.SharedWithMe,
-        page: params.page,
-        pageSize,
-        orderBy: whitelist(params.orderBy, ORDER_BY_OPTIONS, 'name'),
-        orderDirection: whitelist(params.orderDirection, ORDER_DIRECTION_OPTIONS, 'asc'),
-        typeFilter: params.typeFilter ?? null,
-      }),
-      flatList ? Promise.resolve(null) : this.parentPathOf(dir),
-    ]);
+    const [listed, parentPath] = canSearch
+      ? await Promise.all([
+          this.ctx.files.searchUnder({
+            rootId: searchDir.id,
+            // my / trash 空间绑属主；分享子树靠 rootId 圈范围
+            ownerId:
+              uri.fsType === FileSystemType.My
+                ? this.ctx.requireUser().id
+                : null,
+            filters: searchFilters!,
+            page: params.page,
+            pageSize,
+            orderBy: params.orderBy,
+            orderDirection: params.orderDirection,
+          }),
+          this.parentPathOf(dir),
+        ])
+      : await Promise.all([
+          this.ctx.files.list({
+            parentId: dir ? dir.id : null,
+            ownerId,
+            trash: isTrashRoot,
+            // 「分享给我」是一棵扁平树，不走 parentId 过滤
+            sharedWithMe: uri.fsType === FileSystemType.SharedWithMe,
+            page: params.page,
+            pageSize,
+            orderBy: whitelist(params.orderBy, ORDER_BY_OPTIONS, 'name'),
+            orderDirection: whitelist(params.orderDirection, ORDER_DIRECTION_OPTIONS, 'asc'),
+            typeFilter: params.typeFilter ?? null,
+          }),
+          flatList ? Promise.resolve(null) : this.parentPathOf(dir),
+        ]);
     stageMark(this.ctx, 'list+path', t0);
     const files = listed.files;
     const total = listed.total;
@@ -1840,6 +1872,44 @@ export class FileSystemService {
 
   private async purge(file: FileRow): Promise<void> {
     await this.purgeMany([file.id]);
+  }
+
+  /**
+   * 定时任务用：清掉引用已归零却还留在库里的实体行。
+   *
+   * 正常路径（purgeMany / capVersions / admin 强制回收）都是
+   * `release → 删对象 → 回冲容量 → hardDelete` 一条龙，引用归零的行不该存在；
+   * 能留下来的只有中间某一步崩了（Worker 被回收、DB 超时）的残留。这里只补
+   * 「删行 + 尽力删对象」，**不做容量回冲** —— 那些路径在崩之前多半已经回冲过，
+   * 再冲一次就是凭空给人加容量。24 小时宽限期避开还在跑的上传会话。
+   * 对应上游 `cron_entity_collect`（pkg/filemanager/manager/recycle.go:46）。
+   */
+  async collectStaleEntities(limit = 200): Promise<number> {
+    const stale = await this.ctx.entities.listStale(limit);
+    if (stale.length === 0) return 0;
+
+    const policyIds = Array.from(new Set(stale.map((e) => e.storage_policy_entities)));
+    const policies = await this.ctx.policies.byIds(policyIds);
+    const policyById = new Map(policies.map((p) => [p.id, p]));
+    const sourcesByPolicy = new Map<number, string[]>();
+    for (const entity of stale) {
+      const sources = sourcesByPolicy.get(entity.storage_policy_entities) ?? [];
+      sources.push(entity.source);
+      sourcesByPolicy.set(entity.storage_policy_entities, sources);
+    }
+    for (const [policyId, sources] of sourcesByPolicy) {
+      const policy = policyById.get(policyId);
+      if (!policy) continue;
+      try {
+        for (let i = 0; i < sources.length; i += 100) {
+          await this.ctx.driverFor(policy).delete(sources.slice(i, i + 100));
+        }
+      } catch {
+        // 对象还在桶里：不阻塞删行，容量已按 0 计
+      }
+    }
+    await this.ctx.entities.hardDelete(stale.map((e) => e.id));
+    return stale.length;
   }
 
   // -------------------------------------------------------------------------
