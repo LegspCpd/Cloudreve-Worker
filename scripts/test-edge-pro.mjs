@@ -168,7 +168,7 @@ console.log('接线:');
   check('分享详情拒绝名单外的人', /shareAclAllows\(/.test(share));
   // 服务层接了没用 —— 路由不把 body.acl 透传下来的话，这个功能等于不存在
   check('路由透传 acl', /acl: body\.acl/.test(read('src/routes/share.ts')));
-  check('属主能看到自己配的白名单', /res\.acl = acl/.test(share));
+  check('属主能看到自己配的白名单', /res\.acl = \{/.test(share) && /encodeUserID/.test(share));
 
   // --- 可写分享的按钮显隐 ---
   // 前端完全靠 capability 位决定显示哪些按钮，后端不补位的话分享页永远只读
@@ -186,6 +186,20 @@ console.log('接线:');
   check('只读分享的初始能力位不含写', !/DownloadFile,\s*NC\.ListChildren[\s\S]{0,200}?NC\.UploadFile/.test(
     shareBranch.slice(0, shareBranch.indexOf('if (this.activeShare')),
   ));
+
+  // --- 高级搜索 ---
+  // 前端 AdvanceSearch 把条件编进 URI 调 /file/list。常量表抄了不消费等于没做。
+  check('URI 搜索参数有解析器', /parseSearchFilters/.test(read('src/lib/searchQuery.ts')));
+  check('列表接上了搜索分支', /parseSearchFilters\(uri\.query\)/.test(fsSrc));
+  check('repo 有递归子树查询', /WITH RECURSIVE scope/.test(read('src/db/repo.ts')));
+  check('搜索进了 CI', /advanced-search/.test(read('package.json')));
+
+  // --- 杂项修复 ---
+  check('WOPI 会话 TTL 读设置', /viewer_session_timeout/.test(read('src/routes/file.ts')));
+  check('share/save 密码也限速', (share.match(/hitRateLimit/g) || []).length >= 2);
+  check('mime_mapping 进设置', /mime_mapping: '\{\}'/.test(read('src/settings/defaults.ts')));
+  check('MIME 合并自定义映射', /applyMimeMapping/.test(read('src/lib/mime.ts')));
+  check('cron 有实体回收', /collectStaleEntities/.test(read('src/services/cron.ts')));
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -58,6 +58,7 @@
     "test:cache-fence": "node scripts/test-cache-fence.mjs",
     "test:dav-locks": "node scripts/test-dav-locks.mjs",
     "test:edge-pro": "node scripts/test-edge-pro.mjs",
+    "test:advanced-search": "node scripts/test-advanced-search.mjs",
     "test:video-cover": "node scripts/test-video-cover.mjs"
   },
   "dependencies": {

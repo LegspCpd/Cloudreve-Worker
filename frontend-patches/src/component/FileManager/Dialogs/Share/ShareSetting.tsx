@@ -84,6 +84,10 @@ export interface ShareSetting {
   disable_download?: boolean;
   /** 允许访客写入：上传 / 新建目录 / 删除 / 重命名 */
   writable?: boolean;
+  /** 访问白名单：允许的用户 hashid，逗号分隔 */
+  acl_users?: string;
+  /** 访问白名单：允许的用户组 hashid，逗号分隔 */
+  acl_groups?: string;
   downloads?: boolean;
   expires?: boolean;
   /** 是否启用付费分享（访客需支付积分才能下载）。 */
@@ -303,6 +307,44 @@ const ShareSettingContent = ({ setting, file, editing, onSettingChange }: ShareS
             </AccordionSummary>
             <AccordionDetails>
               开启后，拿到链接的人可以在该分享目录内上传文件、新建文件夹、删除和重命名。写入以你的身份执行，占用你的存储容量。
+            </AccordionDetails>
+          </Accordion>
+          <Accordion expanded={expanded === "acl"} onChange={handleExpand("acl")}>
+            <AccordionSummary aria-controls="panel-acl" id="panel-acl-header">
+              <StyledListItemButton>
+                <ListItemIcon>
+                  <Eye />
+                </ListItemIcon>
+                <ListItemText primary="访问白名单" />
+                <ListItemSecondaryAction>
+                  <Checkbox
+                    checked={!!setting.acl_users || !!setting.acl_groups}
+                    onChange={() => {
+                      const has = !!setting.acl_users || !!setting.acl_groups;
+                      onSettingChange({ ...setting, acl_users: has ? undefined : "", acl_groups: has ? undefined : "" });
+                    }}
+                  />
+                </ListItemSecondaryAction>
+              </StyledListItemButton>
+            </AccordionSummary>
+            <AccordionDetails sx={{ display: "flex", flexDirection: "column", gap: 1 }}>
+              <Typography variant="body2">
+                配置后只有名单里的用户/用户组能打开这条分享，名单外看到的是「分享不存在」。用户 ID 可在个人资料页或管理后台复制（形如 AbC123 的短串），多个用英文逗号分隔。
+              </Typography>
+              <FilledTextField
+                label="允许的用户 ID"
+                value={setting.acl_users ?? ""}
+                onChange={(e) => onSettingChange({ ...setting, acl_users: e.target.value })}
+                fullWidth
+                placeholder="AbC123, XyZ789"
+              />
+              <FilledTextField
+                label="允许的用户组 ID"
+                value={setting.acl_groups ?? ""}
+                onChange={(e) => onSettingChange({ ...setting, acl_groups: e.target.value })}
+                fullWidth
+                placeholder="留空表示不按用户组限制"
+              />
             </AccordionDetails>
           </Accordion>
         </>
