@@ -111,6 +111,24 @@ const VIDEO_COVER_SCRIPT = `(function () {
     }
   } catch (e) {}
 
+  // 有的播放器用 setAttribute 而不是 .src 赋值。DOM 规范里 setAttribute
+  // **不会**走 prototype 上的 setter，上面那个钩子就抓不到，所以再来一条。
+  try {
+    var elProto = window.Element ? window.Element.prototype : Element.prototype;
+    var setAttr = elProto && elProto.setAttribute;
+    if (setAttr) {
+      elProto.setAttribute = function (name, value) {
+        try {
+          if (this && String(this.tagName).toUpperCase() === 'VIDEO' && lower(name) === 'src') {
+            var ea = entityOf(value);
+            if (ea) this.__crEntity = ea;
+          }
+        } catch (e) {}
+        return setAttr.apply(this, arguments);
+      };
+    }
+  } catch (e) {}
+
   /** 截一帧。返回 null 表示这个元素没法截（尺寸没出来）。 */
   function grab(video) {
     var vw = video.videoWidth;

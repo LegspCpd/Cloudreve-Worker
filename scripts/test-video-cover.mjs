@@ -83,7 +83,16 @@ function makeWorld(opt = {}) {
   const state = { luma: opt.luma ?? 120, tainted: !!opt.tainted, posts: [], calls: [], drawW: 0 };
 
   // --- <video> ---
+  // 真实 DOM 里 HTMLMediaElement 继承 Element，所以 setAttribute 也挂得上；
+  // 这里照抄这条原型链，才能测到 setAttribute 那条兜底路径。
+  function Element() {}
+  Element.prototype.setAttribute = function (name, value) {
+    // 规范里 setAttribute 不走 prototype 上的 setter，这里照做
+    if (name === 'src') this._src = value;
+    else this['_attr_' + name] = value;
+  };
   function HTMLMediaElement() {}
+  Object.setPrototypeOf(HTMLMediaElement.prototype, Element.prototype);
   Object.defineProperty(HTMLMediaElement.prototype, 'src', {
     configurable: true,
     enumerable: true,
@@ -97,6 +106,7 @@ function makeWorld(opt = {}) {
   const videos = [];
   function makeVideo() {
     const v = Object.create(HTMLMediaElement.prototype);
+    v.tagName = 'VIDEO';
     v.listeners = {};
     v.videoWidth = 1280;
     v.videoHeight = 720;
@@ -186,6 +196,7 @@ function makeWorld(opt = {}) {
     window,
     document,
     HTMLMediaElement,
+    Element,
     XMLHttpRequest,
     MutationObserver,
     JSON,
@@ -325,7 +336,25 @@ console.log('空页面:');
 }
 
 // ---------------------------------------------------------------------------
-// [8] 认不出的地址：直链 / 伪协议都不动作
+// [8] setAttribute 赋值：不走 src setter 也能认出来
+// ---------------------------------------------------------------------------
+console.log('setAttribute 赋值:');
+{
+  const w = makeWorld({ videos: 1 });
+  const video = w.video;
+  video.setAttribute('src', contentUrl('EgGGgg77', 'g.mp4'));
+  check(
+    'setAttribute 也记下 entity',
+    video.__crEntity === 'EgGGgg77',
+    String(video.__crEntity),
+  );
+  video.emit('loadeddata');
+  await tick();
+  check('setAttribute 的地址照样回传', w.state.posts.length === 1, `posts=${w.state.posts.length}`);
+}
+
+// ---------------------------------------------------------------------------
+// [9] 认不出的地址：直链 / 伪协议都不动作
 // ---------------------------------------------------------------------------
 console.log('认不出的地址:');
 {
@@ -343,7 +372,7 @@ console.log('认不出的地址:');
 }
 
 // ---------------------------------------------------------------------------
-// [9] 静态接线检查
+// [10] 静态接线检查
 // ---------------------------------------------------------------------------
 console.log('接线:');
 {
