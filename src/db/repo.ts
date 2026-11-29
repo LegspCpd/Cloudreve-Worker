@@ -20,6 +20,7 @@ import type {
 } from './types';
 import { uuidv4 } from '../lib/crypto';
 import { verifyDavPassword } from '../lib/davPassword';
+import type { SearchFilters } from '../lib/searchQuery';
 import { coloCacheDelete, coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
 import { normalizeNodeRow } from './nodes';import { MetadataExpectedCollectTime } from '../lib/sysmeta';
 
@@ -1405,6 +1406,114 @@ export class FileRepo {
   }
 
   /**
+   * 「高级搜索」：在目录子树内按条件递归找文件。
+   *
+   * 对应上游 `inventory/file_utils.go` 的 `searchQuery()` +
+   * `dbfs/navigator.go` 的 `search()`（逐层走文件夹）。上游在 Go 里逐层
+   * 发查询（`max_recursive_searched_folder` 默认 65535），边缘这里换成
+   * **一条递归 CTE**：零次额外的跨区往返，Postgres 自己展开子树。
+   *
+   * 前端的「高级搜索」把条件编进 URI（`cloudreve://my/x?name=*.png&size_gte=…`），
+   * 过去这些参数被直接忽略、列表原样返回 —— 用户以为搜完了，其实什么都没筛。
+   * 过滤器由 `lib/searchQuery.ts` 从 URI 解析出来，这里只管拼 SQL：
+   *   - 名字：上游语义（引号=包含、`*`=LIKE、`case_folding`=ILIKE）；
+   *   - metadata：`meta_<key>` / `exact_meta_<key>` 前缀过滤（只认公共元数据）；
+   *   - size / created_at / updated_at 区间（Unix 秒）。
+   */
+  async searchUnder(args: {
+    rootId: number;
+    /** 传了就额外限定属主（my 空间）；分享子树靠 rootId 圈范围，不用传 */
+    ownerId: number | null;
+    filters: SearchFilters;
+    page: number;
+    pageSize: number;
+    orderBy: string;
+    orderDirection: string;
+  }): Promise<{ files: FileRow[]; total: number }> {
+    const orderCol = whitelist(args.orderBy, ['name', 'size', 'updated_at', 'created_at'], 'name');
+    const orderDir = whitelist(args.orderDirection, ['asc', 'desc'], 'asc');
+
+    const params: unknown[] = [];
+    const add = (value: unknown): string => {
+      params.push(value);
+      return `$${params.length}`;
+    };
+
+    const conds: string[] = [`f.is_symbolic = FALSE`];
+
+    if (args.ownerId !== null) {
+      conds.push(`f.owner_id = ${add(args.ownerId)}`);
+    }
+
+    // 文件名条件：OR / AND 由 name_op_or 决定（上游 file.Or / file.And）
+    if (args.filters.names.length > 0) {
+      const preds = args.filters.names.map((n) => {
+        const op = n.quoted || args.filters.caseFolding ? 'ILIKE' : 'LIKE';
+        return `f.name ${op} ${add(n.pattern)} ESCAPE '\\'`;
+      });
+      conds.push(args.filters.nameOpOr ? `(${preds.join(' OR ')})` : `(${preds.join(' AND ')})`);
+    }
+
+    if (args.filters.type !== null) {
+      conds.push(`f.type = ${add(args.filters.type)}`);
+    }
+
+    // metadata 过滤：exact = 值全等；非 exact 时空值只要求键存在（上游同语义）
+    for (const m of args.filters.metas) {
+      const keyP = add(m.key);
+      if (m.exact) {
+        const valP = add(m.value);
+        conds.push(
+          `EXISTS (SELECT 1 FROM metadata mm WHERE mm.file_id = f.id AND mm.deleted_at IS NULL AND mm.is_public AND mm.name = ${keyP} AND mm.value = ${valP})`,
+        );
+      } else if (m.value === '') {
+        conds.push(
+          `EXISTS (SELECT 1 FROM metadata mm WHERE mm.file_id = f.id AND mm.deleted_at IS NULL AND mm.is_public AND mm.name = ${keyP})`,
+        );
+      } else {
+        const valP = add(m.value);
+        conds.push(
+          `EXISTS (SELECT 1 FROM metadata mm WHERE mm.file_id = f.id AND mm.deleted_at IS NULL AND mm.is_public AND mm.name = ${keyP} AND mm.value ILIKE '%' || ${valP} || '%' ESCAPE '\\')`,
+        );
+      }
+    }
+
+    if (args.filters.sizeGte !== null) conds.push(`f.size >= ${add(args.filters.sizeGte)}`);
+    if (args.filters.sizeLte !== null) conds.push(`f.size <= ${add(args.filters.sizeLte)}`);
+    if (args.filters.createdGte !== null)
+      conds.push(`f.created_at >= to_timestamp(${add(args.filters.createdGte)})`);
+    if (args.filters.createdLte !== null)
+      conds.push(`f.created_at <= to_timestamp(${add(args.filters.createdLte)})`);
+    if (args.filters.updatedGte !== null)
+      conds.push(`f.updated_at >= to_timestamp(${add(args.filters.updatedGte)})`);
+    if (args.filters.updatedLte !== null)
+      conds.push(`f.updated_at <= to_timestamp(${add(args.filters.updatedLte)})`);
+
+    const where = conds.join(' AND ');
+    const limitP = add(args.pageSize);
+    const offsetP = add(Math.max(0, args.page) * args.pageSize);
+
+    // COUNT(*) OVER () 与 list() 同款：一条往返同时拿行与总数
+    const rows = (await this.sql(
+      `WITH RECURSIVE scope(id) AS (
+         SELECT id FROM files WHERE id = ${add(args.rootId)}
+         UNION ALL
+         SELECT c.id FROM files c JOIN scope s ON c.file_children = s.id WHERE c.is_symbolic = FALSE
+       )
+       SELECT * FROM (
+         SELECT f.*, COUNT(*) OVER () AS _total
+         FROM files f JOIN scope sc ON f.file_children = sc.id
+         WHERE ${where}
+         ORDER BY f.${orderCol} ${orderDir}, f.id ASC
+         LIMIT ${limitP} OFFSET ${offsetP}
+       ) page`,
+      params,
+    )) as Record<string, unknown>[];
+
+    return { files: rows.map(normalizeFile), total: toNum(rows[0]?._total) };
+  }
+
+  /**
    * 统计可建全文索引的文件数。对应上游 `FileClient.CountIndexableFiles`。
    *
    * 「可索引」的判定：有主实体、不在回收站（`file_children IS NOT NULL`）、
@@ -1875,6 +1984,24 @@ export class EntityRepo {
     if (ids.length === 0) return;
     await this.sql`DELETE FROM file_entities WHERE entity_id = ANY(${ids}::int[])`;
     await this.sql`DELETE FROM entities WHERE id = ANY(${ids}::int[])`;
+  }
+
+  /**
+   * 引用已归零、又过了 24 小时宽限期的实体行（定时回收用）。
+   * 正常路径 release → hardDelete 一条龙，能留下的只有中途崩了的残留；
+   * upload_session_id 非空的行是还没被认领的上传占位，绝对不能碰。
+   */
+  async listStale(limit = 200): Promise<EntityRow[]> {
+    const rows = (await this.sql`
+      SELECT * FROM entities
+      WHERE reference_count <= 0
+        AND deleted_at IS NULL
+        AND upload_session_id IS NULL
+        AND updated_at < now() - interval '24 hours'
+      ORDER BY id ASC
+      LIMIT ${limit}
+    `) as Record<string, unknown>[];
+    return rows.map(normalizeEntity);
   }
 
   async listByFile(fileId: number): Promise<EntityRow[]> {

@@ -17,6 +17,26 @@ import {
 import { AppThunk } from "../store.ts";
 import { longRunningTaskWithSnackbar } from "./file.ts";
 
+const splitIds = (raw?: string): string[] =>
+  (raw ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s !== "");
+
+/**
+ * 白名单参数。编辑时 shareToSetting 会把后端下发的 acl 铺成两个字符串字段
+ * （没配就是空串），所以「字段存在」就发：空数组在后端的语义是显式清空；
+ * 新建时没碰过手风琴则字段是 undefined，不发，别把别的配置误清。
+ */
+const buildAcl = (setting: ShareSetting, _editing: boolean) => {
+  if (setting.acl_users == undefined && setting.acl_groups == undefined) {
+    return undefined;
+  }
+  const users = splitIds(setting.acl_users);
+  const groups = splitIds(setting.acl_groups);
+  return { users: users, groups: groups };
+};
+
 export function createOrUpdateShareLink(
   index: number,
   file: FileResponse,
@@ -32,6 +52,7 @@ export function createOrUpdateShareLink(
       show_readme: setting.show_readme,
       disable_download: setting.disable_download,
       writable: setting.writable,
+      acl: buildAcl(setting, existed != undefined),
       downloads: setting.downloads && setting.downloads_val.value > 0 ? setting.downloads_val.value : undefined,
       expire: setting.expires && setting.expires_val.value > 0 ? setting.expires_val.value : undefined,
       score: setting.score && setting.score > 0 ? setting.score : undefined,

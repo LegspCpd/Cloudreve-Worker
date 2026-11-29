@@ -73,9 +73,37 @@ export function extOf(name: string): string {
 /**
  * 存储返回的 Content-Type 不可用时按文件名兜底。
  * `application/octet-stream` / 空 都算不可用。
+ * 管理员的自定义映射（后台「mime_mapping」，`{ "ext": "mime" }` JSON）优先于内置表。
  */
 export function mimeByExt(name: string): string | null {
-  return MIME[extOf(name)] ?? null;
+  const ext = extOf(name);
+  return userMimeMapping[ext] ?? MIME[ext] ?? null;
+}
+
+/**
+ * 管理员自定义 MIME 映射（后台设置 `mime_mapping`）。JSON 解析失败按空表处理。
+ * 在 `SettingsProvider` 构造时调用 —— 每个请求一次，成本可忽略。
+ */
+let userMimeMapping: Record<string, string> = {};
+export function applyMimeMapping(raw: string | undefined | null): void {
+  if (!raw || raw.trim() === '') {
+    userMimeMapping = {};
+    return;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    const out: Record<string, string> = {};
+    if (parsed && typeof parsed === 'object') {
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === 'string' && v.trim() !== '') {
+          out[k.replace(/^\./, '').toLowerCase()] = v.trim();
+        }
+      }
+    }
+    userMimeMapping = out;
+  } catch {
+    userMimeMapping = {};
+  }
 }
 
 export function isGenericOctet(ct: string | undefined): boolean {
