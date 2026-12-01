@@ -12,6 +12,9 @@ dist-check/
 
 # 官方前端（fetch-frontend.mjs 的下载/构建中间物与产物，不入库）
 frontend/
+# 但 patches-optional 里的待命补丁要入库：这里存的是源码补丁，不是构建产物
+!patches-optional/pending-upstream/frontend/
+!patches-optional/pending-upstream/frontend/**
 _frontend.tar.gz
 _frontend-src/
 
