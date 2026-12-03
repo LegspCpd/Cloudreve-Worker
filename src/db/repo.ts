@@ -1827,6 +1827,58 @@ export class FileRepo {
     }
     return Array.from(out);
   }
+
+  /**
+   * 批量算一批文件的完整路径（`/photos/nested/a.png`，根占位行为 `/`）。
+   *
+   * 给**递归搜索结果**用：searchUnder 返回的是子树任意深度的行，而列表响应
+   * 的 `path` 与操作 URI 必须是真实全路径 —— 以前直接拿「搜索目录路径 +
+   * 文件名」拼，深层文件全部算错，点开/下载/改名一律 404。
+   *
+   * 实现：从这批 id 逐层向上取父行，直到根（file_children IS NULL）。N 个
+   * 结果共用祖先，每层一次 ANY(数组) 查询，深度 D 就是 D 次往返，远比逐文件
+   * 调 pathOf（每文件一条链）省。
+   */
+  async ancestorPaths(ids: number[]): Promise<Map<number, string>> {
+    const out = new Map<number, string>();
+    if (ids.length === 0) return out;
+
+    /** 节点名（根占位行 name = ''，拼路径时跳过）与父指针 */
+    const nameOf = new Map<number, string>();
+    const parentOf = new Map<number, number>();
+    let frontier = [...ids];
+
+    for (let depth = 0; depth < 64 && frontier.length > 0; depth++) {
+      const rows = (await this.sql`
+        SELECT id, file_children, name FROM files WHERE id = ANY(${frontier}::int[])
+      `) as Record<string, unknown>[];
+      const next = new Set<number>();
+      for (const r of rows) {
+        const id = toNum(r.id);
+        if (!nameOf.has(id)) nameOf.set(id, String(r.name));
+        const parent = toNumOrNull(r.file_children);
+        if (parent !== null) {
+          parentOf.set(id, parent);
+          if (!nameOf.has(parent)) next.add(parent);
+        }
+      }
+      frontier = [...next];
+    }
+
+    for (const id of ids) {
+      if (!nameOf.has(id)) continue; // 行被并发删了：调用方按缺失兜底
+      const parts: string[] = [];
+      let cur: number | undefined = id;
+      for (let depth = 0; cur !== undefined && depth < 64; depth++) {
+        const nm = nameOf.get(cur);
+        if (nm === undefined) break;
+        if (nm !== '') parts.push(nm);
+        cur = parentOf.get(cur);
+      }
+      out.set(id, `/${parts.reverse().join('/')}`);
+    }
+    return out;
+  }
 }
 
 // ---------------------------------------------------------------------------

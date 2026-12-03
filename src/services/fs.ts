@@ -68,7 +68,6 @@ import {
   AppError,
   CodeAnonymouseAccessDenied,
   CodeEntityNotExist,
-  CodeFileCountLimitedReached,
   CodeFileNotFound,
   CodeEncryptError,
   CodeGroupNotAllowed,
@@ -930,7 +929,9 @@ export class FileSystemService {
           : null;
 
     // 高级搜索：URI 带搜索条件时走递归子树查询（上游 navigator.search()）。
-    // 回收站是「file_children IS NULL」的孤立行，递归 CTE 够不着，直接不支持；
+    // 回收站整体不支持搜索（上游 trash_navigator 同样没有 search 能力）：
+    // 根是「file_children IS NULL」的孤立行，CTE 够不着；回收站里的文件夹行
+    // 虽然能被递归，但结果 URI 会拼成 trash 形态的错路 —— 全部拒绝。
     // 单文件分享的目录行也不是目录，同样跳过。找不到目录（my 根未建）也不搜。
     //
     // 资源分类（侧栏 图片/视频/音乐/文档）：URI 只带 `?category=image` 这类
@@ -941,7 +942,7 @@ export class FileSystemService {
     const searchFilters = this.resolveSearchFilters(uri);
     const searchDir =
       searchFilters !== null &&
-      !isTrashRoot &&
+      uri.fsType !== FileSystemType.Trash &&
       uri.fsType !== FileSystemType.SharedWithMe &&
       dir !== null &&
       dir.type === FileType.Folder
@@ -991,12 +992,18 @@ export class FileSystemService {
     const files = listed.files;
     const total = listed.total;
 
-    // 这两个查询都依赖上面的 files，彼此独立 —— 并行发出，省掉一次串行等待
+    // 这三个查询都依赖上面的 files，彼此独立 —— 并行发出，省掉一次串行等待
     // （Neon HTTP 驱动每次查询是一次 fetch，串行会线性叠加延迟）。
+    // 搜索分支额外要每个结果文件的**真实全路径**：searchUnder 返回子树任意
+    // 深度的行，而列表响应的 path / 操作 URI 必须按真实深度拼 —— 以前拿
+    // 「搜索目录 + 文件名」拼，深层文件点开/下载/改名全部 404。
     t0 = performance.now();
-    const [metadataMap, sharedIds] = await Promise.all([
+    const [metadataMap, sharedIds, searchPaths] = await Promise.all([
       this.loadMetadata(files, uri.fsType === FileSystemType.My),
       this.ctx.shares.sharedFileIds(files.map((f) => f.id)),
+      canSearch
+        ? this.ctx.files.ancestorPaths(files.map((f) => f.id))
+        : Promise.resolve(null as Map<number, string> | null),
     ]);
     stageMark(this.ctx, 'meta+share', t0);
 
@@ -1004,16 +1011,39 @@ export class FileSystemService {
     // 之后不再打数据库（除非开了 extended/folderSummary，列表接口都不开）。
     const fileResponses: FileResponse[] = await Promise.all(
       files.map(async (f) => {
+        // 搜索结果的 URI 按真实深度构造：
+        //   - my：URI.my(全路径)，干净无 query；
+        //   - share：分享根 + 相对段 join（保留 share hashid / 密码），
+        //     并**清掉 query** —— 搜索 URI 上的 category 等是过滤条件，
+        //     不是路径属性，带下去会污染后续操作。
+        let itemUri: URI | undefined;
+        let prePath: string | undefined;
+        if (searchPaths) {
+          const full = searchPaths.get(f.id) ?? '/';
+          if (uri.fsType === FileSystemType.My) {
+            itemUri = URI.my(full);
+          } else {
+            const prefix = parentPath === '/' ? '/' : `${parentPath}/`;
+            const rel = full.startsWith(prefix) ? full.slice(prefix.length) : full;
+            const segs = rel.split('/').filter(Boolean);
+            itemUri = (segs.length > 0 ? uri.join(...segs) : uri).withQuery(
+              new URLSearchParams(),
+            );
+          }
+        } else {
+          itemUri = this.childUri(uri, f);
+          prePath = parentPath === null ? undefined : joinPath(parentPath, f.name);
+        }
         const meta = metadataMap.get(f.id);
         const res = await this.buildFileResponse(f, {
           shared: sharedIds.has(f.id),
           owned: viewer !== undefined && f.owner_id === viewer.id,
           // 子节点在调用方视角下的 URI —— 分享空间下要带上 share hashid 与密码
-          uri: this.childUri(uri, f),
+          uri: itemUri,
           // 回收站里的 name 是随机串，显示名要回落到 sys:restore_uri 的最后一段
           displayName: isTrashRoot ? this.displayNameOf(f, meta) : undefined,
           // 有公共父路径时直接拼；否则交给 pathOf 逐项算（trash / sharedWithMe）
-          precomputedPath: parentPath === null ? undefined : joinPath(parentPath, f.name),
+          precomputedPath: prePath,
         });
         if (meta) {
           for (const m of meta) res.metadata[m.name] = m.value;
@@ -2125,24 +2155,6 @@ export class FileSystemService {
     }
     if (roots.length > 0) await this.purgeMany(roots);
     return roots.length;
-  }
-
-  /** 文件数上限校验（原版对单目录文件数有限制，这里按用户总量限制）。 */
-  async assertFileCount(additional: number): Promise<void> {
-    const limit = this.ctx.settings.getInt('max_file_count', 0);
-    if (limit <= 0) return;
-    const user = this.ctx.requireUser();
-    const { total } = await this.ctx.files.list({
-      parentId: null,
-      ownerId: user.id,
-      page: 0,
-      pageSize: 1,
-      orderBy: 'name',
-      orderDirection: 'asc',
-    });
-    if (total + additional > limit) {
-      throw new AppError(CodeFileCountLimitedReached, 'File count limit reached');
-    }
   }
 
   /** 容量校验。 */

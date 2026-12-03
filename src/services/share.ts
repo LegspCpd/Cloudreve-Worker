@@ -830,25 +830,19 @@ export class ShareService {
       throw new AppError(CodeRateLimited, 'Download limit for this share has been reached');
     }
 
+    if (file!.type !== FileType.File) {
+      // 目录分享不支持实复制转存：上游根本没有目录复制的语义（官方前端的
+      // 「保存到我的网盘」走 POST /file/create + sys:shared_redirect 建
+      // **符号文件**，不复制实体）。这里之前只复制顶层文件夹行，子树全丢 ——
+      // 看起来转存成功，点开是个空目录。与其返回一个假结果，不如明确拒绝，
+      // 让客户端走官方的符号文件路径。
+      throw Err.param(
+        'Saving a shared folder is not supported; the official client creates a shortcut (sys:shared_redirect) via POST /file/create instead',
+      );
+    }
+
     if (file!.owner_id === user.id) {
       throw new AppError(CodeSaveOwnShare, 'Cannot save your own share');
-    }
-    // 转存会复制实体引用、实际占用目标用户容量，必须真记账。
-    // 用原子预占而不是 assertCapacity：后者读的是缓存里的 usedStorage，
-    // 并发转存能一起通过检查（和上传链路同款问题）。
-    if (file!.type === FileType.File && file!.size > 0) {
-      const quotaLimit = this.ctx.maxStorage ?? 0;
-      const reserved = await this.ctx.users.reserveStorage(
-        user.id,
-        Number(file!.size),
-        quotaLimit > 0 ? quotaLimit : null,
-      );
-      if (!reserved) {
-        throw new AppError(
-          CodeFeatureNotEnabled,
-          'Saving this file would exceed your storage quota',
-        );
-      }
     }
 
     const dst = URI.parse(dstUri);
@@ -863,32 +857,63 @@ export class ShareService {
     const conflict = await this.ctx.files.childByName(dstFolder.id, file!.name);
     if (conflict) throw Err.objectExist();
 
-    // 实体引用 +1，不产生新的物理对象（与原版复制语义一致）
-    const cloned = await this.ctx.files.create({
-      type: file!.type,
-      name: file!.name,
-      ownerId: user.id,
-      parentId: dstFolder.id,
-      size: file!.size,
-      policyId: file!.storage_policy_files,
-      props: file!.props ?? {},
-      // 加密标志跟着文件走：实体被复用（enc_meta 在实体上），但新文件行
-      // 也要标上，否则列表/详情不显示锁标，UI 与内容不一致。
-      encrypted: file!.encrypted,
-    });
-
-    if (file!.type === FileType.File && file!.primary_entity) {
-      const entities = await this.ctx.entities.listByFile(file!.id);
-      for (const e of entities) {
-        await this.ctx.entities.retain([e.id]);
-        await this.ctx.entities.linkFile(cloned.id, e.id);
+    // 转存会复制实体引用、实际占用目标用户容量，必须真记账。
+    // 用原子预占而不是 assertCapacity：后者读的是缓存里的 usedStorage，
+    // 并发转存能一起通过检查（和上传链路同款问题）。
+    // ⚠️ 预占必须放在所有「已知会失败」的检查之后 —— reserveStorage 直接
+    // 给 users.storage 加数，预占成功后再抛错（比如名字冲突）就没人退还，
+    // 用户容量凭空蒸发。名字冲突移到了预占之前；create 的唯一索引兜底
+    // 并发撞名，撞上也必须回冲（下面的 catch）。
+    let reserved = false;
+    try {
+      if (file!.type === FileType.File && file!.size > 0) {
+        const quotaLimit = this.ctx.maxStorage ?? 0;
+        reserved = await this.ctx.users.reserveStorage(
+          user.id,
+          Number(file!.size),
+          quotaLimit > 0 ? quotaLimit : null,
+        );
+        if (!reserved) {
+          throw new AppError(
+            CodeFeatureNotEnabled,
+            'Saving this file would exceed your storage quota',
+          );
+        }
       }
-      await this.ctx.files.updatePrimaryEntity(cloned.id, file!.primary_entity);
-    }
 
-    // 转存计入下载量
-    // 转存扣一次下载配额（原来传 0，限次分享等于无限次拷贝）
-    await this.ctx.shares.incrementDownloads(share.id, 1);
+      // 实体引用 +1，不产生新的物理对象（与原版复制语义一致）
+      const cloned = await this.ctx.files.create({
+        type: file!.type,
+        name: file!.name,
+        ownerId: user.id,
+        parentId: dstFolder.id,
+        size: file!.size,
+        policyId: file!.storage_policy_files,
+        props: file!.props ?? {},
+        // 加密标志跟着文件走：实体被复用（enc_meta 在实体上），但新文件行
+        // 也要标上，否则列表/详情不显示锁标，UI 与内容不一致。
+        encrypted: file!.encrypted,
+      });
+
+      if (file!.type === FileType.File && file!.primary_entity) {
+        const entities = await this.ctx.entities.listByFile(file!.id);
+        for (const e of entities) {
+          await this.ctx.entities.retain([e.id]);
+          await this.ctx.entities.linkFile(cloned.id, e.id);
+        }
+        await this.ctx.files.updatePrimaryEntity(cloned.id, file!.primary_entity);
+      }
+
+      // 转存计入下载量
+      // 转存扣一次下载配额（原来传 0，限次分享等于无限次拷贝）
+      await this.ctx.shares.incrementDownloads(share.id, 1);
+    } catch (e) {
+      if (reserved) {
+        // 预占了容量但转存没完成：退还，别让用户凭空丢空间
+        await this.ctx.users.addStorage(user.id, -Number(file!.size)).catch(() => {});
+      }
+      throw e;
+    }
   }
 
   // -------------------------------------------------------------------------

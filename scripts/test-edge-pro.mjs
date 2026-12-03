@@ -207,6 +207,16 @@ console.log('接线:');
   check('category 参数有解析', /SearchQueryKeys\.category/.test(fsSrc) && /resolveSearchFilters/.test(fsSrc));
   check('未知分类拒绝', /unknown category/.test(fsSrc));
   check('defaults 种了四个分类查询串', ['image','video','audio','document'].every((c) => read('src/settings/defaults.ts').includes(`explorer_category_${c}_query`)));
+
+  // --- 搜索结果的深层路径 ---
+  // searchUnder 返回子树任意深度的行，path/操作 URI 必须按真实深度拼。
+  // 以前拿「搜索目录 + 文件名」拼，深层文件点开/下载/改名全部 404。
+  check('repo 有批量祖先路径查询', /ancestorPaths/.test(read('src/db/repo.ts')));
+  check('列表搜索分支用了真实路径', /ancestorPaths/.test(fsSrc));
+  check('搜索子项 URI 清掉搜索参数', /withQuery\(\s*new URLSearchParams\(\)\s*\)/.test(read('src/services/fs.ts')));
+  check('回收站整体禁搜索', /fsType !== FileSystemType\.Trash/.test(fsSrc));
+  check('目录分享转存明确拒绝', /Saving a shared folder is not supported/.test(read('src/services/share.ts')));
+  check('转存预占失败会回冲', /预占必须放在所有/.test(read('src/services/share.ts')));
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);
