@@ -134,6 +134,19 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   use_cursor_pagination: '1',
   max_recursive_searched_folder: '65535',
 
+  // --- 资源分类（侧栏 图片/视频/音乐/文档）---
+  // URI 带 ?category=image 时，用这里的查询串**整体替换** URI 搜索参数
+  // （上游 manager/operation.go:72 → SearchCategoryQuery）。默认值照抄
+  // inventory/setting.go:648-651；后台「搜索」设置页可改。
+  explorer_category_image_query:
+    'type=file&case_folding&use_or&name=*.bmp&name=*.iff&name=*.png&name=*.gif&name=*.jpg&name=*.jpeg&name=*.psd&name=*.svg&name=*.webp&name=*.heif&name=*.heic&name=*.tiff&name=*.avif&name=*.3fr&name=*.ari&name=*.arw&name=*.bay&name=*.braw&name=*.crw&name=*.cr2&name=*.cr3&name=*.cap&name=*.dcs&name=*.dcr&name=*.dng&name=*.drf&name=*.eip&name=*.erf&name=*.fff&name=*.gpr&name=*.iiq&name=*.k25&name=*.kdc&name=*.mdc&name=*.mef&name=*.mos&name=*.mrw&name=*.nef&name=*.nrw&name=*.obm&name=*.orf&name=*.pef&name=*.ptx&name=*.pxn&name=*.r3d&name=*.raf&name=*.raw&name=*.rwl&name=*.rw2&name=*.rwz&name=*.sr2&name=*.srf&name=*.srw&name=*.tif&name=*.x3f',
+  explorer_category_video_query:
+    'type=file&case_folding&use_or&name=*.mp4&name=*.m3u8&name=*.flv&name=*.avi&name=*.wmv&name=*.mkv&name=*.rm&name=*.rmvb&name=*.mov&name=*.ogv',
+  explorer_category_audio_query:
+    'type=file&case_folding&use_or&name=*.mp3&name=*.flac&name=*.ape&name=*.wav&name=*.acc&name=*.ogg&name=*.m4a',
+  explorer_category_document_query:
+    'type=file&case_folding&use_or&name=*.pdf&name=*.doc&name=*.docx&name=*.ppt&name=*.pptx&name=*.xls&name=*.xlsx&name=*.csv&name=*.txt&name=*.md&name=*.pub',
+
   // --- Token ---
   access_token_ttl: '3600',
   refresh_token_ttl: '1209600', // 2 weeks
