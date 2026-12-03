@@ -213,7 +213,7 @@ console.log('接线:');
   // 以前拿「搜索目录 + 文件名」拼，深层文件点开/下载/改名全部 404。
   check('repo 有批量祖先路径查询', /ancestorPaths/.test(read('src/db/repo.ts')));
   check('列表搜索分支用了真实路径', /ancestorPaths/.test(fsSrc));
-  check('搜索子项 URI 清掉搜索参数', /withQuery\(\s*new URLSearchParams\(\)\s*\)/.test(read('src/services/fs.ts')));
+  check('搜索子项 URI 清掉搜索参数', /withQuery\(\s*new URLSearchParams\(\)\s*,?\s*\)/.test(read('src/services/fs.ts')));
   check('回收站整体禁搜索', /fsType !== FileSystemType\.Trash/.test(fsSrc));
   check('目录分享转存明确拒绝', /Saving a shared folder is not supported/.test(read('src/services/share.ts')));
   check('转存预占失败会回冲', /预占必须放在所有/.test(read('src/services/share.ts')));
