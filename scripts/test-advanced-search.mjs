@@ -90,6 +90,28 @@ console.log('\n[0] 分类查询');
     'defaults 种了 explorer_category_*_query',
     ['image', 'video', 'audio', 'document'].every((c) => defaults.includes(`explorer_category_${c}_query`)),
   );
+
+  // 搜索结果 URI 的拼装原语：join 变参多段、withQuery 清搜索参数、保留分享身份
+  const ub = path.join(outDir, 'uri.mjs');
+  await build({
+    entryPoints: [path.join(ROOT, 'src/services/uri.ts')],
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node20',
+    outfile: ub,
+    logLevel: 'silent',
+  });
+  const { URI: U } = await import(`file://${ub}`);
+  const share = U.parse('cloudreve://abc123:pw@share/photos?category=image');
+  const joined = share.join('nested', 'deep.jpg').withQuery(new URLSearchParams());
+  check(
+    'join 多段保留分享身份且清掉搜索参数',
+    joined.toString() === 'cloudreve://abc123:pw@share/photos/nested/deep.jpg',
+    joined.toString(),
+  );
+  const my = U.my('/photos').join('nested', 'a.png');
+  check('my join 多段', my.toString() === 'cloudreve://my/photos/nested/a.png', my.toString());
 }
 
 // [1] 纯函数：名字模式转换（上游 file_utils.go:36-56 的语义）
@@ -241,6 +263,15 @@ console.log('\n[2] searchUnder（PGlite）');
     // 时间过滤
     const r15 = await search({ createdGte: 99999999999 });
     check('created_gte 未来时间 → 0', r15.total === 0);
+
+    // ancestorPaths：搜索结果的深层真实路径
+    const paths = await repo.ancestorPaths([deep, aPng, report, photos]);
+    check('深层文件路径按真实深度拼', paths.get(deep) === '/photos/nested/deep.jpg', paths.get(deep));
+    check('浅层文件路径', paths.get(aPng) === '/photos/a.png', paths.get(aPng));
+    check('兄弟目录文件', paths.get(report) === '/docs/report.pdf', paths.get(report));
+    check('目录行自身', paths.get(photos) === '/photos', paths.get(photos));
+    const missing = await repo.ancestorPaths([]);
+    check('空输入返回空表', missing.size === 0);
     // deep.jpg 的 id 引用还在（防 lint 未使用）
     void deep;
   }
