@@ -200,6 +200,13 @@ console.log('接线:');
   check('mime_mapping 进设置', /mime_mapping: '\{\}'/.test(read('src/settings/defaults.ts')));
   check('MIME 合并自定义映射', /applyMimeMapping/.test(read('src/lib/mime.ts')));
   check('cron 有实体回收', /collectStaleEntities/.test(read('src/services/cron.ts')));
+
+  // --- 资源分类（侧栏 图片/视频/音乐/文档）---
+  // URI ?category=image → 分类查询串整体替换（上游 operation.go:72）。之前不认
+  // category，点分类退化成普通列表，整个分类入口是死的。
+  check('category 参数有解析', /SearchQueryKeys\.category/.test(fsSrc) && /resolveSearchFilters/.test(fsSrc));
+  check('未知分类拒绝', /unknown category/.test(fsSrc));
+  check('defaults 种了四个分类查询串', ['image','video','audio','document'].every((c) => read('src/settings/defaults.ts').includes(`explorer_category_${c}_query`)));
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -54,6 +54,44 @@ function makeSql(db) {
 
 const db = new PGlite();
 
+// [0] 资源分类：category → 分类查询串整体替换（上游 operation.go:72-81）
+console.log('\n[0] 分类查询');
+{
+  const bundle = path.join(outDir, 'sq0.mjs');
+  await build({
+    entryPoints: [path.join(ROOT, 'src/lib/searchQuery.ts')],
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node20',
+    outfile: bundle,
+    logLevel: 'silent',
+  });
+  const { CATEGORY_QUERIES, parseSearchFilters } = await import(`file://${bundle}`);
+
+  check('四个分类都有默认查询串', Object.keys(CATEGORY_QUERIES).sort().join(',') === 'audio,document,image,video');
+  for (const [cat, q] of Object.entries(CATEGORY_QUERIES)) {
+    const f = parseSearchFilters(new URLSearchParams(q));
+    check(
+      `${cat} 查询串解析出 type=file + 一组 *.ext 通配`,
+      f !== null && f.type === 0 && f.names.length > 3 && f.names.every((n) => n.pattern.startsWith('%.')),
+      f === null ? 'null' : `type=${f.type} names=${f.names.length}`,
+    );
+    check(`${cat} 带 use_or`, f?.nameOpOr === true);
+  }
+  // 与上游 inventory/setting.go 默认值的形状一致：name 通配分支走大小写敏感 LIKE
+  const img = parseSearchFilters(new URLSearchParams(CATEGORY_QUERIES.image));
+  check('image 里有 *.png', img.names.some((n) => n.pattern === '%.png'));
+  // 未知分类会被 fs.resolveSearchFilters 拒掉（那里抛参数错），这里只验证表覆盖不到
+  check('未知分类不在表里', !('foo' in CATEGORY_QUERIES));
+  // defaults.ts 也种了这四个键（后台「搜索」设置页可改）
+  const defaults = readFileSync(path.join(ROOT, 'src/settings/defaults.ts'), 'utf8');
+  check(
+    'defaults 种了 explorer_category_*_query',
+    ['image', 'video', 'audio', 'document'].every((c) => defaults.includes(`explorer_category_${c}_query`)),
+  );
+}
+
 // [1] 纯函数：名字模式转换（上游 file_utils.go:36-56 的语义）
 console.log('\n[1] buildNamePattern');
 {

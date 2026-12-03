@@ -11,7 +11,7 @@
 import { AppContext, AppContext as AppContextClass } from './context';
 import { logAudit } from './audit';
 import { SearchService } from './search';
-import { FileSystemType, URI, validateName } from './uri';
+import { FileSystemType, SearchQueryKeys, URI, validateName } from './uri';
 import type { ExplorerView, FileRow, MetadataRow, StoragePolicyRow } from '../db/types';
 import { BooleanSet, EntityType, FileType, GroupPermission, PolicyType } from '../lib/boolset';
 import { isPolicyTypeSupported } from '../storage';
@@ -96,7 +96,7 @@ import {
 import { isShareInvalid, shareAclAllows, type ShareAcl } from './share-rules';
 import { publish } from './events';
 import { RATE_LIMITS, hitRateLimit } from '../lib/rateLimit';
-import { parseSearchFilters } from '../lib/searchQuery';
+import { CATEGORY_QUERIES, parseSearchFilters, type SearchFilters } from '../lib/searchQuery';
 import { stageMark } from '../lib/timings';
 import { coloCacheDelete, coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
 import { normalizeFile } from '../db/repo';
@@ -611,6 +611,30 @@ export class FileSystemService {
     return this.pathOf(dir);
   }
 
+  /**
+   * URI 搜索参数 → 过滤器。带 `?category=<name>` 时按上游语义用分类查询串
+   * 整体替换（上游 manager/operation.go:72-81 + uri.go SetQuery）：
+   *   - category 必须是 image / video / audio / document，未知直接报参数错；
+   *   - 查询串读设置 `explorer_category_<name>_query`（后台可自定义），
+   *     没配就回落到上游默认值；
+   *   - 替换是**全量**的：原 URI 上带的其他搜索条件（name/size/…）一并丢弃，
+   *     与上游 `path.SetQuery(...)` 行为一致。
+   * 分类查询串为空（管理员清空）时按普通列表处理，与上游 searchParams=nil 一致。
+   */
+  private resolveSearchFilters(uri: URI): SearchFilters | null {
+    const category = uri.query.get(SearchQueryKeys.category)?.trim();
+    if (!category) return parseSearchFilters(uri.query);
+
+    if (!(category in CATEGORY_QUERIES)) {
+      throw Err.param(`unknown category: ${category}`);
+    }
+    const queryStr =
+      this.ctx.settings.get(`explorer_category_${category}_query`, '') ||
+      CATEGORY_QUERIES[category as keyof typeof CATEGORY_QUERIES];
+    if (!queryStr.trim()) return null;
+    return parseSearchFilters(new URLSearchParams(queryStr));
+  }
+
   /** 判断是否根目录。 */
   isRootFolder(file: FileRow): boolean {
     return file.file_children === null && file.name === '';
@@ -908,7 +932,13 @@ export class FileSystemService {
     // 高级搜索：URI 带搜索条件时走递归子树查询（上游 navigator.search()）。
     // 回收站是「file_children IS NULL」的孤立行，递归 CTE 够不着，直接不支持；
     // 单文件分享的目录行也不是目录，同样跳过。找不到目录（my 根未建）也不搜。
-    const searchFilters = parseSearchFilters(uri.query);
+    //
+    // 资源分类（侧栏 图片/视频/音乐/文档）：URI 只带 `?category=image` 这类
+    // 参数，上游 manager.List（operation.go:72-81）会用设置
+    // `explorer_category_<name>_query` 的值**整体替换** URI 搜索参数
+    // （默认值就是一串 type=file&name=*.png…），再按替换后的参数搜索。
+    // 之前我们不认 category，点分类就退化成普通列表，整个分类入口是死的。
+    const searchFilters = this.resolveSearchFilters(uri);
     const searchDir =
       searchFilters !== null &&
       !isTrashRoot &&
