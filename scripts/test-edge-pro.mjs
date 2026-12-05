@@ -196,6 +196,12 @@ console.log('接线:');
 
   // --- 杂项修复 ---
   check('WOPI 会话 TTL 读设置', /viewer_session_timeout/.test(read('src/routes/file.ts')));
+  // 上游 2026-12-02 discussion #3635：OnlyOffice 服务端回调 wopisrc，拿不到
+  // 前端 session.access_token；端点要求 token，不带就 checkFileInfo 403。
+  check(
+    'wopisrc 带 access_token',
+    /file\/wopi\/\$\{[^}]+\}\?access_token=\$\{encodeURIComponent\(token\)\}/.test(read('src/routes/file.ts')),
+  );
   check('share/save 密码也限速', (share.match(/hitRateLimit/g) || []).length >= 2);
   check('mime_mapping 进设置', /mime_mapping: '\{\}'/.test(read('src/settings/defaults.ts')));
   check('MIME 合并自定义映射', /applyMimeMapping/.test(read('src/lib/mime.ts')));

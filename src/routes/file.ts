@@ -1601,6 +1601,14 @@ const viewerSessionHandler = async (c: AppRequest) => {
     }
     if (!viewer) return fail(c, Err.param('unknown viewer id'));
 
+    // token 必须先生成：wopisrc 指向的 /api/v4/file/wopi/:id 端点要求
+    // `?access_token=...`，OnlyOffice / Collabora 是**服务端**回调这个 URL，
+    // 拿不到前端 session.access_token。之前把不带 token 的 URL 塞进 wopisrc，
+    // 编辑器 checkFileInfo 一律 403（上游 2026-12-02 discussion #3635 同款）。
+    // 同文件 1961 行的 PUT_RELATIVE 返回值本来就带 token，保持一致。
+    const sessionId = crypto.randomUUID();
+    const token = `${sessionId}.${crypto.randomUUID()}${crypto.randomUUID()}`.replace(/-/g, '');
+
     let wopiSrc: string | undefined;
     if (viewer.type === 'wopi') {
       const actions = viewer.wopi_actions?.[fileExt(file.name)] ?? {};
@@ -1612,12 +1620,10 @@ const viewerSessionHandler = async (c: AppRequest) => {
         );
       }
       const base = ctx.settings.siteUrl.replace(/\/+$/, '');
-      const fileSrc = `${base}/api/v4/file/wopi/${ctx.codec.encodeFileID(file.id)}`;
+      const fileSrc = `${base}/api/v4/file/wopi/${ctx.codec.encodeFileID(file.id)}?access_token=${encodeURIComponent(token)}`;
       wopiSrc = buildWopiSrc(template, fileSrc);
     }
 
-    const sessionId = crypto.randomUUID();
-    const token = `${sessionId}.${crypto.randomUUID()}${crypto.randomUUID()}`.replace(/-/g, '');
     const session: WopiSessionCache = {
       uid: ctx.requireUser().id,
       fileId: file.id,
