@@ -17,7 +17,25 @@ export interface requestOpts {
   skipLockConflict?: boolean;
   withHost?: boolean;
   acceptBatchPartialSuccess?: boolean;
+  /** GET 网络层失败（弱网 / 移动网络切换）时的重试次数，默认 2。 */
+  retry?: number;
 }
+
+/**
+ * 只认网络层故障，业务错误（AppError，HTTP 已正常返回）一律不重试。
+ * axios 的 ERR_NETWORK / ECONNABORTED / ETIMEDOUT 都会走到这里。
+ */
+const isNetworkError = (e: unknown): boolean => {
+  if (!e || e instanceof AppError || !(e instanceof Error)) return false;
+  const code = (e as { code?: string }).code;
+  const message = String(e.message || "");
+  return (
+    code === "ERR_NETWORK" ||
+    code === "ECONNABORTED" ||
+    code === "ETIMEDOUT" ||
+    /Network Error|timeout of \d+ms exceeded/.test(message)
+  );
+};
 
 export const defaultOpts: requestOpts = {
   errorSnackbarMsg: (e) => e.message,
@@ -188,7 +206,35 @@ function refreshToken(): AppThunk<Promise<string>> {
 
 let signOutLock = false;
 
+/**
+ * 网络层重试只对 GET 开放：POST/PUT/PATCH 可能已经在服务端改了状态，
+ * 重放会造成重复提交。移动网络（尤其安卓 Chrome 的弱网/切换基站）下
+ * ERR_NETWORK 很常见，重试两次就能自愈，用户不会看到一堆红色 toast。
+ */
 export function send<T = any>(
+  url: string,
+  config?: AxiosRequestConfig,
+  opts: requestOpts = defaultOpts,
+): ThunkResponse<T> {
+  return async (dispatch, getState) => {
+    const method = String(config?.method ?? "GET").toUpperCase();
+    const retry = opts.retry ?? (method === "GET" ? 2 : 0);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await dispatch(sendOnce(url, config, opts));
+      } catch (e) {
+        if (attempt < retry && isNetworkError(e)) {
+          await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)));
+          continue;
+        }
+        throw e;
+      }
+    }
+  };
+}
+
+/** 单次请求，原 send 主体。 */
+function sendOnce<T = any>(
   url: string,
   config?: AxiosRequestConfig,
   opts: requestOpts = defaultOpts,
