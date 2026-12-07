@@ -123,7 +123,12 @@ export function getSiteConfig(section: string): ThunkResponse<SiteConfig> {
         },
         {
           ...defaultOpts,
-          bypassSnackbar: (e) => isRequestAbortedError(e),
+          // siteConfig 在 localStorage 里有缓存（siteConfigSlice.loadSiteConfigCache），
+          // 弱网下请求失败时缓存照样能把页面撑起来。网络错误不弹红色 toast，
+          // 否则安卓 Chrome 在慢网下会堆一屏「无法加载站点配置：Network Error」。
+          // 业务错误（AppError，HTTP 正常返回）照常提示。
+          bypassSnackbar: (e) =>
+            isRequestAbortedError(e) || (e instanceof Error && e.message === "Network Error"),
           errorSnackbarMsg: (e) => i18n.t("errLoadingSiteConfig", { ns: "common" }) + e.message,
         },
       ),
