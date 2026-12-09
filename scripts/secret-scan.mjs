@@ -99,6 +99,10 @@ const BENIGN = [
   /example\.(?:com|invalid|org)/i,
   /(?:xxx+|X{4,}|\*{6,}|\.\.\.)/,
   /ep-test\d+/i, // 测试里用的假 Neon 主机
+  // Neon 官方文档的示例主机名：ep-cool-name-123456 / ep-xxx / ep-example
+  /ep-(?:xxx|cool-name|example|random|sample|your)/i,
+  // 示例连接串里的占位账号：user:pass / neondb_owner:AbCdEf123 / postgres:password
+  /:\s*(?:pass|password|pwd|secret|AbCdEf\d*|[xX]+)@/,
   /\$\{\{?\s*[A-Z_]+\s*\}?\}/, // 变量引用
   /process\.env\./,
   /<[A-Z_]+>/, // 文档占位 <TOKEN>
@@ -250,32 +254,44 @@ if (!onlyWorktree) {
   const CHUNK = 300;
   for (let i = 0; i < blobs.length; i += CHUNK) {
     const batch = blobs.slice(i, i + CHUNK);
-    let content = '';
+    let content;
     try {
+      // ⚠️ 必须用 buffer 读：`cat-file --batch` 的输出里混着二进制 blob，
+      // 用 utf8 解码会把非法字节替换成 U+FFFD，字节数变了 → `pos += size`
+      // 全部错位 → 后面切出来的「内容」是别的文件的片段，报出一堆假命中。
       content = execFileSync('git', ['cat-file', '--batch'], {
         cwd: ROOT,
         input: batch.map((s) => `${s}\n`).join(''),
-        encoding: 'utf8',
+        encoding: 'buffer',
         maxBuffer: 512 * 1024 * 1024,
       });
     } catch {
       continue;
     }
-    // 解析 `sha blob <size>\n<content>\n` 流
+    // 解析 `sha blob <size>\n<content>\n` 流。全程按字节走，最后再 latin1 转
+    // 字符串（1 字节 = 1 字符，索引不变，正则照样能匹配 ASCII 密钥）。
     let pos = 0;
     for (const sha of batch) {
-      const nl = content.indexOf('\n', pos);
+      const nl = content.indexOf(0x0a, pos);
       if (nl === -1) break;
-      const header = content.slice(pos, nl);
-      const size = Number((header.match(/ blob (\d+)$/) ?? [])[1] ?? 0);
+      const header = content.subarray(pos, nl).toString('latin1');
+      const mm = header.match(/ blob (\d+)$/);
       pos = nl + 1;
-      if (!size) {
-        pos += 1; // 空对象只有一个换行
+      if (!mm) {
+        // missing / ambiguous：这一条没有内容块
         continue;
       }
-      const body = content.slice(pos, pos + size);
+      const size = Number(mm[1]);
+      if (size === 0) {
+        pos += 1; // 空 blob 后面还有一个换行
+        continue;
+      }
+      if (size > MAX_BYTES) {
+        pos += size + 1;
+        continue;
+      }
+      const body = content.subarray(pos, pos + size).toString('latin1');
       pos += size + 1;
-      if (size > MAX_BYTES) continue;
       record(`history:${sha.slice(0, 8)}`, scanText(body));
     }
   }
