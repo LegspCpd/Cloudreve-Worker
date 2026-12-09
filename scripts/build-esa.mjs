@@ -30,13 +30,10 @@ const MAX_BUNDLE_BYTES = 4 * 1024 * 1024; // ESA 官方：每个函数 JS 代码
 console.log('▶ [1/3] 准备前端产物（frontend/）…');
 {
   const { spawnSync } = await import('node:child_process');
-  // OPEN_VIP 显式透传：ESA 控制台的构建变量只在父进程里，spawnSync 虽然默认
-  // 继承 env，写出来免得以后有人加 env:{} 把它丢掉。fetch-frontend.mjs 按
-  // OPEN_VIP=1 → 补丁版 / 其他 → 官方原版选包，三平台行为一致。
+  // Pass OPEN_VIP through explicitly. spawnSync inherits env by default, but
+  // making it explicit avoids losing it if someone later adds env:{} here.
+  // fetch-frontend.mjs resolves the variant; same behavior on all platforms.
   const childEnv = { ...process.env };
-  if (childEnv.OPEN_VIP !== undefined) {
-    console.log(`  OPEN_VIP=${childEnv.OPEN_VIP} → ${childEnv.OPEN_VIP === '1' ? '补丁版前端' : '官方原版前端'}`);
-  }
   const r = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'fetch-frontend.mjs')], {
     cwd: ROOT,
     stdio: 'inherit',

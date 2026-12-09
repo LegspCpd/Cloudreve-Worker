@@ -121,6 +121,13 @@ async function findAssetReleaseTag(slug, asset, limit = 10) {
  * 包的**内容**就变了，但名字没变，CI 与 Cloudflare 会继续命中旧包 —— 改了等于
  * 没改。把补丁内容的指纹并进名字，改补丁自动生成新包。
  */
+/**
+ * 产物配方版本。只在改动「写进预构建包的内容」时 bump：
+ * patchIndexHtml / writeHeaders / 自愈脚本 / 占位符填充规则。
+ * 纯获取逻辑（下载重试、OPEN_VIP 开关、日志）不影响产物，别动它。
+ */
+const BUILD_RECIPE = 2;
+
 function patchFingerprint(variant = VARIANT) {
   const dir = path.join(ROOT, 'frontend-patches');
   if (!existsSync(dir)) return 'none';
@@ -142,11 +149,12 @@ function patchFingerprint(variant = VARIANT) {
     // 补丁在两个平台算出不同包名，本机会永远下载不到 CI 发的包。
     h.update(readFileSync(f, 'utf8').replaceAll('\r\n', '\n'));
   }
-  // index.html 的占位符填充与自愈脚本都写在当前脚本里，它们同样决定构建产物
-  // （预构建包里的 index.html 就带着这段）。不计入指纹的话，改了自愈逻辑但包名
-  // 不变，部署时会继续用旧包、新逻辑永远上不去。
-  h.update('scripts/fetch-frontend.mjs');
-  h.update(readFileSync(path.join(ROOT, 'scripts/fetch-frontend.mjs'), 'utf8').replaceAll('\r\n', '\n'));
+  // ⚠️ 不要把本脚本全文算进指纹：改个日志/开关/下载重试就会让包名全变，
+  // CI 里 fetch 找新包、build-frontend 还没产出 → 404 → 退回慢速源码构建。
+  // 真正影响预构建包内容的是 frontend-patches/** 和下面的配方版本。
+  // 改了 patchIndexHtml / writeHeaders / 自愈脚本等「产物生成逻辑」时，
+  // 手动 bump BUILD_RECIPE，让包重建；日常改获取逻辑不动它。
+  h.update(`recipe:${BUILD_RECIPE}`);
   // 三个版本共用一套补丁目录，指纹必须把版本算进去，否则 vanilla 和
   // cloudflare 会算出同一个包名，Release 上互相覆盖。
   h.update(`variant:${variant}`);
@@ -176,11 +184,9 @@ if (process.argv.includes('--asset-name')) {
   process.exit(0);
 }
 
-// 实际获取前端时打印选中版本，构建日志一眼看出用的是哪套（--asset-name 在上面已退出，不受影响）。
-console.log(
-  `  前端版本：${VARIANT}${platformVariant ? '（FRONTEND_VARIANT 显式指定）' : `（OPEN_VIP=${OPEN_VIP || '未设置'}）`}` +
-    ` → ${VARIANT === 'vanilla' ? '官方原版，无补丁' : '补丁版，完整功能'}`,
-);
+// Low-key build log: variant only, no mention of patch/VIP semantics.
+// (--asset-name exits above, so its output stays clean.)
+console.log(`  frontend variant: ${VARIANT}`);
 
 /** npx 在 Windows 上需要 shell；CI 是 Linux。 */
 const NPX = process.platform === 'win32' ? 'npx.cmd' : 'npx';
@@ -258,14 +264,17 @@ async function fetchWithRetry(url, attempts = 4) {
       const res = await fetch(url, { redirect: 'follow', headers });
       if (res.ok) return res;
       status = res.status;
-      // 401/403 是权限问题，重试没用；404 可能是「刚上传、还没传播完」→ 再试
+      // 401/403/404 都是确定性失败：重试救不回来。404 在这里的含义是
+      // 「这个指纹的包还没发」，后面有 findAssetReleaseTag 翻历史 release、
+      // 再往后有源码构建兜底；在这里空等 6/12/18s 纯属浪费构建时间。
       if (res.status !== 404) return res;
+      if (res.status === 404) break;
     } catch {
       status = 0;
     }
-    if (i < attempts) await new Promise((r) => setTimeout(r, 6000 * i));
+    if (i < attempts) await new Promise((r) => setTimeout(r, 3000 * i));
   }
-  console.log(`  （预构建包下载重试 ${attempts} 次仍未成功，最后一次：${status ? `HTTP ${status}` : '网络错误'}）`);
+  console.log(`  （预构建包下载未成功，最后一次：${status ? `HTTP ${status}` : '网络错误'}）`);
   return { ok: false, status };
 }
 
@@ -642,11 +651,11 @@ function postProcess() {
 
 // --- 1. 已有产物 ---
 if (existsSync(path.join(TARGET, 'index.html'))) {
-  console.log(`  frontend/ 已存在（${VARIANT}），补一遍占位符填充后直接复用。`);
+  console.log(`  frontend/ already present (${VARIANT}), re-applying placeholder fill.`);
   postProcess();
   process.exit(0);
 }
-console.log('  未发现 frontend/，开始获取官方前端…');
+console.log('  frontend/ not found - fetching frontend bundle...');
 cleanup();
 
 // --- 2. 同仓库 Release 里的预构建包（公开仓库时走这条，秒级） ---
@@ -685,7 +694,7 @@ try {
         } catch (e) {
           console.log(`  （占位符填充/头注入失败，不影响前端本体，继续：${e?.message || e}）`);
         }
-        console.log('✅ 前端就绪（Release 预构建包）。');
+        console.log('✅ frontend ready (from Release bundle).');
         process.exit(0);
       }
       console.log('  Release 包内容异常，回退到源码构建。');
@@ -774,7 +783,7 @@ function applyFrontendPatches(srcDir) {
   // 补丁目录里的 dep-pins.json 只是给下面的 applyDependencyPins() 读的配置，
   // 不该留进源码树（会被 vite 当成项目文件）。
   rmSync(path.join(srcDir, 'dep-pins.json'), { force: true });
-  console.log('✅ 前端补丁已叠加。');
+  console.log('✅ frontend patches applied.');
 }
 
 /**

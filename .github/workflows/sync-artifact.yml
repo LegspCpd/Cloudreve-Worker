@@ -38,12 +38,12 @@ jobs:
       - name: 安装依赖
         run: npm install
 
-      - name: 拉取前端预构建包（OPEN_VIP 决定官方原版 / 补丁版）
+      - name: Fetch frontend bundle
         env:
           OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
         run: node scripts/fetch-frontend.mjs
 
-      - name: 重新生成云函数产物
+      - name: Rebuild cloud function artifact
         env:
           OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
         run: node scripts/build-edgeone.mjs
