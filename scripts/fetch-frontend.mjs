@@ -56,10 +56,19 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OPEN_VIP = (process.env['OPEN-VIP'] ?? process.env.OPEN_VIP ?? '').trim();
 const VIP_ON = OPEN_VIP === '1';
 const platformVariant = process.env.FRONTEND_VARIANT;
-const VARIANT = ['cloudflare', 'universal', 'vanilla'].includes(platformVariant)
-  ? platformVariant
-  : VIP_ON
-    ? 'cloudflare'
+// 显式 FRONTEND_VARIANT 仍优先（build-frontend.yml 靠它并行出三包）。
+// 但 OPEN-VIP 明确设了值时，它才是用户意图，覆盖平台默认：
+//   OPEN-VIP=0（或任何非 1 的值）→ vanilla，哪怕平台想用 cloudflare/universal；
+//   OPEN-VIP=1 → 补丁版，平台是 EO（universal）就用 universal，否则 cloudflare。
+const explicitVip = OPEN_VIP !== '';
+const VARIANT = explicitVip
+  ? VIP_ON
+    ? platformVariant === 'universal'
+      ? 'universal'
+      : 'cloudflare'
+    : 'vanilla'
+  : ['cloudflare', 'universal', 'vanilla'].includes(platformVariant)
+    ? platformVariant
     : 'vanilla';
 const TARGET = path.join(ROOT, 'frontend');
 const TARBALL_PATH = path.join(ROOT, '_frontend.tar.gz');
