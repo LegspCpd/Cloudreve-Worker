@@ -134,6 +134,35 @@ async function discoverZoneId() {
 
 // ---------------------------------------------------------------------------
 
+/**
+ * 把用户给的 slug/名字解析成平台里真实存在的环境 slug。
+ *
+ * 匹配顺序：精确 → 忽略大小写 → 环境的 name 字段。都没命中就报错，
+ * 列出可用环境（含绑定域名），而不是让平台顺手新建一个空环境。
+ */
+async function resolveEnvSlug(makers, projectId, want) {
+  const list = await makers.projects.DescribeEnvironments({ projectId }).catch(() => null);
+  const envs = (list?.environments ?? []).filter((e) => e.slug);
+  if (envs.length === 0) {
+    console.log(`  项目还没有环境记录（新项目首次部署），按 ${want} 建`);
+    return want;
+  }
+  const exact = envs.find((e) => e.slug === want);
+  const loose = exact ?? envs.find((e) => e.slug.toLowerCase() === want.toLowerCase());
+  const byName = loose ?? envs.find((e) => (e.name ?? '').toLowerCase() === want.toLowerCase());
+  if (byName) {
+    if (byName.slug !== want) console.log(`  环境 ${want} → 实际 slug ${byName.slug}`);
+    return byName.slug;
+  }
+  const detail = envs
+    .map((e) => `  · ${e.slug}${e.name ? `（${e.name}）` : ''}${(e.customDomains ?? []).length ? ` 域名: ${e.customDomains.join(', ')}` : ''}`)
+    .join('\n');
+  die(
+    `项目 ${PROJECT_NAME} 里没有环境「${want}」。可用环境：\n${detail}\n` +
+      '  确认 EDGEONE_ENV（仓库 Variables）拼写，或先在控制台建好该环境。',
+  );
+}
+
 async function main() {
   if (!existsSync(PUBLISH_DIR)) die(`找不到待部署目录：${PUBLISH_DIR}`);
   if (!existsSync(path.join(PUBLISH_DIR, 'index.html'))) {
@@ -186,11 +215,26 @@ async function main() {
     console.log(`▶ 新建项目 ${project.name}（${project.projectId}）`);
   }
 
-  console.log(`▶ 上传并部署到 ${ENV_SLUG}…`);
+  // 绑了 Git 集成的项目，push 会额外触发一次平台侧构建（用的是平台环境里的
+  // 变量和仓库代码），可能覆盖掉这次直接上传的内容 —— 表现就是「CI 全绿、
+  // 线上还是旧的」。这里把信息打出来，别让它静默发生。
+  if (project.repoUrl) {
+    console.log(`  ⚠ 项目绑定了 Git 集成（${project.repoUrl} @ ${project.repoBranch ?? '?'}）`);
+    console.log('    push 会触发平台侧构建，可能与直接上传互相覆盖；建议在控制台解除 Git 绑定');
+  }
+  if (project.presetDomain) console.log(`  默认域名：https://${project.presetDomain}`);
+
+  // 部署前核对目标环境。以前直接拿 EDGEONE_ENV 去 deploy，slug 大小写或名字写错
+  // 时平台会静默新建一个空环境，CI 全绿但线上域名一个字都没变 —— 排查过一轮
+  // 「部署成功但内容不更新」就是这么来的。这里列出真实环境、按 slug 不区分
+  // 大小写匹配，匹配不到直接失败并打印可用值。
+  const envSlug = await resolveEnvSlug(makers, project.projectId, ENV_SLUG);
+
+  console.log(`▶ 上传并部署到 ${envSlug}…`);
   const deployed = await makers.deployments.deploy({
     projectId: project.projectId,
     artifact: { directory: PUBLISH_DIR },
-    env: ENV_SLUG,
+    env: envSlug,
     wait: true,
     timeout: 900,
     pollInterval: 5,
