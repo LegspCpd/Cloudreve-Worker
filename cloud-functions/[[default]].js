@@ -2297,22 +2297,22 @@ data: ${JSON.stringify($??"")}
 </html>`}async function $m(t,e,n,r,i){let s=e.settings,o={siteName:s.siteName,title:s.siteName,description:s.get("siteDescription","")||s.siteTitle,shareUrl:s.siteUrl.replace(/\/+$/,"")+t.req.path,imageUrl:"",redirectUrl:i},a=s.get("pwa_large_icon","/static/img/logo512.png");o.imageUrl=/^https?:\/\//.test(a)?a:s.siteUrl.replace(/\/+$/,"")+a;let c=new zt(e,new oe(e));try{let l=await c.info(n,{password:r,countViews:!1});o.title=l.name??o.title,l.source_type===1?o.description="Folder":l.unlocked&&(o.description=HD(Number(l.size??0))),l.owner.anonymous||(o.description+=" \xB7 "+l.owner.nickname)}catch(l){o.description=l instanceof Error?l.message:"Invalid Link"}return t.html(jD(o))}var nR="bootstrap:cooldown:v1",fd=null,Mm=!1,Fm=null;function WD(t){return Fm||(Fm=C0(t).catch(e=>{console.error("env admin bootstrap failed",ut(e))})),Fm}var Oe=new Ye;Oe.use("*",async(t,e)=>{let n=wf();try{await _f(n,e)}finally{try{t.executionCtx.waitUntil(gl(n))}catch{await gl(n)}}});Oe.use("*",async(t,e)=>{if(t.env.ESA_SKIP_BOOTSTRAP==="1")Mm=!0;else if(!Mm){th(t.env,r=>t.executionCtx.waitUntil(r));try{let[r]=await Promise.all([Q(t.env,"flag").get(Na),da(t.env)]);if(!r){if(await Q(t.env,"flag").get(nR))return t.json({code:50006,msg:"\u7AD9\u70B9\u6B63\u5728\u521D\u59CB\u5316\uFF08\u521A\u90E8\u7F72\u6216\u6570\u636E\u5E93\u6682\u65F6\u4E0D\u53EF\u7528\uFF09\uFF0C\u8BF7\u51E0\u79D2\u540E\u5237\u65B0\u91CD\u8BD5"},503);fd||(fd=(async()=>{let i=Ut(t.env);await A0(t.env,i),await va(t.env,i),await du(t.env),await Q(t.env,"flag").put(Na,"1")})().catch(async i=>{fd=null;try{await Q(t.env,"flag").put(nR,"1",{expirationTtl:20})}catch{}throw i})),await fd}Mm=!0}catch(r){return console.error("bootstrap failed",ut(r)),t.json({code:50006,msg:"\u7AD9\u70B9\u6B63\u5728\u521D\u59CB\u5316\uFF08\u6570\u636E\u5E93\u6682\u65F6\u4E0D\u53EF\u7528\uFF09\uFF0C\u8BF7\u51E0\u79D2\u540E\u5237\u65B0\u91CD\u8BD5"},503)}}await WD(t.env),await e()});Oe.use("/api/*",Fd({origin:(t,e)=>{let n=(e.env.CORS_ALLOW_ORIGINS??"").split(",").map(r=>r.trim()).filter(Boolean);return n.length===0||!t?"":n.includes(t)?t:""},allowMethods:["GET","POST","PUT","PATCH","DELETE","HEAD","OPTIONS"],allowHeaders:["Authorization","Content-Type","Range","If-Range","X-Correlation-ID"],exposeHeaders:["Content-Range","Accept-Ranges","Content-Length","Content-Disposition","ETag"],credentials:!0,maxAge:86400}));Oe.use("*",Ob());Oe.use("*",Jb());Oe.use("*",$b());Oe.use("*",t0());Oe.use("*",tR());Oe.use("*",Zb());Oe.route("/api/v4/site",kn);Oe.route("/api/v4/session",ct);Oe.route("/api/v4/user",bt);Oe.route("/api/v4/file",Ce);Oe.route("/api/v4/share",Un);Oe.route("/api/v4/admin",Ge);Oe.route("/api/v4/workflow",Dn);Oe.route("/api/v4/payment/admin",Ji);Oe.route("/api/v4/payment",gr);Oe.route("/api/v4/callback",lo);Oe.route("/api/v4/slave",Vi);Oe.route("/api/v4/devices",uo);Oe.route("/dav",sn);Oe.get("/manifest.json",t=>{let e=G(t).settings;return t.header("Cache-Control","public, no-cache"),t.json({short_name:e.siteName,name:e.siteName,icons:[{src:e.get("pwa_small_icon","/static/img/favicon.ico"),sizes:"64x64 32x32 24x24 16x16",type:"image/x-icon"},{src:e.get("pwa_medium_icon","/static/img/logo192.png"),type:"image/png",sizes:"192x192"},{src:e.get("pwa_large_icon","/static/img/logo512.png"),type:"image/png",sizes:"512x512"}],start_url:".",display:e.get("pwa_display","standalone"),theme_color:e.get("pwa_theme_color","#000000"),background_color:e.get("pwa_background_color","#ffffff")})});var qm=Fd({origin:"*",allowMethods:["GET","HEAD","OPTIONS"],allowHeaders:["Range","If-Range","Authorization","Content-Type"],exposeHeaders:["Content-Range","Accept-Ranges","Content-Length","Content-Disposition","ETag"],credentials:!1});Oe.use("/api/v4/file/content/*",qm);Oe.use("/f/*",qm);Oe.use("/d/*",qm);var iR=async t=>{let e=G(t),n=new zt(e,new oe(e)),r=new URL(t.req.url).searchParams,i=n.shortLinkRedirect(t.req.param("id")??"",void 0,r);return Om(t.req.header("User-Agent"))?await $m(t,e,t.req.param("id")??"",void 0,i):t.redirect(i,302)};Oe.get("/s/:id",iR);Oe.get("/s/:id/",iR);var sR=async t=>{let e=G(t),n=new zt(e,new oe(e)),r=new URL(t.req.url).searchParams,i=n.shortLinkRedirect(t.req.param("id")??"",t.req.param("password"),r);return Om(t.req.header("User-Agent"))?await $m(t,e,t.req.param("id")??"",t.req.param("password"),i):t.redirect(i,302)};Oe.get("/s/:id/:password",sR);Oe.get("/s/:id/:password/",sR);var hd=async t=>{let e=G(t),n=new oe(e),r=new rn(e,n);try{let i=await r.visitDirectLink(t.req.param("id")??"",t.req.method==="HEAD"?"HEAD":"GET");return t.header("Cache-Control","no-store"),t.redirect(i,302)}catch(i){return T(t,i,404)}};Oe.get("/f/:id/:name",hd);Oe.get("/f/d/:id/:name",hd);Oe.on(["HEAD"],"/f/:id/:name",hd);Oe.on(["HEAD"],"/f/d/:id/:name",hd);var md=async t=>{let e=G(t),n=new oe(e),r=new rn(e,n);try{let i=await r.visitShortLink(t.req.param("slug")??"",t.req.method==="HEAD"?"HEAD":"GET");return t.header("Cache-Control","no-store"),t.redirect(i,302)}catch(i){return T(t,i,404)}};Oe.get("/d/:slug",md);Oe.get("/d/:slug/",md);Oe.on(["HEAD"],"/d/:slug",md);Oe.on(["HEAD"],"/d/:slug/",md);var rR="public, max-age=30, s-maxage=30, stale-while-revalidate=290";function GD(t){let e=2166136261,n=16777619;for(let r=0;r<t.length;r+=1){let i=t.charCodeAt(r);e=Math.imul(e^i,16777619)>>>0,n=Math.imul(n+i,2246822507)>>>0}return e.toString(16).padStart(8,"0")+n.toString(16).padStart(8,"0")}async function KD(t){let e=t.env.FRONTEND_URL?.replace(/\/+$/,"");if(e){let n=new URL(t.req.url),r=`${e}${n.pathname}${n.search}`,i=new Request(r,t.req.raw);return i.headers.delete("host"),fetch(i)}if(t.env.ASSETS){let n=await t.env.ASSETS.fetch(t.req.raw);if(n.headers.get("content-type")?.includes("text/html")){let r=G(t).settings,i=uu(await n.text(),{small:r.get("pwa_small_icon"),medium:r.get("pwa_medium_icon"),large:r.get("pwa_large_icon")}),s=`"${GD(i)}"`,o=t.req.header("If-None-Match");if(o&&o.split(",").some(c=>c.trim()===s))return new Response(null,{status:304,headers:{ETag:s,"Cache-Control":rR}});let a=new Response(i,n);return a.headers.set("Cache-Control",rR),a.headers.set("ETag",s),a}return n}return t.text(`Cloudreve Edge \u540E\u7AEF\u5DF2\u5C31\u7EEA\uFF0C\u4F46\u6CA1\u6709\u914D\u7F6E\u524D\u7AEF\u3002
 \u8BF7\u4E8C\u9009\u4E00\uFF1A\u914D\u7F6E wrangler.toml \u7684 [assets] \u6307\u5411\u5B98\u65B9\u524D\u7AEF\u6784\u5EFA\u4EA7\u7269\uFF0C\u6216\u8BBE\u7F6E FRONTEND_URL \u6307\u5411\u5DF2\u90E8\u7F72\u7684\u5B98\u65B9\u524D\u7AEF\u3002
 API \u5165\u53E3\uFF1A/api/v4/site/ping
-`,404)}Oe.notFound(async t=>t.req.path.startsWith("/api/")?T(t,new E(404,"API endpoint not found")):KD(t));Oe.onError((t,e)=>{let n=t instanceof E?t:new E(50005,"Internal server error",t);return T(e,n)});async function XD(t,e){if(!e.ASSETS)return null;let{pathname:n}=new URL(t.url);if(!n.startsWith("/assets/")||t.method!=="GET"&&t.method!=="HEAD")return null;let r=await e.ASSETS.fetch(t);return r.headers.get("content-type")?.includes("text/html")?new Response("Not Found",{status:404,headers:{"content-type":"text/plain; charset=utf-8","cache-control":"no-store","x-content-type-options":"nosniff"}}):r}async function VD(t,e,n){try{let r=await XD(t,e);return r||await Oe.fetch(t,e,n)}catch(r){let i=t.headers.get("X-Correlation-ID")??crypto.randomUUID();return console.error("unhandled error escaped Hono",ut(r)),new Response(JSON.stringify({code:50005,msg:"Internal server error",correlation_id:i}),{status:200,headers:{"Content-Type":"application/json; charset=utf-8","X-Correlation-ID":i}})}}var oR={fetch:VD,async scheduled(t,e,n){await Ks(e)}};var Bm=`<!doctype html>\r
-<html>\r
-  <head>\r
-    <meta charset="utf-8" />\r
-    <link rel="shortcut icon" href="/static/img/favicon.ico" sizes="64x64" />\r
-    <meta\r
-      name="viewport"\r
-      content="width=device-width,initial-scale=1,maximum-scale=1,minimum-scale=1,shrink-to-fit=no"\r
-    />\r
-    <meta name="theme-color" content="#1976d2" />\r
-    <link rel="manifest" href="/manifest.json" />\r
-    <meta name="description" content="Cloudreve" />\r
-    <title>Cloudreve</title>\r
-    <script>\r
-      window.subTitle = "Cloudreve";\r
-    </script>\r
+`,404)}Oe.notFound(async t=>t.req.path.startsWith("/api/")?T(t,new E(404,"API endpoint not found")):KD(t));Oe.onError((t,e)=>{let n=t instanceof E?t:new E(50005,"Internal server error",t);return T(e,n)});async function XD(t,e){if(!e.ASSETS)return null;let{pathname:n}=new URL(t.url);if(!n.startsWith("/assets/")||t.method!=="GET"&&t.method!=="HEAD")return null;let r=await e.ASSETS.fetch(t);return r.headers.get("content-type")?.includes("text/html")?new Response("Not Found",{status:404,headers:{"content-type":"text/plain; charset=utf-8","cache-control":"no-store","x-content-type-options":"nosniff"}}):r}async function VD(t,e,n){try{let r=await XD(t,e);return r||await Oe.fetch(t,e,n)}catch(r){let i=t.headers.get("X-Correlation-ID")??crypto.randomUUID();return console.error("unhandled error escaped Hono",ut(r)),new Response(JSON.stringify({code:50005,msg:"Internal server error",correlation_id:i}),{status:200,headers:{"Content-Type":"application/json; charset=utf-8","X-Correlation-ID":i}})}}var oR={fetch:VD,async scheduled(t,e,n){await Ks(e)}};var Bm=`<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <link rel="shortcut icon" href="/static/img/favicon.ico" sizes="64x64" />
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,maximum-scale=1,minimum-scale=1,shrink-to-fit=no"
+    />
+    <meta name="theme-color" content="#1976d2" />
+    <link rel="manifest" href="/manifest.json" />
+    <meta name="description" content="Cloudreve" />
+    <title>Cloudreve</title>
+    <script>
+      window.subTitle = "Cloudreve";
+    </script>
     <style>
       #app-loader {
         position: fixed;
@@ -2384,9 +2384,9 @@ API \u5165\u53E3\uFF1A/api/v4/site/ping
           transform: scale(1);
         }
       }
-    </style>\r
-    <link rel="preload" as="script" crossorigin href="/assets/index-DBoHRtRQ.js">
-  <script fetchpriority="high" async type="module" crossorigin src="/assets/index-DBoHRtRQ.js"></script>
+    </style>
+    <link rel="preload" as="script" crossorigin href="/assets/index-BVV0F39y.js">
+  <script fetchpriority="high" async type="module" crossorigin src="/assets/index-BVV0F39y.js"></script>
     <link rel="modulepreload" crossorigin href="/assets/common-5dK6VpSw.js">
     <link rel="modulepreload" crossorigin href="/assets/react-CW8BlT3f.js">
     <link rel="stylesheet" crossorigin href="/assets/react-4-pFdlfx.css" media="print" onload="this.media='all'">
@@ -2470,32 +2470,32 @@ API \u5165\u53E3\uFF1A/api/v4/site/ping
     document.head.appendChild(l);
   }
 })();</script>
-  </head>\r
-  <body>\r
-    <noscript>You need to enable JavaScript to run this app.</noscript>\r
-    <div id="app-loader">\r
-      <div class="logo"></div>\r
-      <div class="spinner">\r
-        <svg viewBox="22 22 44 44">\r
-          <circle class="background" cx="44" cy="44" r="20" fill="none" stroke-width="4"></circle>\r
-          <circle class="stroke" cx="44" cy="44" r="20" fill="none" stroke-width="4"></circle>\r
-        </svg>\r
-      </div>\r
-    </div>\r\r
-    <div id="root"></div>\r
-    <script>\r
-      document.addEventListener("DOMContentLoaded", function () {\r
-        // Hide loader when the app has loaded\r
-        const appRoot = document.getElementById("root");\r
-        const observer = new MutationObserver(function (mutations) {\r
-          if (appRoot.children.length > 0) {\r
-            document.getElementById("app-loader").style.display = "none";\r
-            observer.disconnect();\r
-          }\r
-        });\r
-        observer.observe(appRoot, { childList: true });\r
-      });\r
-    </script>\r
+  </head>
+  <body>
+    <noscript>You need to enable JavaScript to run this app.</noscript>
+    <div id="app-loader">
+      <div class="logo"></div>
+      <div class="spinner">
+        <svg viewBox="22 22 44 44">
+          <circle class="background" cx="44" cy="44" r="20" fill="none" stroke-width="4"></circle>
+          <circle class="stroke" cx="44" cy="44" r="20" fill="none" stroke-width="4"></circle>
+        </svg>
+      </div>
+    </div>
+    <div id="root"></div>
+    <script>
+      document.addEventListener("DOMContentLoaded", function () {
+        // Hide loader when the app has loaded
+        const appRoot = document.getElementById("root");
+        const observer = new MutationObserver(function (mutations) {
+          if (appRoot.children.length > 0) {
+            document.getElementById("app-loader").style.display = "none";
+            observer.disconnect();
+          }
+        });
+        observer.observe(appRoot, { childList: true });
+      });
+    </script>
     <script>/* __edge_site_script */
 (function () {
   var ENDPOINT = '/api/v4/site/footer';
@@ -2562,56 +2562,9 @@ API \u5165\u53E3\uFF1A/api/v4/site/ping
     load();
   }
 })();</script>
-  <script>/* __edge_self_heal */
-(function () {
-  var KEY = 'edge:selfheal';
-
-  // \u5206\u7247\u52A0\u8F7D\u5931\u8D25\uFF1A\u90E8\u7F72\u6362\u4E86\u524D\u7AEF\u540E\uFF0C\u8001\u9875\u9762\u91CC\u7684\u5165\u53E3\u4ECD\u6307\u5411\u5DF2\u88AB\u5220\u9664\u7684 chunk\uFF1B
-  // \u52A0\u4E0A Assets \u7684 SPA \u56DE\u843D\u4F1A\u628A index.html \u5F53\u6210 JS \u8FD4\u56DE\uFF0C\u52A8\u6001 import \u76F4\u63A5\u62A5
-  // "Failed to fetch dynamically imported module"\u3002\u8FD9\u91CC\u6CE8\u9500 Service Worker\u3001
-  // \u6E05\u7A7A Cache Storage\uFF0C\u518D\u6574\u9875\u91CD\u8F7D\u4E00\u6B21\uFF0C\u62FF\u5230\u65B0\u7684 index.html \u548C\u5F53\u524D\u6784\u5EFA\u7684\u5206\u7247\u3002
-  // sessionStorage \u515C\u5E95\uFF0C\u53EA\u81EA\u6108\u4E00\u6B21\uFF0C\u907F\u514D\u6B7B\u5FAA\u73AF\u3002
-  function heal() {
-    if (sessionStorage.getItem(KEY) === '1') return;
-    sessionStorage.setItem(KEY, '1');
-    var reload = function () { location.reload(); };
-    var clearCaches = function () {
-      if (!('caches' in window)) { reload(); return; }
-      caches.keys().then(function (keys) {
-        return Promise.all(keys.map(function (k) { return caches.delete(k); }));
-      }).then(reload, reload);
-    };
-    if (!('serviceWorker' in navigator) || !navigator.serviceWorker.getRegistrations) {
-      clearCaches();
-      return;
-    }
-    navigator.serviceWorker.getRegistrations().then(function (regs) {
-      return Promise.all(regs.map(function (r) { return r.unregister(); }));
-    }).then(clearCaches, clearCaches);
-  }
-
-  window.addEventListener('vite:preloadError', function (e) {
-    if (e && e.preventDefault) e.preventDefault();
-    heal();
-  });
-
-  if (!('serviceWorker' in navigator) || !navigator.serviceWorker.getRegistration) return;
-  setTimeout(function () {
-    var root = document.getElementById('root');
-    if (root && root.childElementCount > 0) return; // \u5E94\u7528\u6B63\u5E38\u8D77\u6765\u4E86
-    navigator.serviceWorker.getRegistration().then(function (reg) {
-      if (!reg || !reg.waiting) return; // \u6CA1\u6709\u5F85\u6FC0\u6D3B\u7684\u65B0\u7248\u672C\u5C31\u4E0D\u52A8
-      sessionStorage.setItem(KEY, '1');
-      reg.waiting.postMessage({ type: 'SKIP_WAITING' });
-      // \u4E0D\u7528\u7B49 controllerchange\uFF1Asw.js \u6CA1\u5F00 clientsClaim\uFF0C\u73B0\u6709\u9875\u9762\u4E0D\u4F1A\u7ACB\u523B\u6362
-      // controller\uFF0C\u4F46 reload \u4E4B\u540E\u53D1\u8D77\u7684\u5BFC\u822A\u4E00\u5B9A\u8D70\u5DF2\u6FC0\u6D3B\u7684\u65B0\u7248\u672C\u3002
-      setTimeout(function () { location.reload(); }, 800);
-    }).catch(function () {});
-  }, 6000);
-})();</script>
-</body>\r
-  \r
-</html>\r
+</body>
+  
+</html>
 `;Je();Le();nr();var QD=["/api/","/dav","/s/","/f/","/d/","/manifest.json"],JD=/\.[a-zA-Z0-9]+$/;async function ZD(t){let e={...globalThis.process?.env};tP(e);let n=t.request,r=new URL(n.url),i=n.headers.get("accept")??"",s=QD.some(d=>r.pathname===d.replace(/\/$/,"")||r.pathname.startsWith(d));if((n.method==="GET"||n.method==="HEAD")&&i.includes("text/html")&&!s&&!JD.test(r.pathname)){let d=Bm;try{let p=await Ft(e);d=uu(Bm,{small:p.get("pwa_small_icon"),medium:p.get("pwa_medium_icon"),large:p.get("pwa_large_icon")})}catch{}return new Response(d,{headers:{"content-type":"text/html; charset=utf-8","cache-control":"no-cache"}})}let a=new Headers(n.headers);a.delete("CF-Connecting-IP");let c=n;if(n.method!=="GET"&&n.method!=="HEAD"){let d;try{d=await Vs(n,6*1024*1024)}catch(p){if(p instanceof E&&p.code===413)return new Response(JSON.stringify({code:413,msg:p.msg}),{status:413,headers:{"content-type":"application/json; charset=utf-8"}});throw p}c=new Request(n.url,{method:n.method,headers:a,body:d.byteLength>0?d.buffer:void 0})}else c=new Request(n.url,{method:n.method,headers:a});let l=[],u=await oR.fetch(c,e,{waitUntil:d=>{l.push(d.catch(p=>console.error("[EO background task]",p)))},passThroughOnException:()=>{}});return l.length>0&&await Promise.race([Promise.allSettled(l),new Promise(d=>setTimeout(d,3e3))]).catch(()=>{}),u}var sW=ZD,aR=0,eP=3600*1e3;async function tP(t){let e=Date.now();if(!(e-aR<6e4)){aR=e;try{let n=Q(t,"flag"),r=Number(await n.get("cron:last-run")??0);if(e-r<eP)return;await n.put("cron:last-run",String(e),{expirationTtl:86400}),Ks(t)}catch{}}}export{sW as default,ZD as onRequest};
 /*! Bundled license information:
 
