@@ -51,8 +51,31 @@ permissions:
   contents: write
 
 jobs:
+  # ---------------------------------------------------------------------------
+  # 前置：确保前端预构建包就绪
+  #
+  # 每次流水线先跑这个 job，而不是让 build-check 自己去下载（下不到就源码构建）。
+  # build-frontend 的 check job 会比对「当前补丁指纹的包在不在 Release 里」：
+  #   · 在   → 十几秒结束（只 checkout + npm ci + 查一次 Release）
+  #   · 不在 → 真构建并上传（改动过 frontend-patches / dep-pins 的情况）
+  # 于是「没改前端就不构建」是自动成立的，不需要额外的 paths 判断。
+  #
+  # 接着 build-check `needs` 它，测试/部署一定在包发布之后才开始 ——
+  # 这解决了两条流水线并行时「测试抢在包之前跑」的竞态。
+  # ---------------------------------------------------------------------------
+  frontend:
+    name: Ensure frontend bundle
+    # PR 不在这里构建：fork 来的 PR 没有写权限，同仓 PR 往 Release 发资产也
+    # 不如等合并后一次发干净。PR 里下不到包就走源码构建，只是慢一点。
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/build-frontend.yml
+    secrets: inherit
+
   build-check:
     name: Build Check
+    needs: frontend
+    # frontend 被 skip（PR）或被跳过时也要继续跑，否则 PR 什么都不验证。
+    if: always() && (needs.frontend.result == 'success' || needs.frontend.result == 'skipped')
     runs-on: ubuntu-latest
     env:
       # Frontend variant selector. Read from secrets or vars.

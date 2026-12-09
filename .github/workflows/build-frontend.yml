@@ -15,12 +15,15 @@ name: Build Frontend
 # 再查 API 回退到更早的 release）；EdgeOne/ESA 构建时传 FRONTEND_VARIANT=universal。
 
 on:
+  # 手动触发（补齐某个指纹的包、或排障用）
   workflow_dispatch:
-  push:
-    paths:
-      - 'frontend-patches/**'
-      - 'scripts/fetch-frontend.mjs'
-      - '.github/workflows/build-frontend.yml'
+  # 被 ci.yml 当可复用工作流调用：Build & Deploy 先调它"确保包存在"，
+  # 再跑构建校验 / 测试 / 部署。这样不会再出现「测试跑完了包才发出来」
+  # 或「包还没发就去下载 → 404 → 退回源码构建白烧 2~3 分钟」。
+  #
+  # 不再单独监听 push：改了前端就会让 ci.yml 跑，而 ci 会调这里。
+  # 两条路都触发的话同一份指纹会检查两次（第二次虽然会 skip，但白跑一个 job）。
+  workflow_call:
 
 permissions:
   contents: write # 创建 release / 上传 asset / 删除旧 release

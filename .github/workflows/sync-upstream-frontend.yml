@@ -108,41 +108,16 @@ jobs:
           git push origin main
           echo "✅ 已提交新 pin"
 
-      - name: 触发前端构建并等待
+      - name: 触发构建（前端包由 ci 内部的前置 job 负责）
         if: steps.decide.outputs.update == 'true' && inputs.dry_run != true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh workflow run build-frontend.yml --ref main
-          echo "已触发 Build Frontend，等待它产出三个包…"
-
-          # 拿到刚触发的那次 run（按创建时间取最新，dispatch 后立刻就查）
-          RUN=""
-          for i in $(seq 1 12); do
-            sleep 5
-            RUN=$(gh run list --workflow=build-frontend.yml --branch=main --limit 1 \
-                    --json databaseId,createdAt \
-                    -q 'sort_by(.createdAt) | reverse | .[0].databaseId' 2>/dev/null || true)
-            [ -n "$RUN" ] && break
-          done
-
-          if [ -z "$RUN" ]; then
-            echo "::warning::没拿到 Build Frontend 的 run id，直接触发 ci（可能退回源码构建）"
-            gh workflow run ci.yml --ref main
-            exit 0
-          fi
-
-          echo "run id: $RUN"
-          # 最多等 20 分钟。失败也继续：ci 有自己的源码构建兜底，不让同步卡死。
-          if gh run watch "$RUN" --exit-status --interval 20 > /dev/null 2>&1; then
-            echo "✅ 前端包已发布"
-          else
-            echo "::warning::Build Frontend 未成功，ci 会退回源码构建"
-          fi
-
-          # 包已在 Release 里，这时 ci 走的是秒级快路径。
+          # ci.yml 的第一个 job 就是 `Ensure frontend bundle`（调用 build-frontend），
+          # build-check 用 needs 等它 —— 顺序、发布、下载都在同一条流水线内完成。
+          # 这里不需要单独 dispatch Build Frontend 再等它。
           gh workflow run ci.yml --ref main
-          echo "✅ 已触发 ci.yml"
+          echo "✅ 已触发 ci.yml（会先确保前端包，再构建/测试/部署）"
 
       - name: 结果
         run: |
