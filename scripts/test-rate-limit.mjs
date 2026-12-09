@@ -114,13 +114,17 @@ try {
   console.log('\n[7] clientIp 取值优先级');
   const mk = (h) => ({ req: { header: (n) => h[n.toLowerCase()] } });
   check('优先 CF-Connecting-IP', clientIp(mk({ 'cf-connecting-ip': '1.2.3.4', 'x-forwarded-for': '9.9.9.9' })) === '1.2.3.4');
-  check('回落到 XFF 第一段', clientIp(mk({ 'x-forwarded-for': '5.6.7.8, 10.0.0.1' })) === '5.6.7.8');
+  // XFF 取最右一段：那是离服务端最近的可信反代追加的。取首段会让客户端
+  // 自己决定限速桶 key（每次换首段 IP 就能重置计数）。见 lib/clientIp.ts。
+  check('回落到 XFF 最右一段', clientIp(mk({ 'x-forwarded-for': '5.6.7.8, 10.0.0.1' })) === '10.0.0.1');
   check('都没有时 unknown', clientIp(mk({})) === 'unknown');
 
   console.log('\n[8] 策略数值合理性');
   check('登录邮箱 10/min', RATE_LIMITS.loginByEmail.limit === 10 && RATE_LIMITS.loginByEmail.windowSec === 60);
-  check('注册 5/min', RATE_LIMITS.registerByIp.limit === 5);
-  check('找回密码 3/5min', RATE_LIMITS.resetByIp.limit === 3 && RATE_LIMITS.resetByIp.windowSec === 300);
+  // 按 IP 的桶在 normalizeRateLimitId 里被归一化（IPv4 /24、IPv6 /32），
+  // 出口 IP 在同一网段轮换，阈值从原来的 5/3 放大到 20，否则正常用户互相误伤。
+  check('注册 20/min', RATE_LIMITS.registerByIp.limit === 20);
+  check('找回密码 20/5min', RATE_LIMITS.resetByIp.limit === 20 && RATE_LIMITS.resetByIp.windowSec === 300);
 
   console.log(`\n${failed === 0 ? '全部通过' : `${failed} 项不通过`}（${passed} 项通过，${failed} 项失败）`);
   process.exitCode = failed === 0 ? 0 : 1;

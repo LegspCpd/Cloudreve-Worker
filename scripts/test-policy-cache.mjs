@@ -153,7 +153,10 @@ console.log('── 策略缓存 ──');
 
   const p1 = await getCachedPolicy(sql, 7);
   assert.equal(p1.id, 7);
-  assert.equal(stats.query, 1, '首次应回源一次');
+  // cacheFence 引入后，miss 路径除了数据查询还会读 DB 版本号
+  // （beginRefill / validDb 各一次），所以首次查询数 > 1。这里只要求
+  // 「确实回源了」，具体次数是栅栏实现细节，不锁死。
+  assert.ok(stats.query >= 1, '首次应回源');
   assert.equal(kv.stats.put, 1, '应回填 L2(KV)');
 
   const q0 = stats.query;
@@ -193,7 +196,9 @@ console.log('── 策略缓存 ──');
   assert.equal(kv.stats.delete, 1, '失效应删 L2');
   const q0 = stats.query;
   await getCachedPolicy(sql, 5);
-  assert.equal(stats.query, q0 + 1, '失效后应重新回源');
+  // 栅栏版本号读取让 miss 路径的查询数不止 +1（见第 1 节注释），
+  // 这里只确认确实重新回源了。
+  assert.ok(stats.query > q0, '失效后应重新回源');
 }
 
 // ---------- 4. byIds：顺序保持 / 去重 / 丢弃缺失 / L1 合并 ----------
@@ -245,7 +250,7 @@ console.log('── 策略缓存 ──');
   const q1 = stats.query;
   const p2 = await repo.byId(5);
   assert.equal(p2.name, 'renamed', '失效后回源拿到新值');
-  assert.equal(stats.query, q1 + 1, 'update 后应重新回源');
+  assert.ok(stats.query > q1, 'update 后应重新回源');
 
   // softDelete 后失效，且不再返回（deleted_at 非空被过滤）
   await repo.softDelete(5);
@@ -268,7 +273,7 @@ console.log('── 策略缓存 ──');
 
   const p = await getCachedPolicy(sql, 11);
   assert.equal(p.id, 11, '坏 L2 数据应回源而不是返回垃圾');
-  assert.equal(stats.query, 1);
+  assert.ok(stats.query >= 1, '坏 L2 数据应触发回源');
 }
 
 console.log('\n全部通过 ✓');

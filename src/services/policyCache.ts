@@ -181,6 +181,11 @@ export async function getCachedPoliciesByIds(sql: Sql, ids: number[]): Promise<S
 
 export async function evictPolicyCache(id: number): Promise<void> {
   bumpCacheGeneration(FENCE_DOMAIN);
+  // 清本节点 L1：否则 getCachedPolicy 第一步 l1Get 直接命中旧快照返回，
+  // 栅栏作废的只是在途回填和 KV，管不到已经坐在 L1 里的这份。
+  // userCache 的 evict 一直有这一步，这里漏了 —— 后台改完策略后最多
+  // 10s（L1 TTL）内还在用旧配置上传/下载。
+  l1.delete(id);
   const env = currentEnv;
   if (!env) return;
   // DB 版本号让别的 isolate 的在途回填也作废（跨节点失效）。失败只影响
