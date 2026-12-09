@@ -57,7 +57,7 @@ jobs:
       - name: 安装 7-Zip
         run: |
           sudo apt-get update -qq || true
-          sudo apt-get install -y -qq p7zip-full || echo "::warning::p7zip-full 安装失败，归档测试会跳过"
+          sudo apt-get install -y -qq p7zip-full || echo "::warning::p7zip-full install failed - archive tests will be skipped"
 
       - name: 版本自检（engines / NODE_VERSION 提示）
         run: node scripts/check-node.mjs

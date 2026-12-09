@@ -115,7 +115,7 @@ for (const { name, file } of picked) {
     console.log(`  ✓ ${name} (${ms}ms)          `);
   } else {
     failures.push({ name, out: r.out, code: r.code, timedOut: r.timedOut });
-    console.log(`  ✘ ${name} (${ms}ms, ${r.timedOut ? '超时' : `exit ${r.code}`})`);
+    console.log(`  ✘ ${name} (${ms}ms, ${r.timedOut ? 'timeout' : `exit ${r.code}`})`);
     if (bail) break;
   }
 }
@@ -123,14 +123,14 @@ for (const { name, file } of picked) {
 const total = ((Date.now() - started) / 1000).toFixed(1);
 
 if (failures.length === 0) {
-  console.log(`\n全部通过：${picked.length} 个测试，${total}s`);
+  console.log(`\nall passed: ${picked.length} tests in ${total}s`);
   process.exit(0);
 }
 
-console.log(`\n${failures.length} 个失败（共 ${picked.length} 个，${total}s）\n`);
+console.log(`\n${failures.length} failed (of ${picked.length}, ${total}s)\n`);
 for (const f of failures) {
   const tail = f.out.trimEnd().split('\n').slice(-25).join('\n');
-  console.log(`──────── ${f.name} (${f.timedOut ? '超时' : `exit ${f.code}`}) ────────`);
+  console.log(`──────── ${f.name} (${f.timedOut ? 'timeout' : `exit ${f.code}`}) ────────`);
   console.log(tail);
   console.log('');
 }

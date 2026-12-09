@@ -33,7 +33,7 @@ const required = [
 ];
 for (const [p, label] of required) {
   if (!existsSync(p)) {
-    console.error(`✘ 缺少${label}：${p}\n  先跑 node scripts/build-edgeone.mjs`);
+    console.error(`✘ missing ${label}: ${p}\n  run node scripts/build-edgeone.mjs first`);
     process.exit(1);
   }
 }
@@ -65,5 +65,5 @@ writeFileSync(
 );
 
 const bundleBytes = readFileSync(path.join(OUT, 'cloud-functions', '[[default]].js')).length;
-console.log(`✔ edgeone-publish/ 就绪（云函数 ${(bundleBytes / 1024).toFixed(0)} KiB）`);
-console.log('  静态：', (await import('node:fs')).readdirSync(OUT).join(', '));
+console.log(`✔ edgeone-publish/ ready (cloud function ${(bundleBytes / 1024).toFixed(0)} KiB)`);
+console.log('  static:', (await import('node:fs')).readdirSync(OUT).join(', '));

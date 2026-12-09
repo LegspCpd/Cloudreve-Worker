@@ -206,7 +206,7 @@ function runOrDie(cmd, args, label, opts) {
   console.log(`  $ ${cmd} ${args.join(' ')}`);
   const r = run(cmd, args, opts);
   if (r.code !== 0) {
-    console.error(`\n✘ ${label} 失败（exit ${r.code}）：\n${r.all}`);
+    console.error(`\n✘ ${label} failed (exit ${r.code}):\n${r.all}`);
     process.exit(r.code);
   }
   return r;
@@ -274,7 +274,7 @@ async function fetchWithRetry(url, attempts = 4) {
     }
     if (i < attempts) await new Promise((r) => setTimeout(r, 3000 * i));
   }
-  console.log(`  （预构建包下载未成功，最后一次：${status ? `HTTP ${status}` : '网络错误'}）`);
+  console.log(`  (prebuilt bundle download failed, last error: ${status ? `HTTP ${status}` : '网络错误'}）`);
   return { ok: false, status };
 }
 
@@ -314,19 +314,19 @@ async function fetchRelease(url, attempts = 3) {
     } catch {
       /* 打日志用原前缀 */
     }
-    console.log(`  直连失败（${why}），改用镜像 ${hostName}…`);
+    console.log(`  direct download failed (${why}), trying mirror ${hostName}…`);
     const r = await fetchWithRetry(mirror, 2);
     if (r.ok) {
-      console.log(`  ✅ 镜像 ${hostName} 下载成功。`);
+      console.log(`  ✅ downloaded via mirror ${hostName}.`);
       return r;
     }
     if (r.status === 404) {
       // 镜像也说没有 → 包确实还没发布，别再逐个试别的镜像。
-      console.log(`  镜像 ${hostName} 也返回 404，判定该包尚未发布。`);
+      console.log(`  mirror ${hostName} also returned 404 - bundle not published yet.`);
       return r;
     }
   }
-  console.log('  所有镜像都没成功。');
+  console.log('  all mirrors failed.');
   return direct;
 }
 
@@ -764,17 +764,17 @@ cleanup();
 try {
   const slug = detectRepoSlug();
   if (!slug) {
-    console.log('  没能解析出仓库标识（GITHUB_REPOSITORY / git remote 都不可用），跳过预构建包。');
+    console.log('  could not resolve repo slug (GITHUB_REPOSITORY / git remote unavailable) - skipping prebuilt bundle.');
   }
   if (slug && process.env.CLOUDREV_FE_RELEASE !== '0') {
     const url = releaseDownloadUrl(slug, RELEASE_ASSET);
-    console.log(`  尝试从 Release 下载预构建包：${url}`);
+    console.log(`  trying prebuilt bundle from Release: ${url}`);
     let res = await fetchRelease(url);
     // latest 里没有（最新那个 release 是别的补丁指纹构建的）→ 往前翻几个
     if (!res.ok && !(process.env.FRONTEND_RELEASE_TAG || '').trim()) {
       const tag = await findAssetReleaseTag(slug, RELEASE_ASSET);
       if (tag) {
-        console.log(`  最新 release 里没有这个包，改从 ${tag} 下载。`);
+        console.log(`  not in latest release, trying ${tag}.`);
         res = await fetchRelease(releaseDownloadUrl(slug, RELEASE_ASSET, tag), 2);
       }
     }
@@ -794,12 +794,12 @@ try {
         try {
           postProcess();
         } catch (e) {
-          console.log(`  （占位符填充/头注入失败，不影响前端本体，继续：${e?.message || e}）`);
+          console.log(`  (placeholder fill / header injection failed, frontend itself is fine - continuing: ${e?.message || e}）`);
         }
         console.log('✅ frontend ready (from Release bundle).');
         process.exit(0);
       }
-      console.log('  Release 包内容异常，回退到源码构建。');
+      console.log('  unexpected bundle contents - falling back to source build.');
       cleanup();
     } else if (res.status === 404) {
       // 最常见的两种情况，写清楚免得当成故障排查：
@@ -816,15 +816,15 @@ try {
     }
   }
 } catch (e) {
-  console.log(`  Release 路径不可用（${e?.message || e}），改从源码构建。`);
+  console.log(`  Release path unavailable (${e?.message || e}) - falling back to source build.`);
 }
 cleanup();
 
 // --- 3. 上游源码，本机/构建机构建 ---
-console.log(`  下载上游源码（cloudreve/frontend @ ${COMMIT.slice(0, 7)}）…`);
+console.log(`  downloading upstream source (cloudreve/frontend @ ${COMMIT.slice(0, 7)})…`);
 const res = await fetch(UPSTREAM_TARBALL, { redirect: 'follow' });
 if (!res.ok) {
-  console.error(`✘ 源码下载失败：HTTP ${res.status}（${UPSTREAM_TARBALL}）`);
+  console.error(`✘ source download failed: HTTP ${res.status}（${UPSTREAM_TARBALL}）`);
   process.exit(1);
 }
 mkdirSync(SRC_DIR, { recursive: true });
@@ -833,13 +833,13 @@ writeFileSync(path.join(SRC_DIR, '_frontend.tar.gz'), Buffer.from(await res.arra
 runOrDie('tar', ['-xzf', '_frontend.tar.gz'], '解压源码', { cwd: SRC_DIR });
 const src = path.join(SRC_DIR, `frontend-${COMMIT}`);
 if (!existsSync(src)) {
-  console.error(`✘ 解压后找不到源码目录：${src}`);
+  console.error(`✘ source directory not found after extract: ${src}`);
   process.exit(1);
 }
 applyFrontendPatches(src);
 const pinned = applyDependencyPins(src);
 
-console.log('  安装前端依赖（首次约 1-3 分钟）…');
+console.log('  installing frontend dependencies (~1-3 min on first run)…');
 const installStart = Date.now();
 // --network-timeout：CF 构建机到 npm registry 偶发抖动时，默认超时会直接
 // 失败（曾出现 12 分钟后构建失败）。yarn 1 的时间戳网络错误靠它兜底。
@@ -851,19 +851,19 @@ runOrDie(NPX, npxArgs(installArgs), 'yarn install', {
   cwd: src,
   env: { HUSKY: '0', NODE_OPTIONS: '--max-old-space-size=6144' },
 });
-console.log(`  yarn install 完成，耗时 ${Math.round((Date.now() - installStart) / 1000)}s`);
+console.log(`  yarn install done in ${Math.round((Date.now() - installStart) / 1000)}s`);
 
-console.log('  构建前端（vite build，约 1-4 分钟）…');
+console.log('  building frontend (vite build, ~1-4 min)…');
 const buildStart = Date.now();
 runOrDie(NPX, npxArgs(['yarn@1.22.22', 'run', 'build']), 'yarn build', {
   cwd: src,
   env: { HUSKY: '0', NODE_OPTIONS: '--max-old-space-size=6144' },
 });
-console.log(`  vite build 完成，耗时 ${Math.round((Date.now() - buildStart) / 1000)}s`);
+console.log(`  vite build done in ${Math.round((Date.now() - buildStart) / 1000)}s`);
 
 const built = path.join(src, 'build');
 if (!existsSync(path.join(built, 'index.html'))) {
-  console.error(`✘ 构建产物里没有 index.html：${built}`);
+  console.error(`✘ index.html missing from build output: ${built}`);
   process.exit(1);
 }
 
@@ -875,12 +875,12 @@ if (!existsSync(path.join(built, 'index.html'))) {
  */
 function applyFrontendPatches(srcDir) {
   if (VARIANT === 'vanilla') {
-    console.log('  vanilla 版本：跳过全部前端补丁（对照/回滚用）。');
+    console.log('  vanilla variant: skipping all frontend patches (baseline / rollback).');
     return;
   }
   const patches = path.join(ROOT, 'frontend-patches');
   if (!existsSync(patches)) return;
-  console.log('  叠加本地前端补丁（Pro 去除 / 缓存键刷新等）…');
+  console.log('  applying local frontend patches…');
   cpSync(patches, srcDir, { recursive: true, force: true });
   // 补丁目录里的 dep-pins.json 只是给下面的 applyDependencyPins() 读的配置，
   // 不该留进源码树（会被 vite 当成项目文件）。
@@ -905,7 +905,7 @@ function applyDependencyPins(srcDir) {
   try {
     pins = JSON.parse(readFileSync(pinsFile, 'utf8'));
   } catch (e) {
-    console.error(`✘ frontend-patches/dep-pins.json 解析失败：${e?.message || e}`);
+    console.error(`✘ failed to parse frontend-patches/dep-pins.json: ${e?.message || e}`);
     process.exit(1);
   }
   const entries = Object.entries(pins || {});
@@ -915,7 +915,7 @@ function applyDependencyPins(srcDir) {
   const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
   pkg.resolutions = { ...(pkg.resolutions || {}), ...pins };
   writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`);
-  console.log(`  钉住 ${entries.length} 个依赖版本：${entries.map(([k, v]) => `${k}@${v}`).join(', ')}`);
+  console.log(`  pinned ${entries.length} dependency versions: ${entries.map(([k, v]) => `${k}@${v}`).join(', ')}`);
   return true;
 }
 rmSync(TARGET, { recursive: true, force: true });
@@ -923,4 +923,4 @@ cpSync(built, TARGET, { recursive: true });
 cleanup();
 postProcess();
 
-console.log(`✅ 官方前端就绪：${TARGET}`);
+console.log(`✅ frontend ready: ${TARGET}`);

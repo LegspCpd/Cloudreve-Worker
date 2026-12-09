@@ -80,11 +80,11 @@ const all = [...toml.matchAll(bindingRe)].map((m) => ({ binding: m[1], id: m[2] 
 const need = all.filter((b) => b.id.includes('REPLACE_WITH_YOUR_KV'));
 
 if (need.length === 0) {
-  console.log('  KV: wrangler.toml 已是真实 ID，无需回填。');
+  console.log('  KV: wrangler.toml already has real IDs, nothing to backfill.');
   process.exit(0);
 }
 
-console.log(`  KV: ${need.length} 个绑定待回填（${need.map((b) => b.binding).join(', ')}）`);
+console.log(`  KV: ${need.length} binding(s) need backfill (${need.map((b) => b.binding).join(', ')}）`);
 
 /** 从环境变量取显式指定的 ID。 */
 function envId(binding) {
@@ -103,7 +103,7 @@ function listNamespaces() {
   const r = run(['--yes', 'wrangler', 'kv', 'namespace', 'list']);
   if (r.code !== 0) {
     const tail = r.out.trim().split('\n').filter((l) => l.trim()).slice(-2).join(' | ');
-    console.log(`  KV: 无法列出 namespace（${tail || `exit ${r.code}`}），跳过回填。`);
+    console.log(`  KV: cannot list namespaces (${tail || `exit ${r.code}`}) - skipping backfill.`);
     // 只报一次、只试一次：每个绑定都重试一遍会让面板构建白白多花几十秒。
     listUnavailable = true;
     return null;
@@ -131,7 +131,7 @@ let failed = 0;
 for (const b of need) {
   let id = envId(b.binding);
   if (id) {
-    console.log(`  KV: ${b.binding} 用环境变量指定的 ID`);
+    console.log(`  KV: ${b.binding} using ID from environment`);
   } else {
     if (!nsList) nsList = listNamespaces();
     if (!nsList) {
@@ -141,7 +141,7 @@ for (const b of need) {
     const hit = nsList.find((ns) => titleMatches(ns, b.binding));
     if (hit?.id) {
       id = hit.id;
-      console.log(`  KV: ${b.binding} 复用已有 namespace（${id}）`);
+      console.log(`  KV: ${b.binding} reusing existing namespace (${id}）`);
     } else {
       // 没有同名 namespace —— 建一个。没有权限/超配额就跳过。
       const created = run(['--yes', 'wrangler', 'kv', 'namespace', 'create', b.binding]);
@@ -149,19 +149,19 @@ for (const b of need) {
       if (m) {
         id = m[1];
         nsList = null; // 列表已过时
-        console.log(`  KV: ${b.binding} 新建 namespace（${id}）`);
+        console.log(`  KV: ${b.binding} created namespace (${id}）`);
       } else if (/already exists|10013/i.test(created.out)) {
         const relist = listNamespaces();
         const again = relist?.find((ns) => titleMatches(ns, b.binding));
         if (again?.id) {
           id = again.id;
-          console.log(`  KV: ${b.binding} 已存在，复用（${id}）`);
+          console.log(`  KV: ${b.binding} already exists, reusing (${id}）`);
         }
       }
       if (!id) {
         failed += 1;
         const tail = created.out.trim().split('\n').filter((l) => l.trim()).slice(-1).join('');
-        console.log(`  KV: ${b.binding} 未能创建（${tail || 'no permission'}），跳过。`);
+        console.log(`  KV: ${b.binding} could not be created (${tail || 'no permission'}) - skipped.`);
         continue;
       }
     }
@@ -179,7 +179,7 @@ for (const b of need) {
 
 if (filled > 0) {
   writeFileSync(TOML_PATH, toml);
-  console.log(`  KV: 已回填 ${filled} 个绑定到 wrangler.toml。`);
+  console.log(`  KV: backfilled ${filled} binding(s) into wrangler.toml.`);
 }
 if (failed > 0) {
   console.log(

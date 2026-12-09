@@ -27,7 +27,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MAX_BUNDLE_BYTES = 4 * 1024 * 1024; // ESA 官方：每个函数 JS 代码 4MB
 
 // ---- 1. 前端产物 ------------------------------------------------------------
-console.log('▶ [1/3] 准备前端产物（frontend/）…');
+console.log('▶ [1/3] preparing frontend artifact (frontend/)…');
 {
   const { spawnSync } = await import('node:child_process');
   // Pass OPEN_VIP through explicitly. spawnSync inherits env by default, but
@@ -40,28 +40,28 @@ console.log('▶ [1/3] 准备前端产物（frontend/）…');
     env: childEnv,
   });
   if (r.status !== 0) {
-    console.error('✘ 前端产物准备失败');
+    console.error('✘ frontend artifact preparation failed');
     process.exit(r.status ?? 1);
   }
 }
 
 // ---- 2. dist/（静态托管目录）------------------------------------------------
-console.log('▶ [2/3] 组装 dist/（assets.directory）…');
+console.log('▶ [2/3] assembling dist/ (assets.directory)…');
 {
   const src = path.join(ROOT, 'frontend');
   const out = path.join(ROOT, 'dist');
   if (!existsSync(path.join(src, 'index.html'))) {
-    console.error(`✘ ${src}/index.html 不存在，前端产物不完整`);
+    console.error(`✘ ${src}/index.html missing - frontend artifact incomplete`);
     process.exit(1);
   }
   rmSync(out, { recursive: true, force: true });
   mkdirSync(out, { recursive: true });
   cpSync(src, out, { recursive: true });
-  console.log(`  已拷贝 ${src} → ${out}`);
+  console.log(`  copied ${src} → ${out}`);
 }
 
 // ---- 3. 函数 bundle ---------------------------------------------------------
-console.log('▶ [3/3] 打包 ESA 函数入口…');
+console.log('▶ [3/3] bundling ESA function entry…');
 const outfile = path.join(ROOT, 'dist-server', 'esa.js');
 mkdirSync(path.dirname(outfile), { recursive: true });
 await esbuild.build({
@@ -99,7 +99,7 @@ await esbuild.build({
 const bytes = readFileSync(outfile).length;
 console.log(`  ✓ dist-server/esa.js（${(bytes / 1024).toFixed(0)} KiB）`);
 if (bytes > MAX_BUNDLE_BYTES) {
-  console.error(`✘ bundle 超过 ESA 的 4MB 代码包上限：${bytes} bytes`);
+  console.error(`✘ bundle exceeds ESA 4MB limit: ${bytes} bytes`);
   process.exit(1);
 }
-console.log('✔ ESA 构建完成');
+console.log('✔ ESA build finished');

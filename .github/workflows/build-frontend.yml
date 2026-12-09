@@ -54,21 +54,21 @@ jobs:
           for v in cloudflare universal vanilla; do
             WANT="$WANT $(node scripts/fetch-frontend.mjs --asset-name "$v")"
           done
-          echo "本次指纹对应的包：$WANT"
+          echo "Bundle for this fingerprint: $WANT"
           HAVE=$(gh api "repos/${{ github.repository }}/releases?per_page=10" \
                    --jq '.[].assets[].name' || true)
           MISSING=0
           for a in $WANT; do
             if printf '%s\n' "$HAVE" | grep -qx "$a"; then
-              echo "已有 $a"
+              echo "present: $a"
             else
-              echo "缺 $a"
+              echo "missing: $a"
               MISSING=1
             fi
           done
           if [ "$MISSING" -eq 0 ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "三个包都已存在，跳过本次构建。"
+            echo "All three bundles already published - skipping build."
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
@@ -109,7 +109,7 @@ jobs:
         run: |
           set -euo pipefail
           ASSET=$(node scripts/fetch-frontend.mjs --asset-name)
-          echo "包名：$ASSET"
+          echo "Bundle: $ASSET"
           echo "ASSET=$ASSET" >> "$GITHUB_ENV"
           rm -rf _pack && mkdir -p _pack/_frontend-src
           # 包内目录名必须和 fetch-frontend.mjs 的期待完全一致：
@@ -122,12 +122,12 @@ jobs:
           # 在 pipefail 下整个步骤会假失败。
           LIST=$(tar -tzf "$ASSET")
           printf '%s\n' "$LIST" | grep -q "^_frontend-src/${ASSET%.tar.gz}/index.html$" || {
-            echo "包内结构不对：$ASSET"; exit 1;
+            echo "Unexpected bundle layout: $ASSET"; exit 1;
           }
           # 只允许一个版本目录。之前包里被反复追加过 cloudflare/universal/
           # vanilla 多套目录，下载到的 universal 包实际装的是 cloudflare 内容。
           DIRS=$(printf '%s\n' "$LIST" | awk -F/ 'NF>=2 && $2!="" {print $2}' | sort -u | wc -l)
-          [ "$DIRS" -eq 1 ] || { echo "包内有 $DIRS 个版本目录：$ASSET"; exit 1; }
+          [ "$DIRS" -eq 1 ] || { echo "Expected 1 top-level dir, found $DIRS: $ASSET"; exit 1; }
 
       # 三个 variant 各自上传成 workflow artifact，等全部成功后再由 publish
       # 统一建 release —— 打包失败时不会留下一个缺包的「最新版」。
@@ -156,12 +156,12 @@ jobs:
           set -euo pipefail
           TAG="frontend-$(date -u +%Y%m%d)-${{ github.run_number }}"
           ls -lh dist-assets
-          echo "新 release：$TAG"
+          echo "New release: $TAG"
           gh release create "$TAG" dist-assets/*.tar.gz \
             --repo "${{ github.repository }}" \
             --title "Frontend ${{ github.sha }}" \
             --notes "前端预构建包（cloudflare / universal / vanilla），commit ${{ github.sha }}，由 run #${{ github.run_number }} 构建。"
-          echo "已发布 $TAG"
+          echo "Published $TAG"
 
       # 一个 release ≈ 540MB（三个包），留太多没意义。保留最近 3 个，其余连
       # git tag 一起删；legacy 的 frontend-assets 也会在这条规则下被清掉。
@@ -174,11 +174,11 @@ jobs:
           OLD=$(gh release list --repo "${{ github.repository }}" --limit 100 \
                   --exclude-drafts --json tagName --jq '.[3:][] | .tagName')
           if [ -z "$OLD" ]; then
-            echo "没有需要清理的 release"
+            echo "No old releases to clean up"
             exit 0
           fi
           printf '%s\n' "$OLD" | while read -r tag; do
             [ -n "$tag" ] || continue
-            echo "删除旧 release：$tag"
+            echo "Deleting old release: $tag"
             gh release delete "$tag" --repo "${{ github.repository }}" --yes --cleanup-tag
           done

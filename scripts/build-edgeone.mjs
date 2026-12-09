@@ -30,7 +30,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // ---- 1. 前端产物 ------------------------------------------------------------
 // 复用 CF 部署同款的 fetch-frontend.mjs：优先下载 Release 预构建包，
 // 失败回落源码构建。产物目录 frontend/ 与 wrangler [assets] 共用一份。
-console.log('▶ [1/3] 准备前端产物（frontend/）…');
+console.log('▶ [1/3] preparing frontend artifact (frontend/)…');
 {
   const { spawnSync } = await import('node:child_process');
   const r = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'fetch-frontend.mjs')], {
@@ -38,24 +38,24 @@ console.log('▶ [1/3] 准备前端产物（frontend/）…');
     stdio: 'inherit',
   });
   if (r.status !== 0) {
-    console.error('✘ 前端产物准备失败');
+    console.error('✘ frontend artifact preparation failed');
     process.exit(r.status ?? 1);
   }
 }
 
 // ---- 2. dist/（outputDirectory）--------------------------------------------
-console.log('▶ [2/3] 组装 dist/（outputDirectory）…');
+console.log('▶ [2/3] assembling dist/ (outputDirectory)…');
 {
   const src = path.join(ROOT, 'frontend');
   const out = path.join(ROOT, 'dist');
   if (!existsSync(path.join(src, 'index.html'))) {
-    console.error(`✘ ${src}/index.html 不存在，前端产物不完整`);
+    console.error(`✘ ${src}/index.html missing - frontend artifact incomplete`);
     process.exit(1);
   }
   rmSync(out, { recursive: true, force: true });
   mkdirSync(out, { recursive: true });
   cpSync(src, out, { recursive: true });
-  console.log(`  已拷贝 ${src} → ${out}`);
+  console.log(`  copied ${src} → ${out}`);
 }
 
 // ---- 3. Node 云函数（catch-all bundle）--------------------------------------
@@ -70,7 +70,7 @@ const OUTFILE = CHECK
   ? path.join(ROOT, 'node_modules', '.cache', 'edgeone-artifact-check.mjs')
   : ARTIFACT;
 
-console.log(CHECK ? '▶ [3/3] 校验云函数产物是否最新…' : '▶ [3/3] 打包 Node 云函数…');
+console.log(CHECK ? '▶ [3/3] checking cloud function artifact is up to date…' : '▶ [3/3] bundling Node cloud function…');
 if (CHECK) mkdirSync(path.dirname(OUTFILE), { recursive: true });
 await esbuild.build({
   entryPoints: [path.join(ROOT, 'api', 'makers.ts')],
@@ -96,7 +96,7 @@ if (CHECK) {
   const expected = readFileSync(OUTFILE);
   rmSync(OUTFILE, { force: true });
   if (!existsSync(ARTIFACT)) {
-    console.error('✘ cloud-functions/[[default]].js 未提交');
+    console.error('✘ cloud-functions/[[default]].js is not committed');
     process.exit(1);
   }
   const actual = readFileSync(ARTIFACT);
@@ -108,9 +108,9 @@ if (CHECK) {
     );
     process.exit(1);
   }
-  console.log('  ✓ 云函数产物与源码一致');
+  console.log('  ✓ cloud function artifact matches source');
 } else {
   console.log('  ✓ cloud-functions/[[default]].js');
 }
 
-console.log('✔ EdgeOne 构建完成');
+console.log('✔ EdgeOne build finished');

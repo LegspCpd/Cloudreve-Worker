@@ -48,7 +48,7 @@ function run(cmd, args, { input } = {}) {
 function runOrDie(cmd, args, label, opts) {
   const r = run(cmd, args, opts);
   if (r.code !== 0) {
-    console.error(`\n✘ ${label} 失败（exit ${r.code}）：\n${r.all}`);
+    console.error(`\n✘ ${label} failed (exit ${r.code}):\n${r.all}`);
     process.exit(r.code);
   }
   return r;
@@ -80,7 +80,7 @@ function extractJsonArray(text) {
   return null;
 }
 
-console.log('▶ 1/6 检查 KV namespace…');
+console.log('▶ 1/6 checking KV namespaces…');
 
 // 先按 KV_COUNT 装配绑定（超过 5 直接拒绝构建，见该脚本的说明）。
 runOrDie(
@@ -111,9 +111,9 @@ const bindingsNeedingWork = kvBindingsIn(toml).filter(
 );
 
 if (bindingsNeedingWork.length === 0) {
-  console.log(`  wrangler.toml 已含真实 KV ID，跳过开通。`);
+  console.log(`  wrangler.toml already has real KV IDs - skipping provisioning.`);
 } else {
-  console.log(`  待开通 ${bindingsNeedingWork.length} 个：${bindingsNeedingWork.map((b) => b.binding).join(', ')}`);
+  console.log(`  pending provisioning: ${bindingsNeedingWork.length} (${bindingsNeedingWork.map((b) => b.binding).join(', ')}`);
 
   // 一次性列出全部 namespace，避免每个绑定都打一次 CLI。
   const list = run(NPX, npxArgs(['kv', 'namespace', 'list']));
@@ -134,12 +134,12 @@ if (bindingsNeedingWork.length === 0) {
     let nsId = findByTitle(b.binding)?.id ?? null;
 
     if (!nsId) {
-      console.log(`  未找到 ${WORKER_NAME}-${b.binding}，创建…`);
+      console.log(`  ${WORKER_NAME}-${b.binding} not found - creating…`);
       const created = run(NPX, npxArgs(['kv', 'namespace', 'create', b.binding]));
       if (created.code === 0) {
         const m = created.all.match(/id\s*=\s*"([0-9a-f]{32})"/i);
         if (!m) {
-          console.error(`\n✘ 无法从 wrangler 输出解析 ${b.binding} 的 ID：\n${created.all}`);
+          console.error(`\n✘ cannot parse ID for ${b.binding} from wrangler output: \n${created.all}`);
           process.exit(1);
         }
         nsId = m[1];
@@ -157,17 +157,17 @@ if (bindingsNeedingWork.length === 0) {
             )
           : null;
         if (!hit?.id) {
-          console.error(`\n✘ ${b.binding} 已存在但列表中找不到：\n${created.all}`);
+          console.error(`\n✘ ${b.binding} exists but is missing from the list: \n${created.all}`);
           process.exit(created.code || 1);
         }
-        console.log(`  已存在同名 namespace（${hit.id}），复用。`);
+        console.log(`  namespace with same name exists (${hit.id}) - reusing.`);
         nsId = hit.id;
       } else {
-        console.error(`\n✘ 创建 KV namespace ${b.binding} 失败（exit ${created.code}）：\n${created.all}`);
+        console.error(`\n✘ failed to create KV namespace ${b.binding} (exit ${created.code}): \n${created.all}`);
         process.exit(created.code || 1);
       }
     } else {
-      console.log(`  ${b.binding} 已存在（${nsId}），直接复用。`);
+      console.log(`  ${b.binding} already exists (${nsId}) - reusing.`);
     }
 
     // 精确替换**这一个**绑定的 id / preview_id（按 binding 名定位，不用全局替换，
@@ -182,10 +182,10 @@ if (bindingsNeedingWork.length === 0) {
   }
 
   writeFileSync(TOML_PATH, toml);
-  console.log('  已把 KV ID 回填进 wrangler.toml。');
+  console.log('  backfilled KV IDs into wrangler.toml.');
 }
 
-console.log('▶ 2/6 检查 R2（可选，默认不绑）…');
+console.log('▶ 2/6 checking R2 (optional, unbound by default)…');
 {
   // R2 只是内置的对象存储后端之一，**不是必选项**：免费账号经常没开 R2、
   // 也没绑支付方式，硬绑会让部署卡在「创建 bucket」那一步，或者给站点留下
@@ -204,14 +204,14 @@ console.log('▶ 2/6 检查 R2（可选，默认不绑）…');
       const stripped = toml.replace(/\n\[\[r2_buckets\]\][^\[]*(?=\n\[|$)/g, '\n');
       if (stripped !== toml) {
         writeFileSync(TOML_PATH, stripped);
-        console.log('  已移除 [[r2_buckets]]，本次部署不含 R2。');
+        console.log('  removed [[r2_buckets]] - this deploy has no R2.');
       } else {
-        console.log('  ⚠ 未能移除 [[r2_buckets]]，请手动检查 wrangler.toml。');
+        console.log('  ⚠ could not remove [[r2_buckets]] - please check wrangler.toml manually.');
       }
     } else {
-      console.log('  未绑定 R2（可选功能；不绑也能跑，存储用任意 S3 兼容端点）。');
-      console.log('  想启用内置 R2：部署时加 R2_BIND=1，或把 wrangler.toml 里的');
-      console.log('  [[r2_buckets]] 取消注释。');
+      console.log('  R2 not bound (optional; the app runs without it - use any S3-compatible endpoint).');
+      console.log('  To enable built-in R2: set R2_BIND=1 when deploying, or uncomment');
+      console.log('  [[r2_buckets]] in wrangler.toml.');
     }
   } else {
     const list = run(NPX, npxArgs(['r2', 'bucket', 'list']));
@@ -221,35 +221,35 @@ console.log('▶ 2/6 检查 R2（可选，默认不绑）…');
       exists = Array.isArray(arr) && arr.some((b) => b?.name === R2_BUCKET);
     }
     if (exists) {
-      console.log(`  ${R2_BUCKET} 已存在。`);
+      console.log(`  ${R2_BUCKET} already exists.`);
     } else {
       const created = run(NPX, npxArgs(['r2', 'bucket', 'create', R2_BUCKET]));
       if (created.code !== 0 && !/already exists|10041/i.test(created.all)) {
         // 创建失败不挡部署：摘掉绑定继续发，代价只是内置 R2 不可用
         // （头像功能受影响，存储请走 S3 兼容策略）。
-        console.error(`  ⚠ 创建 R2 bucket 失败（exit ${created.code}），改用无 R2 绑定部署。`);
-        console.error(`    详情：${created.all.trim().split('\n').filter((l) => l.trim()).slice(-2).join(' | ')}`);
+        console.error(`  ⚠ failed to create R2 bucket (exit ${created.code}) - deploying without R2 binding.`);
+        console.error(`    details: ${created.all.trim().split('\n').filter((l) => l.trim()).slice(-2).join(' | ')}`);
         const stripped = toml.replace(/\n\[\[r2_buckets\]\][^\[]*(?=\n\[|$)/g, '\n');
         if (stripped !== toml) {
           writeFileSync(TOML_PATH, stripped);
-          console.log('  已移除 [[r2_buckets]]，本次部署不含 R2。');
+          console.log('  removed [[r2_buckets]] - this deploy has no R2.');
         }
-        console.log('  存储请在管理后台配 S3 兼容策略（COS/OBS/MinIO 均可）。');
+        console.log('  Configure an S3-compatible policy in the admin panel (COS/OBS/MinIO all work).');
       } else {
-        console.log(`  ${R2_BUCKET} 就绪。`);
+        console.log(`  ${R2_BUCKET} ready.`);
       }
     }
     if (!hasBinding) {
       const t = readFileSync(TOML_PATH, 'utf8');
       if (!/^\[\[r2_buckets\]\]/m.test(t)) {
         writeFileSync(TOML_PATH, `${t.trimEnd()}\n\n[[r2_buckets]]\nbinding = "R2"\nbucket_name = "${R2_BUCKET}"\n`);
-        console.log('  已把 R2 绑定写进 wrangler.toml。');
+        console.log('  wrote R2 binding into wrangler.toml.');
       }
     }
   }
 }
 
-console.log('▶ 3/6 准备官方前端（frontend/，缺了会自动拉源码构建）…');
+console.log('▶ 3/6 preparing frontend (frontend/ - falls back to a source build if missing)…');
 runOrDie(process.execPath, [path.join(ROOT, 'scripts', 'fetch-frontend.mjs')], '准备官方前端');
 
 /**
@@ -270,11 +270,11 @@ runOrDie(process.execPath, [path.join(ROOT, 'scripts', 'fetch-frontend.mjs')], '
   const r = run(process.execPath, [path.join(ROOT, 'scripts', 'kv-purge-refill.mjs')]);
   console.log(r.all.trimEnd());
   if (r.code !== 0) {
-    console.log('  （清缓存失败不阻断部署 —— 缓存最多脏一轮，下次构建会再清）');
+    console.log('  (cache purge failure does not block the deploy - at worst one stale round)');
   }
 }
 
-console.log('▶ 4/6 发布 Worker…');
+console.log('▶ 4/6 publishing Worker…');
 {
   const args = ['deploy'];
   for (const key of ['SITE_URL', 'FRONTEND_URL']) {
@@ -297,10 +297,10 @@ console.log('▶ 4/6 发布 Worker…');
   ].filter((k) => process.env[k]?.trim());
 
   if (secrets.length === 0) {
-    console.log('▶ 5/6 跳过 Secret（CI 环境变量里没有 DATABASE_URL）。');
-    console.log('  记得到 Cloudflare 面板 → 该 Worker → 设置 → 变量和机密，添加 DATABASE_URL。');
+    console.log('▶ 5/6 skipping Secret (DATABASE_URL not present in the CI environment).');
+    console.log('  Add DATABASE_URL in the Cloudflare dashboard: Worker -> Settings -> Variables and Secrets.');
   } else {
-    console.log(`▶ 5/6 写入 ${secrets.length} 个数据库连接 Secret…`);
+    console.log(`▶ 5/6 writing ${secrets.length} database secrets…`);
     for (const key of secrets) {
       // secret put 非交互时从 stdin 读值；失败不阻断（也许面板里已手动设过）
       const r = run(NPX, npxArgs(['secret', 'put', key]), {
@@ -311,9 +311,9 @@ console.log('▶ 4/6 发布 Worker…');
       );
     }
     if (secrets.length > 1) {
-      console.log(`  已配置 ${secrets.length - 1} 个备库。构建日志里会看到全量同步的结果。`);
+      console.log(`  configured ${secrets.length - 1} backup database(s).`);
     }
   }
 }
 
-console.log('\n✅ 部署完成。');
+console.log('\n✅ deploy finished.');

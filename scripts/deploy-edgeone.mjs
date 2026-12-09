@@ -127,7 +127,7 @@ async function discoverZoneId() {
       `  发现 ${zones.length} 个 Makers 工作空间：` +
         zones.map((z) => `${z.ZoneName ?? '(无名)'}=${z.ZoneId}`).join(', '),
     );
-    console.log(`  取第一个：${zones[0].ZoneId}（要换就设 EDGEONE_MAKERS_ZONE_ID）`);
+    console.log(`  using the first one: ${zones[0].ZoneId} (set EDGEONE_MAKERS_ZONE_ID to override)`);
   }
   return zones[0].ZoneId;
 }
@@ -144,14 +144,14 @@ async function resolveEnvSlug(makers, projectId, want) {
   const list = await makers.projects.DescribeEnvironments({ projectId }).catch(() => null);
   const envs = (list?.environments ?? []).filter((e) => e.slug);
   if (envs.length === 0) {
-    console.log(`  项目还没有环境记录（新项目首次部署），按 ${want} 建`);
+    console.log(`  no environments recorded yet (first deploy of a new project) - creating ${want}`);
     return want;
   }
   const exact = envs.find((e) => e.slug === want);
   const loose = exact ?? envs.find((e) => e.slug.toLowerCase() === want.toLowerCase());
   const byName = loose ?? envs.find((e) => (e.name ?? '').toLowerCase() === want.toLowerCase());
   if (byName) {
-    if (byName.slug !== want) console.log(`  环境 ${want} → 实际 slug ${byName.slug}`);
+    if (byName.slug !== want) console.log(`  environment ${want} -> actual slug ${byName.slug}`);
     return byName.slug;
   }
   const detail = envs
@@ -169,7 +169,7 @@ async function main() {
     die(`${PUBLISH_DIR} 里没有 index.html —— EdgeOne 会把根目录当站点入口，缺了首页 404`);
   }
   const fileCount = countFiles(PUBLISH_DIR);
-  console.log(`▶ 待部署目录 ${path.relative(ROOT, PUBLISH_DIR)}（${fileCount} 个文件）`);
+  console.log(`▶ deploy directory ${path.relative(ROOT, PUBLISH_DIR)} (${fileCount} files)`);
 
   const useToken = API_TOKEN.length > 0;
   if (!useToken && (!SECRET_ID || !SECRET_KEY)) {
@@ -181,9 +181,9 @@ async function main() {
   }
 
   if (DRY) {
-    console.log(`  凭据：${useToken ? 'API Token' : '腾讯云 AK/SK'}`);
-    console.log(`  项目：${PROJECT_NAME}  环境：${ENV_SLUG}  区域：${REGION}`);
-    console.log('  --dry-run，不上传');
+    console.log(`  credentials: ${useToken ? 'API Token' : 'Tencent Cloud AK/SK'}`);
+    console.log(`  project: ${PROJECT_NAME}  env: ${ENV_SLUG}  region: ${REGION}`);
+    console.log('  --dry-run, nothing uploaded');
     return;
   }
 
@@ -194,9 +194,9 @@ async function main() {
     makers = new Makers({ token: API_TOKEN, region: REGION });
   } else {
     if (!ZONE_ID) {
-      console.log('▶ 未提供 EDGEONE_MAKERS_ZONE_ID，用 DescribeZones 查一次');
+      console.log('▶ EDGEONE_MAKERS_ZONE_ID not set - looking it up via DescribeZones');
       ZONE_ID = await discoverZoneId();
-      console.log(`  工作空间 ZoneId：${ZONE_ID}`);
+      console.log(`  workspace ZoneId: ${ZONE_ID}`);
     }
     makers = new Makers({
       credentials: { secretId: SECRET_ID, secretKey: SECRET_KEY },
@@ -209,20 +209,20 @@ async function main() {
   const page = await makers.projects.list({ name: PROJECT_NAME, page: 0, pageSize: 20 });
   let project = (page.items ?? []).find((p) => p.name === PROJECT_NAME);
   if (project) {
-    console.log(`▶ 复用项目 ${project.name}（${project.projectId}）`);
+    console.log(`▶ reusing project ${project.name} (${project.projectId})`);
   } else {
     project = await makers.projects.create({ name: PROJECT_NAME });
-    console.log(`▶ 新建项目 ${project.name}（${project.projectId}）`);
+    console.log(`▶ created project ${project.name} (${project.projectId})`);
   }
 
   // 绑了 Git 集成的项目，push 会额外触发一次平台侧构建（用的是平台环境里的
   // 变量和仓库代码），可能覆盖掉这次直接上传的内容 —— 表现就是「CI 全绿、
   // 线上还是旧的」。这里把信息打出来，别让它静默发生。
   if (project.repoUrl) {
-    console.log(`  ⚠ 项目绑定了 Git 集成（${project.repoUrl} @ ${project.repoBranch ?? '?'}）`);
-    console.log('    push 会触发平台侧构建，可能与直接上传互相覆盖；建议在控制台解除 Git 绑定');
+    console.log(`  ⚠ project has a Git integration (${project.repoUrl} @ ${project.repoBranch ?? '?'})`);
+    console.log('    pushes trigger a platform-side build that may overwrite direct uploads; consider unbinding Git in the console');
   }
-  if (project.presetDomain) console.log(`  默认域名：https://${project.presetDomain}`);
+  if (project.presetDomain) console.log(`  default domain: https://${project.presetDomain}`);
 
   // 部署前核对目标环境。以前直接拿 EDGEONE_ENV 去 deploy，slug 大小写或名字写错
   // 时平台会静默新建一个空环境，CI 全绿但线上域名一个字都没变 —— 排查过一轮
@@ -230,7 +230,7 @@ async function main() {
   // 大小写匹配，匹配不到直接失败并打印可用值。
   const envSlug = await resolveEnvSlug(makers, project.projectId, ENV_SLUG);
 
-  console.log(`▶ 上传并部署到 ${envSlug}…`);
+  console.log(`▶ uploading and deploying to ${envSlug}…`);
   const deployed = await makers.deployments.deploy({
     projectId: project.projectId,
     artifact: { directory: PUBLISH_DIR },
@@ -240,10 +240,10 @@ async function main() {
     pollInterval: 5,
     onUploadProgress: (e) => {
       if (e.totalBytes) {
-        console.log(`  已上传 ${e.completedFiles}/${e.totalFiles} 个文件（${e.uploadedBytes}B）`);
+        console.log(`  uploaded ${e.completedFiles}/${e.totalFiles} files (${e.uploadedBytes}B)`);
       }
     },
-    onStatusChange: (e) => console.log(`  状态：${e.deployment.status}`),
+    onStatusChange: (e) => console.log(`  status: ${e.deployment.status}`),
   });
 
   if (deployed.status !== 'Success') {
@@ -255,9 +255,9 @@ async function main() {
         (log?.logUrl ? `\n  构建日志：${log.logUrl}` : ''),
     );
   }
-  console.log(`✔ 部署成功 ${deployed.deploymentId}`);
-  if (deployed.previewUrl) console.log(`  预览地址：${deployed.previewUrl}`);
-  console.log(`  项目地址：https://${REGION === 'china' ? 'console.cloud.tencent.com' : 'console.intl.cloud.tencent.com'}/edgeone/pages/project/${project.projectId}`);
+  console.log(`✔ deployed ${deployed.deploymentId}`);
+  if (deployed.previewUrl) console.log(`  preview: ${deployed.previewUrl}`);
+  console.log(`  project page: https://${REGION === 'china' ? 'console.cloud.tencent.com' : 'console.intl.cloud.tencent.com'}/edgeone/pages/project/${project.projectId}`);
 }
 
 function countFiles(dir) {

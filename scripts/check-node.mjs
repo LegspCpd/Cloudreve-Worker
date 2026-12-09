@@ -47,10 +47,10 @@ const actual = process.version.replace(/^v/, '');
 const mins = parse(minVersion);
 const acts = parse(actual);
 
-console.log(`  Node ${actual}（最低要求 ${minVersion}${expected ? `，平台指定 ${expected}` : ''}）`);
+console.log(`  Node ${actual} (min required ${minVersion}${expected ? `, platform pins ${expected}` : ''})`);
 
 if (!acts) {
-  console.log('  ⚠ 无法解析当前 Node 版本，跳过校验。');
+  console.log('  ⚠ cannot parse current Node version - skipping check.');
   process.exit(0);
 }
 
@@ -66,6 +66,6 @@ if (expected && expected !== actual) {
   if (exps && cmp(exps, acts) !== 0) {
     // 平台把版本钉在别处（面板变量 / edgeone.json）与本机不一致时提示一句，
     // 这类差异经常是「本地好的、线上挂的」的起因。
-    console.log(`  ⚠ 平台指定 ${expected}，实际运行 ${actual}；两者大版本不同时行为可能有差异。`);
+    console.log(`  ⚠ platform pins ${expected}, actually running ${actual}; different majors may behave differently.`);
   }
 }

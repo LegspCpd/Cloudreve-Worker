@@ -136,7 +136,7 @@ if (!/^\d+$/.test(countStr)) {
 }
 const count = Number(countStr);
 if (count < 1) {
-  console.error(`\n✘ KV_COUNT 不能小于 1（当前 ${count}，来源：${countSource}）。至少要一个 KV 绑定。\n`);
+  console.error(`\n✘ KV_COUNT must be >= 1 (got ${count}, source: ${countSource}). At least one KV binding is required.\n`);
   process.exit(1);
 }
 if (count > MAX_KV) {
@@ -150,7 +150,7 @@ if (count > MAX_KV) {
 
 // 把来源打出来。这一行是排查「填了 5 却只绑了 1 个」的关键线索 ——
 // 之前没有任何输出，用户无从知道脚本到底读到了什么、落回了什么。
-console.log(`  KV_COUNT = ${count}（来源：${countSource}）`);
+console.log(`  KV_COUNT = ${count} (source: ${countSource})`);
 if (count === 1 && countFile === null && fromEnv === '' && fromArg === undefined) {
   console.log(
     `  提示：未在任何地方配置 KV_COUNT，按默认 1 个处理。\n` +
@@ -165,7 +165,7 @@ const prevToml = readFileSync(TOML_PATH, 'utf8');
 const prevCountMatch = /# KV_COUNT = (\d+)/.exec(prevToml);
 const prevCount = prevCountMatch ? Number(prevCountMatch[1]) : null;
 if (prevCount !== null && prevCount !== count) {
-  console.log(`  KV 绑定数将从 ${prevCount} 变为 ${count}（wrangler.toml 会重写）`);
+  console.log(`  KV binding count: ${prevCount} -> ${count} (wrangler.toml will be rewritten)`);
 }
 
 // --- 生成托管区 -----------------------------------------------------------
@@ -228,7 +228,7 @@ toml = toml.replace(
 // 把那一行劈成两半。
 const anchorMatch = /^\[assets\]\s*$/m.exec(toml);
 if (!anchorMatch) {
-  console.error('\n✘ wrangler.toml 里找不到行首的 [assets] 段，无法定位插入点。\n');
+  console.error('\n✘ no top-level [assets] section in wrangler.toml - cannot locate insertion point.\n');
   process.exit(1);
 }
 const anchor = anchorMatch.index;
@@ -238,7 +238,7 @@ toml = toml.slice(0, anchor) + block + '\n\n' + toml.slice(anchor);
 toml = toml.replace(/\n{3,}/g, '\n\n');
 
 if (process.argv.includes('--dry')) {
-  console.log('--- 将写入 wrangler.toml 的 KV 段 ---');
+  console.log('--- KV section to be written into wrangler.toml ---');
   console.log(block);
   process.exit(0);
 }
@@ -255,7 +255,7 @@ console.log(
 //
 // 需要 CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID，或已 `wrangler login`。
 if (process.argv.includes('--verify')) {
-  console.log('\n--- 核对线上 Worker 的实际 KV 绑定 ---');
+  console.log('\n--- verifying actual KV bindings on the live Worker ---');
   const workerName = readWorkerName();
 
   const res = runCapture(['wrangler', 'deployments', 'status', '--json'], workerName);
@@ -275,8 +275,8 @@ if (process.argv.includes('--verify')) {
   for (let i = 1; i <= count; i++) expected.push(`KV_${i}`);
   expected.push('KV');
 
-  console.log(`  线上绑定：${uniq.length ? uniq.join(', ') : '（未解析到，请手动核对）'}`);
-  console.log(`  期望绑定：${expected.join(', ')}`);
+  console.log(`  live bindings: ${uniq.length ? uniq.join(', ') : '(could not parse - verify manually)'}`);
+  console.log(`  expected: ${expected.join(', ')}`);
 
   const missing = expected.filter((b) => !uniq.includes(b));
   if (missing.length) {
@@ -289,7 +289,7 @@ if (process.argv.includes('--verify')) {
     );
     process.exit(1);
   }
-  console.log('\n✔ 线上绑定与配置一致。\n');
+  console.log('\n✔ live bindings match the configuration.\n');
 }
 
 /** 从 wrangler.toml 读 worker 名。 */

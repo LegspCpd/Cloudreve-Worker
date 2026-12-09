@@ -85,8 +85,8 @@ const STRICT_RULES = [
  * 这些形态在文档/示例里合法出现，机械判定会误伤。
  */
 const HEURISTIC_RULES = [
-  { name: '疑似硬编码口令', re: /(?:password|passwd|pwd)\s*[:=]\s*["'][^"'{}<>$\s]{8,}["']/gi },
-  { name: '疑似硬编码密钥', re: /(?:secret|token|api_?key|access_?key)\s*[:=]\s*["'][A-Za-z0-9_\-+/=]{16,}["']/gi },
+  { name: 'possible hardcoded password', re: /(?:password|passwd|pwd)\s*[:=]\s*["'][^"'{}<>$\s]{8,}["']/gi },
+  { name: 'possible hardcoded secret', re: /(?:secret|token|api_?key|access_?key)\s*[:=]\s*["'][A-Za-z0-9_\-+/=]{16,}["']/gi },
 ];
 
 /**
@@ -198,7 +198,7 @@ if (!onlyHistory) {
       .split('\n')
       .filter(Boolean);
   } catch {
-    console.log('SKIP 工作树扫描（不是 git 仓库）');
+    console.log('SKIP worktree scan (not a git repository)');
   }
   let scanned = 0;
   for (const f of files) {
@@ -220,7 +220,7 @@ if (!onlyHistory) {
     scanned += 1;
     record(f, scanText(text));
   }
-  console.log(`工作树：扫了 ${scanned} 个文件。`);
+  console.log(`worktree: scanned ${scanned} files.`);
 }
 
 // ---------------------------------------------------------------------------
@@ -247,10 +247,10 @@ if (!onlyWorktree) {
     }
     blobs = [...shas];
   } catch (e) {
-    console.log(`SKIP 历史扫描（git rev-list 失败：${e?.message || e}）`);
+    console.log(`SKIP history scan (git rev-list failed: ${e?.message || e}）`);
   }
 
-  console.log(`历史：${blobs.length} 个 blob，开始扫描…`);
+  console.log(`history: ${blobs.length} blobs, scanning…`);
   const CHUNK = 300;
   for (let i = 0; i < blobs.length; i += CHUNK) {
     const batch = blobs.slice(i, i + CHUNK);
@@ -302,21 +302,21 @@ if (!onlyWorktree) {
 // ---------------------------------------------------------------------------
 const uniq = [...new Set(findings)];
 if (uniq.length === 0) {
-  console.log('\n✅ 没有发现密钥 / 凭据。');
+  console.log('\n✅ no secrets or credentials found.');
   process.exit(0);
 }
 
-console.log(`\n发现 ${uniq.length} 处（严格 ${strictCount}，待人工确认 ${heuristicCount}）：\n`);
+console.log(`\nfound ${uniq.length} issue(s) - ${strictCount} strict, ${heuristicCount} needs review:\n`);
 for (const line of uniq.slice(0, 200)) console.log(`  ${line}`);
-if (uniq.length > 200) console.log(`  … 还有 ${uniq.length - 200} 条`);
+if (uniq.length > 200) console.log(`  … and ${uniq.length - 200} more`);
 
 if (strictCount > 0) {
-  console.log('\n✘ 存在确定的密钥泄露，必须处理：');
-  console.log('  1. 立刻在对应平台吊销该密钥（换掉比删文件更要紧）');
-  console.log('  2. 从工作树删除，并确认历史里也要清（git filter-repo）');
-  console.log('  3. 需要保留配置的，放 GitHub Secrets / .dev.vars（已被 .gitignore）');
+  console.log('\n✘ Confirmed secret leak - must be handled:');
+  console.log('  1. Revoke the key on the provider right away (rotating beats deleting files)');
+  console.log('  2. Remove it from the worktree AND from history (git filter-repo)');
+  console.log('  3. Keep real config in GitHub Secrets / .dev.vars (already gitignored)');
   process.exit(1);
 }
 
-console.log('\n⚠️ 只有待确认项，不判失败。确认是假值后可加进 BENIGN 白名单。');
+console.log('\n⚠️ Only items needing review - not failing. Add confirmed fakes to BENIGN.');
 process.exit(0);

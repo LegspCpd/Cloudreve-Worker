@@ -51,7 +51,7 @@ jobs:
         run: |
           CUR=$(grep -oP "const COMMIT = '\K[0-9a-f]{40}" scripts/fetch-frontend.mjs | head -1)
           echo "current=$CUR" >> "$GITHUB_OUTPUT"
-          echo "当前 pin: $CUR"
+          echo "Current pin: $CUR"
 
       - name: 查上游最新提交
         id: upstream
@@ -63,12 +63,12 @@ jobs:
             "https://api.github.com/repos/cloudreve/frontend/commits/master" \
             | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{const j=JSON.parse(s);console.log(j.sha||'')}catch(e){console.log('')}})")
           if [ -z "$SHA" ]; then
-            echo "::warning::查不到上游提交（可能是限流或网络问题），本次跳过"
+            echo "::warning::Could not fetch upstream commit (rate limit or network) - skipping this run"
             echo "sha=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
-          echo "上游最新: $SHA"
+          echo "Upstream latest: $SHA"
 
       - name: 判断是否需要更新
         id: decide
@@ -79,10 +79,10 @@ jobs:
             echo "update=false" >> "$GITHUB_OUTPUT"
           elif [ "$CUR" = "$NEW" ]; then
             echo "update=false" >> "$GITHUB_OUTPUT"
-            echo "已是最新（$CUR），无需更新"
+            echo "Already up to date ($CUR) - nothing to do"
           else
             echo "update=true" >> "$GITHUB_OUTPUT"
-            echo "需要更新：$CUR → $NEW"
+            echo "Update needed: $CUR -> $NEW"
           fi
 
       - name: 更新 pin 并提交
@@ -106,7 +106,7 @@ jobs:
           # 避免 ci.yml 同时在「包还没生成」时去下载（必然 404 → 源码构建）。
           git commit -q -m "chore: 同步上游前端 ${OLD:0:7} → ${NEW:0:7} [skip ci]"
           git push origin main
-          echo "✅ 已提交新 pin"
+          echo "✅ New pin committed"
 
       - name: 触发构建（前端包由 ci 内部的前置 job 负责）
         if: steps.decide.outputs.update == 'true' && inputs.dry_run != true
@@ -117,14 +117,14 @@ jobs:
           # build-check 用 needs 等它 —— 顺序、发布、下载都在同一条流水线内完成。
           # 这里不需要单独 dispatch Build Frontend 再等它。
           gh workflow run ci.yml --ref main
-          echo "✅ 已触发 ci.yml（会先确保前端包，再构建/测试/部署）"
+          echo "✅ Dispatched ci.yml (ensures frontend bundle first, then build/test/deploy)"
 
       - name: 结果
         run: |
           {
-            echo '## 上游前端同步'
+            echo '## Upstream frontend sync'
             echo ''
-            echo "- 当前 pin：\`${{ steps.pin.outputs.current }}\`"
-            echo "- 上游最新：\`${{ steps.upstream.outputs.sha }}\`"
-            echo "- 需要更新：${{ steps.decide.outputs.update }}"
+            echo "- Current pin: \`${{ steps.pin.outputs.current }}\`"
+            echo "- Upstream latest: \`${{ steps.upstream.outputs.sha }}\`"
+            echo "- Update needed: ${{ steps.decide.outputs.update }}"
           } >> "$GITHUB_STEP_SUMMARY"
