@@ -1,6 +1,6 @@
 // 站点图标运行时同步脚本的单元测试：从 fetch-frontend.mjs 源码里抽出脚本，
 // 用最小 DOM/mock 环境执行，验证 favicon / loader logo / preload 都被替换。
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -132,8 +132,13 @@ const USER_MANIFEST = {
 }
 
 // 5) 注入到真实 index.html：脚本在 </head> 前，且只有一份。
-{
-  const html = readFileSync(path.join(ROOT, 'dist/index.html'), 'utf8');
+//    dist/ 是 `wrangler deploy --dry-run --outdir=dist` 的产物；Node 矩阵那种
+//    只跑测试的流水线没有它，跳过这一段（前面几项已经覆盖了替换逻辑）。
+const distIndex = path.join(ROOT, 'dist/index.html');
+if (!existsSync(distIndex)) {
+  console.log('SKIP 注入真实 index.html（dist/ 不存在，先跑 npm run build）');
+} else {
+  const html = readFileSync(distIndex, 'utf8');
   const tag = `<script>${script}</script>`;
   // 预构建包的 index.html 已经烘焙过注入脚本，patchIndexHtml 检测到标记就
   // 整段替换、不会再插一份。测试要模拟同样的幂等行为，否则必然数出两份。

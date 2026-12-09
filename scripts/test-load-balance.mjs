@@ -8,7 +8,7 @@
  *  - validateLoadBalanceSettings：空列表 / 不存在的策略 / 嵌套 LB / 非法算法
  */
 import { build } from 'esbuild';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,7 +16,9 @@ import { join } from 'node:path';
 const tmp = mkdtempSync(join(tmpdir(), 'lb-test-'));
 const outfile = join(tmp, 'lb-bundle.mjs');
 await build({
-  entryPoints: [new URL('../src/storage/loadBalance.ts', import.meta.url).pathname.slice(1)],
+  // 用 fileURLToPath：`.pathname.slice(1)` 是 Windows 专用的写法，
+  // Linux 上 `/home/x/...` 会被截成 `home/x/...`，esbuild 报 Could not resolve。
+  entryPoints: [fileURLToPath(new URL('../src/storage/loadBalance.ts', import.meta.url))],
   bundle: true,
   format: 'esm',
   // neutral 下 esbuild 不认 node 内置模块，而依赖链里的 postgres.js 会

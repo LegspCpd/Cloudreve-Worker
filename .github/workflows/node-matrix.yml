@@ -47,6 +47,14 @@ jobs:
       - name: 安装依赖
         run: npm install --no-audit --no-fund
 
+      # 归档解析测试要真实 7z 二进制（test-7z / test-archive 现场生成样本）。
+      # runner 自带的镜像没有，装 p7zip-full 拿到 /usr/bin/7z 即可。
+      # 装不上也不阻塞：两个测试找不到 7z 会自己打 SKIP 退 0。
+      - name: 安装 7-Zip
+        run: |
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq p7zip-full || echo "::warning::p7zip-full 安装失败，归档测试会跳过"
+
       - name: 版本自检（engines / NODE_VERSION 提示）
         run: node scripts/check-node.mjs
         env:
