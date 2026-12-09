@@ -2377,7 +2377,6 @@ API \u5165\u53E3\uFF1A/api/v4/site/ping
     <link rel="stylesheet" crossorigin href="/assets/index-qQxd8I_f.css" media="print" onload="this.media='all'">
     <link rel="preload" as="font" type="font/woff2" crossorigin href="/assets/roboto-latin-400-normal-mTIRXP6Y.woff2">
     <link rel="preload" as="font" type="font/woff2" crossorigin href="/assets/roboto-latin-500-normal-Dxdx3aXO.woff2">
-    <link rel="preload" as="image" href="/static/img/logo192.png">
     <script>/* __edge_site_icons */
 (function () {
   var KEY = 'edge:siteIcons';
