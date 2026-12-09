@@ -40,9 +40,27 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
  *
  * 本地开发默认 cloudflare；CI 的 build-frontend 工作流显式传三个值。
  */
-const VARIANT = ['cloudflare', 'universal', 'vanilla'].includes(process.env.FRONTEND_VARIANT)
-  ? process.env.FRONTEND_VARIANT
-  : 'cloudflare';
+/**
+ * OPEN-VIP：构建时选前端版本。
+ *
+ *   OPEN-VIP=1  → 我们的补丁版（cloudflare / universal），解锁完整功能。
+ *   OPEN-VIP=0 或其他值 / 不设 → 官方原版（vanilla），只有开源版功能。
+ *
+ * 两个名字都认：`OPEN-VIP`（GitHub Actions secrets 常见写法）与
+ * `OPEN_VIP`（Cloudflare / EdgeOne 变量名常用写法）。同时设了以 OPEN-VIP 为准。
+ *
+ * FRONTEND_VARIANT 是平台侧的底层选择（cloudflare / universal / vanilla），
+ * 显式传了就尊重它 —— CI 的 build-frontend 三个变体就是靠它并行出包的。
+ * 只有在没显式传时，OPEN-VIP 才决定用补丁版还是 vanilla。
+ */
+const OPEN_VIP = (process.env['OPEN-VIP'] ?? process.env.OPEN_VIP ?? '').trim();
+const VIP_ON = OPEN_VIP === '1';
+const platformVariant = process.env.FRONTEND_VARIANT;
+const VARIANT = ['cloudflare', 'universal', 'vanilla'].includes(platformVariant)
+  ? platformVariant
+  : VIP_ON
+    ? 'cloudflare'
+    : 'vanilla';
 const TARGET = path.join(ROOT, 'frontend');
 const TARBALL_PATH = path.join(ROOT, '_frontend.tar.gz');
 const SRC_DIR = path.join(ROOT, '_frontend-src');
@@ -149,6 +167,12 @@ if (process.argv.includes('--asset-name')) {
   }
   process.exit(0);
 }
+
+// 实际获取前端时打印选中版本，构建日志一眼看出用的是哪套（--asset-name 在上面已退出，不受影响）。
+console.log(
+  `  前端版本：${VARIANT}${platformVariant ? '（FRONTEND_VARIANT 显式指定）' : `（OPEN-VIP=${OPEN_VIP || '未设置'}）`}` +
+    ` → ${VARIANT === 'vanilla' ? '官方原版，无补丁' : '补丁版，完整功能'}`,
+);
 
 /** npx 在 Windows 上需要 shell；CI 是 Linux。 */
 const NPX = process.platform === 'win32' ? 'npx.cmd' : 'npx';

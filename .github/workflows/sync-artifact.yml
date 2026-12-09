@@ -13,6 +13,7 @@ on:
       - 'api/**'
       - 'src/**'
       - 'scripts/build-edgeone.mjs'
+      - 'scripts/fetch-frontend.mjs'
       - 'wrangler.toml'
       - '.github/workflows/sync-artifact.yml'
       # 前端产物变了也要同步（build-frontend.yml 自己会同步一次，这里兜底）
@@ -37,14 +38,16 @@ jobs:
       - name: 安装依赖
         run: npm install
 
-      - name: 拉取 cloudflare 前端预构建包
+      - name: 拉取前端预构建包（OPEN-VIP 决定官方原版 / 补丁版）
         env:
-          FRONTEND_VARIANT: cloudflare
+          OPEN-VIP: ${{ secrets['OPEN-VIP'] || vars['OPEN-VIP'] }}
+          OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
         run: node scripts/fetch-frontend.mjs
 
       - name: 重新生成云函数产物
         env:
-          FRONTEND_VARIANT: cloudflare
+          OPEN-VIP: ${{ secrets['OPEN-VIP'] || vars['OPEN-VIP'] }}
+          OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
         run: node scripts/build-edgeone.mjs
 
       - name: 提交产物（有变化才提）
