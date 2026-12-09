@@ -514,7 +514,11 @@ async function serveFrontend(c: Context<AppBindings>): Promise<Response> {
         medium: s.get('pwa_medium_icon'),
         large: s.get('pwa_large_icon'),
       });
-      const etag = `W/"${contentHash(html)}"`;
+      // ⚠️ 必须是**强** ETag（不带 `W/` 前缀）：Cloudflare 的 CDN 会剥离弱
+      // 验证器，响应被缓存后浏览器拿到的头里就没有 ETag 了 —— 表现是 30s
+      // 过期后仍然整个 12KB 重传，304 永远不来。HTML 是整体生成的，字节级
+      // 一致，用强 ETag 完全合法。
+      const etag = `"${contentHash(html)}"`;
       const inm = c.req.header('If-None-Match');
       if (inm && inm.split(',').some((t) => t.trim() === etag)) {
         return new Response(null, {

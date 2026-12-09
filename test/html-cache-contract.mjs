@@ -49,6 +49,12 @@ check('HTML 分支不再强制 no-store', !/noStore\.headers\.set\('Cache-Contro
 check('按 If-None-Match 回 304', src.includes("c.req.header('If-None-Match')") && src.includes('status: 304'));
 check('响应带 ETag', /cached\.headers\.set\('ETag', etag\)/.test(src));
 check('ETag 由内容哈希算出', src.includes('contentHash(html)'));
+// 弱 ETag（W/"..."）会被 Cloudflare 的 CDN 剥掉 —— 缓存后的响应不带 ETag，
+// 304 永远不会发生。必须是强的。
+{
+  const m = src.match(/const etag = `([^`]*)`/);
+  check('ETag 是强的（不带 W/ 前缀）', Boolean(m) && !m[1].includes('W/'), m ? m[1] : '未找到');
+}
 
 // contentHash 的两个滚动哈希：抽出来跑一遍，确认同样输入同样输出、
 // 微小改动就会变（ETag 失效的最常见原因就是哈希被写成常量）。
