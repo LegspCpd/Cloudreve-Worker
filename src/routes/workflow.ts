@@ -260,7 +260,7 @@ workflowRoutes.patch('/download/:id', async (c) => {
   return ok(c);
 });
 
-/** 取消下载任务。边缘版的任务是同步跑完的，能取消的只有「还没开始」这种边界情况。 */
+/** 取消下载任务。同步任务当场停；已派发的从节点/网关任务也通知对方撤干净。 */
 workflowRoutes.delete('/download/:id', async (c) => {
   const ctx = ctxOf(c);
   const id = ctx.codec.decodeTaskID(c.req.param('id'));
@@ -271,6 +271,12 @@ workflowRoutes.delete('/download/:id', async (c) => {
   }
   if (task.status === 'queued' || task.status === 'processing') {
     await ctx.tasks.updateStatus(id, 'canceled');
+    // 网关任务：把网关侧的下载（连同网关上的文件）一并删掉，别让它继续烧
+    // 用户在网关的配额。
+    if (task.private_state?.includes('gateway_job')) {
+      const { cancelTorrentTask } = await import('../services/torrentSync');
+      c.executionCtx.waitUntil(cancelTorrentTask(ctx, task.private_state).catch(() => undefined));
+    }
   }
   return ok(c);
 });
