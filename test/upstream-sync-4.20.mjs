@@ -86,7 +86,8 @@ const driver = new S3CompatibleDriver({
   type: 's3',
   server: 'https://s3.example.com',
   bucket_name: 'bucket',
-  access_key: 'AKIAIOSFODNN7EXAMPLE',
+  // AWS 文档的标准示例键，不是真密钥
+  access_key: 'AKIAIOSFODNN7EXAMPLE', // secret-scan:allow
   secret_key: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
   settings: { region: 'us-east-1', s3_path_style: true },
 });
