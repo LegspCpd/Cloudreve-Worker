@@ -18,7 +18,7 @@ import { randomString } from '../lib/crypto';
 import { UserService } from '../services/user';
 import { publicOidcInfo } from '../services/oidc';
 import { publicQqInfo } from '../services/social';
-import type { AppContext } from '../services/context';
+import { AnonymousGroupID, type AppContext } from '../services/context';
 import { kvFor } from '../lib/kvRouter';
 import { BACKEND_VERSION } from '../lib/version';
 import { backupDatabaseUrls, databaseUrls, failoverEnabled } from '../db';
@@ -49,6 +49,32 @@ function parseJson<T>(raw: string | undefined | null, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+/**
+ * 自定义侧边栏导航项按用户组过滤（对齐上游 117b910f）。
+ *
+ * 管理员在「外观 → 自定义导航」里可以给每一项指定可见的组；没指定（或空数组）
+ * 表示所有人可见，匿名访客算匿名组（id=3）。
+ *
+ * `group_ids` 只在管理端保存时有意义，**响应里必须抹掉** —— 否则前端会把
+ * 内部组 ID 当成展示数据，用户也能借它推断出站点有几组、自己是第几组。
+ */
+function filterCustomNavItems(items: unknown[], groupId: number | undefined): unknown[] {
+  if (items.length === 0) return [];
+  const viewerGroup = groupId && groupId > 0 ? groupId : AnonymousGroupID;
+  const out: unknown[] = [];
+  for (const item of items) {
+    if (item === null || typeof item !== 'object') continue;
+    const { group_ids: rawGroupIds, ...rest } = item as { group_ids?: unknown };
+    if (!Array.isArray(rawGroupIds) || rawGroupIds.length === 0) {
+      out.push(rest);
+      continue;
+    }
+    const allowed = rawGroupIds.some((id) => Number(id) === viewerGroup);
+    if (allowed) out.push(rest);
+  }
+  return out;
 }
 /** 与原版 constants.BackendVersion 保持一致（定义在 lib 里，供存储驱动复用） */
 export { BACKEND_VERSION };
@@ -516,7 +542,10 @@ siteRoutes.get('/config/:section', async (c) => {
         user: userPayload,
         logo: s.get('site_logo', '/static/img/logo.svg'),
         logo_light: s.get('site_logo_light', '/static/img/logo_light.svg'),
-        custom_nav_items: parseJson(s.get('custom_nav_items', '[]'), [] as unknown[]),
+        custom_nav_items: filterCustomNavItems(
+          parseJson(s.get('custom_nav_items', '[]'), [] as unknown[]),
+          ctx.user?.group?.id,
+        ),
         custom_html: {
           headless_footer: s.get('headless_footer_html', ''),
           headless_bottom: s.get('headless_bottom_html', ''),

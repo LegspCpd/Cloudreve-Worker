@@ -692,6 +692,7 @@ const serveContent = async (c: AppRequest) => {
       name,
       c.req.header('Range') ?? null,
       edgeCache,
+      c.req.method === 'HEAD',
     );
 
     const headers = new Headers();

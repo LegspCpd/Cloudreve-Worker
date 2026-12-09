@@ -1,4 +1,4 @@
-// 基于上游 c7b6fa5 的 vite.config.ts，唯一改动是 workbox 的预缓存范围。
+// 基于上游 83621f04 的 vite.config.ts，改动只有 workbox 的预缓存范围。
 //
 // ⚠️ 这是整文件覆盖：上游以后改了这个文件，必须把改动合并进来，否则会被本文件盖掉。
 import react from "@vitejs/plugin-react-swc";
@@ -37,6 +37,10 @@ export default defineConfig({
           "**/*mapbox*",
           "**/*Leaflet*",
           "**/*Mapbox*",
+          "**/*three*",
+          "**/*ModelCanvas*",
+          "**/*draco*",
+          "**/*basis*",
           "**/ts.worker-*",
           "**/css.worker-*",
           "**/html.worker-*",
@@ -84,6 +88,14 @@ export default defineConfig({
           src: "node_modules/pdfjs-dist/build/*.mjs",
           dest: "assets/pdfjs",
         },
+        {
+          src: "node_modules/three/examples/jsm/libs/draco/gltf/*",
+          dest: "assets/draco",
+        },
+        {
+          src: "node_modules/three/examples/jsm/libs/basis/basis_transcoder.*",
+          dest: "assets/basis",
+        },
       ],
     }),
     {
@@ -128,7 +140,17 @@ export default defineConfig({
               "__vite-browser-external",
             ],
             monaco: ["monaco-editor"],
-            codemirror: ["@codemirror"],
+            // Keep Crepe's language grammars lazy instead of bundling every language into the core.
+            codemirror: [
+              "@codemirror/state/",
+              "@codemirror/view/",
+              "@codemirror/language/",
+              "@codemirror/commands/",
+              "@codemirror/autocomplete/",
+              "@codemirror/search/",
+              "@codemirror/lint/",
+              "@codemirror/theme-one-dark/",
+            ],
             excalidraw: [
               "node_modules/@excalidraw",
               "node_modules/browser-fs-access",
@@ -147,6 +169,20 @@ export default defineConfig({
             // 同一个 chunk），别拆细。
             react: ["node_modules/react", "node_modules/react-dom"],
             mapbox: ["node_modules/mapbox-gl"],
+            three: ["node_modules/three/build/"],
+            "three-gltf": ["three/examples/jsm/loaders/GLTFLoader"],
+            "three-draco": ["three/examples/jsm/loaders/DRACOLoader"],
+            "three-ktx2": ["three/examples/jsm/loaders/KTX2Loader"],
+            "three-meshopt": ["three/examples/jsm/libs/meshopt_decoder"],
+            "three-fbx": [
+              "three/examples/jsm/loaders/FBXLoader",
+              "three/examples/jsm/libs/fflate",
+              "three/examples/jsm/curves/NURBS",
+            ],
+            "three-obj": ["three/examples/jsm/loaders/OBJLoader", "three/examples/jsm/loaders/MTLLoader"],
+            "three-stl": ["three/examples/jsm/loaders/STLLoader"],
+            "three-ply": ["three/examples/jsm/loaders/PLYLoader"],
+            "three-tga": ["three/examples/jsm/loaders/TGALoader"],
           };
 
           // https://github.com/vitejs/vite/issues/5189#issuecomment-2175410148

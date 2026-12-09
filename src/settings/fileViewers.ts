@@ -131,6 +131,13 @@ export const DEFAULT_FILE_VIEWERS = JSON.stringify([
         templates: [{ ext: 'excalidraw', display_name: 'Excalidraw' }],
       },
       {
+        id: 'model3d',
+        type: 'builtin',
+        display_name: 'fileManager.model3dViewer',
+        exts: ['glb', 'gltf', 'fbx', 'obj', 'stl', 'ply'],
+        max_size: 104857600,
+      },
+      {
         id: 'archive',
         type: 'builtin',
         display_name: 'fileManager.archivePreview',

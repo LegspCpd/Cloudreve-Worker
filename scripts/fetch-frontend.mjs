@@ -36,7 +36,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
  *               EdgeOne 在 edgeone.json 里自己声明了 /assets/* 缓存，ESA 也是
  *               自己的静态配置；CF 那套自愈是治 SPA fallback 回 200 HTML 的坑，
  *               别的平台没这毛病，带过去只会多一次无意义的 6s 定时检查。
- *   vanilla     纯上游 f36227ec，一个补丁都不叠（对照/回滚用）。
+ *   vanilla     纯上游 83621f04，一个补丁都不叠（对照/回滚用）。
  *
  * 本地开发默认 cloudflare；CI 的 build-frontend 工作流显式传三个值。
  */
@@ -74,7 +74,7 @@ const TARBALL_PATH = path.join(ROOT, '_frontend.tar.gz');
 const SRC_DIR = path.join(ROOT, '_frontend-src');
 
 /** 上游 .gitmodules 固定的前端提交，更新前端版本就改这里。 */
-const COMMIT = 'f36227ec4b3d6fb42a4468f7a1a23dc1e422148a';
+const COMMIT = '83621f0437fe0b5c2fe06f0a99f6c5bbe583b7a6';
 const UPSTREAM_TARBALL = `https://codeload.github.com/cloudreve/frontend/tar.gz/${COMMIT}`;
 
 /**

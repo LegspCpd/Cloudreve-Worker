@@ -12,8 +12,9 @@ import { AppContext, AppContext as AppContextClass } from './context';
 import { logAudit } from './audit';
 import { SearchService } from './search';
 import { FileSystemType, SearchQueryKeys, URI, validateName } from './uri';
-import type { ExplorerView, FileRow, MetadataRow, StoragePolicyRow } from '../db/types';
+import type { EntityRow, ExplorerView, FileRow, MetadataRow, StoragePolicyRow } from '../db/types';
 import { BooleanSet, EntityType, FileType, GroupPermission, PolicyType } from '../lib/boolset';
+import { walkForDelete, type DeleteNodeRow } from '../lib/deleteWalker';
 import { isPolicyTypeSupported } from '../storage';
 import { generateSavePath, extOf } from './savepath';
 import { mimeByExt } from '../lib/mime';
@@ -286,6 +287,18 @@ export {
 // ---------------------------------------------------------------------------
 // 服务
 // ---------------------------------------------------------------------------
+
+
+/**
+ * 单轮孤儿实体回收最多翻几页（对齐上游按游标翻页，但给个上限）。
+ *
+ * 每页 200 个实体，每页至少 2 次 SQL + 按策略若干次对象删除。免费档 50 个子
+ * 请求，5 页已经是安全上限；积压更多就等下一个 cron 周期。
+ */
+const STALE_RECYCLE_MAX_PAGES = 5;
+
+/** 单轮回收站清理最多翻几页（每页 200 条）。理由同上。 */
+const TRASH_COLLECT_MAX_PAGES = 5;
 
 export class FileSystemService {
   constructor(private readonly ctx: AppContext) {}
@@ -1866,19 +1879,49 @@ export class FileSystemService {
   }
 
   /**
-   * 彻底删除一批顶层文件/目录：解除实体引用，引用归零的实体连同物理对象一起删掉。
+   * 彻底删除一批顶层文件/目录：自底向上、分批删除（对齐上游 e31fb54f）。
    *
-   * 对齐上游 `RecycleEntities`：先一次拿全所有后代和实体，再**按存储策略分组**
-   * 批量删物理对象（原版 `lo.GroupBy(policyID)` + `lo.Chunk(..., 100)`），
-   * 每个策略一条 `driver.delete(sources[])`，而不是一个实体一次跨区往返。
-   * 容量回冲也按用户合并 —— 原来每个实体一次 `addStorage`（其中还夹着一次
-   * 用户缓存失效的 KV 删除），清空回收站时这是最大的串行开销来源。
+   * 旧实现是「一次 collectDescendants 拿全整棵子树的 id，然后几条大语句删完」。
+   * 三个问题：
+   *   1. 一棵几万文件的目录树会把全部 id 和实体行一次性塞进 Worker 内存；
+   *   2. 中途被回收（CPU 时间/子请求用尽）时，目录已经进了回收站、子文件还在，
+   *      留下永远清不掉的孤儿；
+   *   3. 单条 `ANY(几万 id)` 语句在免费档 Postgres 上很容易超时。
+   *
+   * 现在按 2000 条一批：先把叶子文件攒批，目录按 500 个一组压栈、按 id 游标
+   * 翻页找子节点，一帧的子树处理完才轮到这一帧自己的目录行 —— 保证任何时刻
+   * 中断，库里剩下的都是一棵结构完整的子树，下次重试能接着删。
    */
   private async purgeMany(rootIds: number[]): Promise<void> {
     if (rootIds.length === 0) return;
-    const ids = await this.ctx.files.collectDescendants(rootIds);
 
-    // 列表、元数据、引用释放全是批量语句：无论多少文件都各只 1 次往返。
+    const rows = await this.ctx.files.byIds(rootIds);
+    const roots: DeleteNodeRow[] = [];
+    for (const id of rootIds) {
+      const file = rows.get(id);
+      // 行已经不在了（并发删过）：没什么可删的
+      if (!file) continue;
+      roots.push({ id: file.id, type: file.type, is_symbolic: file.is_symbolic });
+    }
+
+    for await (const batch of walkForDelete(
+      (parentIds, afterId, limit) => this.ctx.files.listChildrenForDelete(parentIds, afterId, limit),
+      roots,
+    )) {
+      await this.purgeBatch(batch);
+    }
+  }
+
+  /**
+   * 删除一批已经确定可以删的文件（不含它们的子节点，调用方按自底向上保证顺序）。
+   *
+   * 列表、元数据、引用释放全是批量语句：无论多少文件都各只 1 次往返。物理对象
+   * 按存储策略分组批量删（原版 `lo.GroupBy` + `lo.Chunk(..., 100)`），容量回冲
+   * 按用户合并 —— 逐实体删会直接把子请求预算烧穿。
+   */
+  private async purgeBatch(ids: number[]): Promise<void> {
+    if (ids.length === 0) return;
+
     const entities = await this.ctx.entities.listByFiles(ids);
     await this.ctx.metadata.removeAllForFiles(ids);
     const garbage = await this.ctx.entities.release(entities.map((e) => e.id));
@@ -1889,8 +1932,6 @@ export class FileSystemService {
       const policies = await this.ctx.policies.byIds(policyIds);
       const policyById = new Map(policies.map((p) => [p.id, p]));
       const sourcesByPolicy = new Map<number, string[]>();
-      // 容量回冲按用户合并：N 个实体 → 每个用户一次 addStorage（CF 免费档
-      // 单次 Neon 往返 250ms 量级，且每次 addStorage 会连带一次 KV 失效写）。
       const refundByUser = new Map<number, number>();
       for (const entity of garbage) {
         const sources = sourcesByPolicy.get(entity.storage_policy_entities) ?? [];
@@ -1935,6 +1976,17 @@ export class FileSystemService {
   }
 
   /**
+   * 后台「批量删除文件」用：按 id 直接彻底删除（不走属主校验、不进回收站）。
+   *
+   * 原来那条路径自己拉一遍后代然后 `release + deleteMany` —— 释放回来的
+   * 实体没人管，物理对象永远留在桶里。这里统一走 purgeMany：自底向上分批、
+   * 实体归零后连对象一起删、容量按属主回冲。管理员本来就有根权限，不再校验归属。
+   */
+  async purgeByIds(ids: number[]): Promise<void> {
+    await this.purgeMany(ids);
+  }
+
+  /**
    * 定时任务用：清掉引用已归零却还留在库里的实体行。
    *
    * 正常路径（purgeMany / capVersions / admin 强制回收）都是
@@ -1945,9 +1997,23 @@ export class FileSystemService {
    * 对应上游 `cron_entity_collect`（pkg/filemanager/manager/recycle.go:46）。
    */
   async collectStaleEntities(limit = 200): Promise<number> {
-    const stale = await this.ctx.entities.listStale(limit);
-    if (stale.length === 0) return 0;
+    // 游标翻页（对齐上游 `ListStaleEntitiesBatch`）：积压很多时一轮能清多批，
+    // 但**有上限** —— 定时任务同样吃 Workers 的子请求预算，翻不完的下一轮接着来。
+    let afterId = 0;
+    let removed = 0;
+    for (let page = 0; page < STALE_RECYCLE_MAX_PAGES; page++) {
+      const stale = await this.ctx.entities.listStale(limit, afterId);
+      if (stale.length === 0) break;
+      afterId = stale[stale.length - 1]!.id;
+      await this.recycleStaleBatch(stale);
+      removed += stale.length;
+      if (stale.length < limit) break;
+    }
+    return removed;
+  }
 
+  /** 回收一批孤儿实体：删物理对象 + 删行。失败不抛，留到下一轮。 */
+  private async recycleStaleBatch(stale: EntityRow[]): Promise<void> {
     const policyIds = Array.from(new Set(stale.map((e) => e.storage_policy_entities)));
     const policies = await this.ctx.policies.byIds(policyIds);
     const policyById = new Map(policies.map((p) => [p.id, p]));
@@ -1969,7 +2035,6 @@ export class FileSystemService {
       }
     }
     await this.ctx.entities.hardDelete(stale.map((e) => e.id));
-    return stale.length;
   }
 
   // -------------------------------------------------------------------------
@@ -2143,18 +2208,33 @@ export class FileSystemService {
     // expected_collect_time 元数据落在元数据域（可能不在主库），由 metadata 仓储按所在域
     // 查询，避免跨库 JOIN（原 listExpiredTrash 的 files JOIN metadata 在分域部署下恒为空，
     // 回收站永不自动清理）。
-    const expiredIds = await this.ctx.metadata.listExpiredCollectTime(now);
-    // 一次批量取行（原来每 id 一次 byId，200 条就是 200 次串行往返）。
-    const rows = await this.ctx.files.byIds(expiredIds);
-    const roots: number[] = [];
-    for (const id of expiredIds) {
-      const file = rows.get(id);
-      // 只处理叶子文件（file_children IS NULL）且非根占位（name <> ''），与原 SQL 选择一致
-      if (!file || file.file_children !== null || file.name === '') continue;
-      roots.push(id);
+    //
+    // 游标翻页（对齐上游 CronCollectTrashBin 的 cursor 分页）：一次 tick 最多清
+    // TRASH_COLLECT_MAX_PAGES 页，积压再多也留给下一轮 —— 清理本身是幂等的，
+    // 翻不完不会有副作用，而单轮烧光子请求预算会让后面的定时任务全挂。
+    let afterId = 0;
+    let removed = 0;
+    for (let page = 0; page < TRASH_COLLECT_MAX_PAGES; page++) {
+      const expiredIds = await this.ctx.metadata.listExpiredCollectTime(now, 200, afterId);
+      if (expiredIds.length === 0) break;
+      afterId = expiredIds[expiredIds.length - 1]!;
+
+      // 一次批量取行（原来每 id 一次 byId，200 条就是 200 次串行往返）。
+      const rows = await this.ctx.files.byIds(expiredIds);
+      const roots: number[] = [];
+      for (const id of expiredIds) {
+        const file = rows.get(id);
+        // 只处理叶子文件（file_children IS NULL）且非根占位（name <> ''），与原 SQL 选择一致
+        if (!file || file.file_children !== null || file.name === '') continue;
+        roots.push(id);
+      }
+      if (roots.length > 0) {
+        await this.purgeMany(roots);
+        removed += roots.length;
+      }
+      if (expiredIds.length < 200) break;
     }
-    if (roots.length > 0) await this.purgeMany(roots);
-    return roots.length;
+    return removed;
   }
 
   /** 容量校验。 */

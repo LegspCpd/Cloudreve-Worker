@@ -82,6 +82,14 @@ export interface GetSourceArgs {
   isDownload: boolean;
   displayName: string;
   speed: number;
+  /**
+   * 签名用的 HTTP 方法，默认 GET。
+   *
+   * HEAD 请求不能复用 GET 预签名 URL —— SigV4 把方法写进了待签名串，方法对不上
+   * 对象存储直接 403 SignatureDoesNotMatch。播放器/浏览器的探测请求大量走 HEAD，
+   * 这些请求必须单独按 HEAD 签（对齐上游 39824e89）。
+   */
+  method?: 'GET' | 'HEAD';
 }
 
 /** 读到的对象内容。 */

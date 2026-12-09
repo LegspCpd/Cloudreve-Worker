@@ -317,6 +317,12 @@ export class DownloadService {
     name: string,
     range?: string | null,
     edgeCache?: { origin: string; waitUntil?: (p: Promise<unknown>) => void },
+    /**
+     * 只回元信息（对应 HEAD 请求）。走驱动自己的 HEAD（S3 HeadObject /
+     * OneDrive 元信息），不把整个对象拉回 Worker —— 播放器探测一个 4GB 视频
+     * 时，原来会把整个文件流式读过一遍再丢掉。
+     */
+    head = false,
   ): Promise<ObjectContent> {
     const entityId = this.ctx.codec.decodeEntityID(entityHashId);
     if (entityId === null) throw new AppError(CodeEntityNotExist, 'Entity not found');
@@ -336,6 +342,15 @@ export class DownloadService {
     if (cacheable) {
       const hit = await edgeCacheMatch(edgeCache!.origin, cacheKey);
       if (hit) return objectFromCacheResponse(hit, entity.size ?? 0);
+    }
+
+    // 只回元信息（HEAD）：加密实体也一样，密文与明文等长，size 直接可用，
+    // 不必把对象拉回来解密。
+    if (head) {
+      const meta = await driver.meta(entity.source);
+      if (!meta) throw new AppError(CodeFileNotFound, 'Object not found in storage backend');
+      // 空 body：调用方（serveContent）遇到 HEAD 本来就不回响应体。
+      return { body: new Response(null).body as ReadableStream, size: meta.size };
     }
 
     // 客户端加密实体：存储里是密文，这里还原成明文再返回（下载/预览无感）。
@@ -562,26 +577,34 @@ export class DownloadService {
    *
    * 与 visitDirectLink 共用后半段权限校验，只把入口从 hashid 换成 slug。
    */
-  async visitShortLink(slug: string): Promise<string> {
+  async visitShortLink(slug: string, method: 'GET' | 'HEAD' = 'GET'): Promise<string> {
     const link = await this.ctx.directLinks.bySlug(slug);
     if (!link) throw new AppError(404, 'Direct link not found');
-    return this.resolveDirectLinkTarget(link.id, link.file_id, link.speed);
+    return this.resolveDirectLinkTarget(link.id, link.file_id, link.speed, method);
   }
 
   /** 访问直链：返回远端地址（由路由层 302）。 */
-  async visitDirectLink(linkHashId: string): Promise<string> {
+  async visitDirectLink(linkHashId: string, method: 'GET' | 'HEAD' = 'GET'): Promise<string> {
     const id = this.ctx.codec.decodeSourceLinkID(linkHashId);
     if (id === null) throw new AppError(404, 'Direct link not found');
     const link = await this.ctx.directLinks.byId(id);
     if (!link) throw new AppError(404, 'Direct link not found');
-    return this.resolveDirectLinkTarget(link.id, link.file_id, link.speed);
+    return this.resolveDirectLinkTarget(link.id, link.file_id, link.speed, method);
   }
 
-  /** 直链共用的属主/组权限校验 + 签发目标地址。 */
+  /**
+   * 直链共用的属主/组权限校验 + 签发目标地址。
+   *
+   * `method` 决定预签名用哪个 HTTP 方法：HEAD 请求跟到 GET 预签名地址上会被
+   * 对象存储判签名不符（SigV4 把方法写进了待签名串），必须先按 HEAD 签
+   * （对齐上游 39824e89）。HEAD 不计下载次数 —— 播放器/网盘的探测请求不该
+   * 消耗分享配额。
+   */
   private async resolveDirectLinkTarget(
     id: number,
     fileId: number,
     speed: number,
+    method: 'GET' | 'HEAD' = 'GET',
   ): Promise<string> {
 
     const file = await this.ctx.files.byId(fileId);
@@ -606,13 +629,14 @@ export class DownloadService {
     const driver = this.ctx.driverFor(policy);
     const caps = driver.capabilities();
 
-    await this.ctx.directLinks.incrementDownloads(id);
+    if (method !== 'HEAD') await this.ctx.directLinks.incrementDownloads(id);
 
     if (!entity.enc_meta && !caps.proxyRequired) {
       return driver.source(entity.source, {
         isDownload: true,
         displayName: file.name,
         speed,
+        method,
       });
     }
 

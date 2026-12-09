@@ -409,7 +409,10 @@ const permLinkHandler = async (c: AppRequest) => {
   const service = new FileSystemService(ctx);
   const download = new DownloadService(ctx, service);
   try {
-    const target = await download.visitDirectLink(c.req.param('id') ?? '');
+    const target = await download.visitDirectLink(
+      c.req.param('id') ?? '',
+      c.req.method === 'HEAD' ? 'HEAD' : 'GET',
+    );
     // 上游 PR #3524：禁止客户端缓存重定向。否则属主权限被撤销后，访问过
     // 的浏览器仍可凭缓存的 302 跳到旧签名地址，绕过服务端的重新校验。
     c.header('Cache-Control', 'no-store');
@@ -420,6 +423,10 @@ const permLinkHandler = async (c: AppRequest) => {
 };
 app.get('/f/:id/:name', permLinkHandler);
 app.get('/f/d/:id/:name', permLinkHandler);
+// HEAD 也要注册：网盘客户端/播放器先探测再下载，只注册 GET 时 HEAD 直接 404。
+// 两者共用同一个 handler，靠 c.req.method 决定预签名方法。
+app.on(['HEAD'], '/f/:id/:name', permLinkHandler);
+app.on(['HEAD'], '/f/d/:id/:name', permLinkHandler);
 
 /**
  * 旧短链 `/d/<slug>` 兼容入口：已不再生成新短码，只为存量链接继续跳转。
@@ -430,7 +437,10 @@ const directShortLinkHandler = async (c: AppRequest) => {
   const service = new FileSystemService(ctx);
   const download = new DownloadService(ctx, service);
   try {
-    const target = await download.visitShortLink(c.req.param('slug') ?? '');
+    const target = await download.visitShortLink(
+      c.req.param('slug') ?? '',
+      c.req.method === 'HEAD' ? 'HEAD' : 'GET',
+    );
     c.header('Cache-Control', 'no-store');
     return c.redirect(target, 302);
   } catch (e) {
@@ -439,6 +449,8 @@ const directShortLinkHandler = async (c: AppRequest) => {
 };
 app.get('/d/:slug', directShortLinkHandler);
 app.get('/d/:slug/', directShortLinkHandler);
+app.on(['HEAD'], '/d/:slug', directShortLinkHandler);
+app.on(['HEAD'], '/d/:slug/', directShortLinkHandler);
 
 // ---------------------------------------------------------------------------
 // 前端

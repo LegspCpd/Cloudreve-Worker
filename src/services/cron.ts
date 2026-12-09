@@ -30,7 +30,30 @@ import { BOOTSTRAP_FLAG } from '../db/provision';
 /** EdgeOne HTTP cron 的节流窗口：这个端点是公开的，别让它被当 DoS 放大器。 */
 export const CRON_TICK_THROTTLE_MS = 10 * 60 * 1000;
 
+/**
+ * 同一 isolate 内防止定时任务重入（对齐上游 `wrapNonOverlapping`）。
+ *
+ * CF 的 scheduled 与 EO 的 HTTP tick 可能在同一时刻各触发一次；两轮清理同时
+ * 跑同一批回收站文件时，虽然删除本身幂等（release 带 reference_count > 0），
+ * 但会把子请求预算翻倍、并让缓存预热互相覆盖。跨 isolate 做不到真正的互斥
+ * （KV 没有 set-if-absent），这里至少挡住进程内重入。
+ */
+let cronRunning = false;
+
 export async function runCronTasks(env: Env): Promise<void> {
+  if (cronRunning) {
+    console.warn('cron: previous run still active in this isolate, skipping overlapping tick');
+    return;
+  }
+  cronRunning = true;
+  try {
+    await runCronTasksInner(env);
+  } finally {
+    cronRunning = false;
+  }
+}
+
+async function runCronTasksInner(env: Env): Promise<void> {
   // 自举没完成（刚部署、还没人访问过）时 settings 表可能还不存在，
   // 定时任务直接跳过 —— 第一次网页请求会完成自举。
   try {

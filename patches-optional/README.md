@@ -15,9 +15,11 @@
 
 ## 待命的上游 PR（`pending-upstream/`）
 
-上游前端仓库还有 5 个 open PR 没合并。成品文件已经按「上游 f36227ec + 我们现有
-frontend-patches」合成好，放在 `pending-upstream/frontend/<PR>/`，语法已校验。
-**当前一个都没启用。** 等上游真合并了，用激活脚本拷过去再走发版流程：
+上游前端仓库还有 5 个 open PR 没合并。成品文件是按「上游 f36227ec + 当时那套
+frontend-patches」合成的，放在 `pending-upstream/frontend/<PR>/`。
+**当前一个都没启用；前端基线已经升到 83621f04（2026-12-10），启用前必须重新
+合成一次** —— 这些文件是整文件覆盖，直接拷过去会把上游的新改动一起盖掉。
+等上游真合并了，用激活脚本拷过去再走发版流程：
 
 ```
 node scripts/activate-pending.mjs --list     # 看清单和落点

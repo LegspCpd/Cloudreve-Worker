@@ -28,6 +28,7 @@ import { ctxOf } from '../middleware/app';
 import { fail, ok } from '../lib/response';
 import { AppError, CodeFeatureNotEnabled, CodeInvalidActionOnSystemNode, CodeNodeUsedByStoragePolicy, Err } from '../lib/errors';
 import { BACKEND_VERSION } from './site';
+import { FileSystemService } from '../services/fs';
 import { digestPassword, randomString } from '../lib/crypto';
 import { logAudit } from '../services/audit';
 import { assertSafeRedirectUri } from '../services/oauth';
@@ -718,11 +719,9 @@ adminContentRoutes.post('/file/batch/delete', async (c) => {
   const ids = idList(body.ids);
   if (ids.length === 0) return fail(c, Err.param('No file selected'));
   try {
-    // 连子目录一起删，避免留下孤儿行
-    const descendants = await ctx.files.collectDescendants(ids);
-    const all = [...new Set([...ids, ...descendants])];
-    await ctx.entities.release(all);
-    await ctx.files.deleteMany(all);
+    // 走统一的彻底删除：自底向上分批删子目录，实体归零后连物理对象一起删。
+    // 原来这里自己拉一遍后代再 release + deleteMany，物理对象会全部泄漏。
+    await new FileSystemService(ctx).purgeByIds(ids);
     return ok(c);
   } catch (e) {
     return fail(c, e);

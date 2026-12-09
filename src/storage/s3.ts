@@ -276,16 +276,34 @@ export class S3CompatibleDriver implements StorageDriver {
     return out;
   }
 
-  /** Query 签名（预签名 URL），payload 固定 UNSIGNED-PAYLOAD。 */
+  /**
+   * Query 签名（预签名 URL），payload 固定 UNSIGNED-PAYLOAD。
+   *
+   * `signedHeaders` 里的头会一并写进 `X-Amz-SignedHeaders`，**客户端请求时必须
+   * 带上一模一样的值**，否则对象存储报 SignatureDoesNotMatch。multipart 的两个
+   * 直传端点用它钉住 `content-type: application/octet-stream`（对齐上游
+   * 28410c91：不签 Content-Type 时，客户端可以拿这个 URL 传任意类型，S3 会把
+   * 声明的类型原样存下来）。
+   */
   private async presign(
     method: string,
     url: URL,
     expiresSeconds: number,
     now = new Date(),
     extraParams: Record<string, string> = {},
+    signedHeaders: Record<string, string> = {},
   ): Promise<string> {
     const { amzDate, dateStamp } = amzDates(now);
     const scope = `${dateStamp}/${this.region}/s3/aws4_request`;
+
+    // 头名统一小写并按字典序排 —— SigV4 的规范要求，顺序错了签名就错。
+    // host 必须算在排序里：content-type 排在 host 前面。
+    const headerPairs: Array<[string, string]> = [
+      ['host', url.host.toLowerCase()] as [string, string],
+      ...Object.entries(signedHeaders).map(([k, v]) => [k.toLowerCase(), v.trim()] as [string, string]),
+    ].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    const canonicalHeadersText = headerPairs.map(([k, v]) => `${k}:${v}\n`).join('');
+    const signedHeaderNames = headerPairs.map(([k]) => k).join(';');
 
     // 预签名 URL 必须保留目标 URL 上已有的业务参数（partNumber / uploadId /
     // response-content-disposition 等），否则签名虽对、语义已丢
@@ -295,7 +313,7 @@ export class S3CompatibleDriver implements StorageDriver {
       ['X-Amz-Credential', `${this.accessKey}/${scope}`],
       ['X-Amz-Date', amzDate],
       ['X-Amz-Expires', String(Math.max(1, Math.min(604800, expiresSeconds)))],
-      ['X-Amz-SignedHeaders', 'host'],
+      ['X-Amz-SignedHeaders', signedHeaderNames],
       ...Object.entries(extraParams),
     ]);
     const canonicalQuery = [...params.entries()]
@@ -308,8 +326,8 @@ export class S3CompatibleDriver implements StorageDriver {
       method,
       url.pathname,
       canonicalQuery,
-      `host:${url.host.toLowerCase()}\n`,
-      'host',
+      canonicalHeadersText,
+      signedHeaderNames,
       'UNSIGNED-PAYLOAD',
     ].join('\n');
 
@@ -411,6 +429,17 @@ export class S3CompatibleDriver implements StorageDriver {
     if (!uploadId) throw new Error(`CreateMultipartUpload returned no UploadId: ${xml.slice(0, 300)}`);
     session.uploadId = uploadId;
 
+    // 直传端点把 Content-Type 钉进签名：前端两个调用（分片 PUT / 合并 POST）
+    // 都固定发 application/octet-stream，钉住之后这个 URL 就只能按这个类型写，
+    // 不会被改成 text/html 之类存进桶里。
+    //
+    // 只对 `s3`（AWS S3 / R2 / 通用 S3 兼容）这么签，与上游一致 —— 上游那是
+    // 独立驱动，只有 `s3.go` 加了这一行；阿里云 OSS / 腾讯云 COS / 华为 OBS /
+    // KS3 的兼容层对「额外签名头」的接受度没有实测过，别拿别人的线上上传
+    // 做赌注。哪天真出问题，症状是分片 PUT 返回 SignatureDoesNotMatch。
+    const directHeaders: Record<string, string> =
+      this.type === 's3' ? { 'content-type': 'application/octet-stream' } : {};
+
     const uploadUrls: string[] = [];
     for (let i = 1; i <= chunks; i++) {
       uploadUrls.push(
@@ -421,6 +450,9 @@ export class S3CompatibleDriver implements StorageDriver {
             ['uploadId', uploadId],
           ]),
           expires,
+          new Date(),
+          {},
+          directHeaders,
         ),
       );
     }
@@ -431,6 +463,9 @@ export class S3CompatibleDriver implements StorageDriver {
       'POST',
       this.objectUrl(file.savePath, [['uploadId', uploadId]]),
       expires,
+      new Date(),
+      {},
+      directHeaders,
     );
 
     return {
@@ -697,6 +732,11 @@ export class S3CompatibleDriver implements StorageDriver {
       args.expire && args.expire > 0
         ? Math.max(60, Math.floor((args.expire - Date.now()) / 1000))
         : 3600;
+    // HEAD 只用签名方法区分：Attachment 头的响应参数在 HEAD 上没有意义，带上
+    // 反而让 URL 变长（个别实现还会对不认的响应参数报错）。
+    if (args.method === 'HEAD') {
+      return this.presign('HEAD', this.objectUrl(source), expires);
+    }
     // 强制下载时让对象存储代发 attachment 头（S3 标准响应头覆盖参数）
     const extraParams: Record<string, string> = args.isDownload
       ? {

@@ -47,7 +47,7 @@ import { resolveDb, type DbHandle } from './shard';
 // 都必须 bump 这里的版本号。ensureSettings 只在「flag 不存在」时跑一次，
 // 不 bump 的话老部署永远补不上新增的设置行 —— 管理端读 values.xxx 得到
 // undefined 就会在渲染阶段崩（v20 → v21 就是因为 siteURL 缺失导致整页白屏）。
-export const BOOTSTRAP_FLAG = 'bootstrap:done:v23';
+export const BOOTSTRAP_FLAG = 'bootstrap:done:v24';
 
 const MIGRATIONS: ReadonlyArray<readonly [name: string, sqlText: string]> = [
   ['0001_init.sql', m0001],
@@ -85,8 +85,20 @@ const MIGRATIONS: ReadonlyArray<readonly [name: string, sqlText: string]> = [
   ['0021_remove_default_policy.sql', m0021],
 ];
 
-/** KV 标记：值是最后一个已应用的迁移文件名，文件名不变就跳过。 */
+/** KV 标记：值是最后一个已应用的迁移文件名 + 补丁版本，两者都没变就跳过。 */
 const MARKER_KEY = 'provision:schema';
+
+/**
+ * 非 SQL 的数据补丁版本。
+ *
+ * 有些补丁要改的是 settings 里的 JSON 值（file_viewers / explorer_icons），
+ * 用 SQL 写就要 cast 成 jsonb —— 存量库里任何一格坏 JSON 都会让 cast 抛错，
+ * 迁移失败 → 自举失败 → 全站 503。这里改成 JS 里 JSON.parse（坏值能捕获后
+ * 跳过）+ 幂等写入，安全性由代码而不是 PG 版本保证。
+ *
+ * 加了新补丁就改这个常量，marker 跟着变，下一轮自举会重跑迁移（幂等）与补丁。
+ */
+const PATCH_VERSION = 'p1';
 
 /** 模块级缓存：每个 isolate 只跑一次完整检查（一次 KV get）。 */
 let ran = false;
@@ -121,7 +133,8 @@ async function applyMigrations(env: Env, db: DbHandle): Promise<void> {
   const sql = db.sql;
   const done = await kvFor(env, 'flag').get(MARKER_KEY);
   const last = MIGRATIONS[MIGRATIONS.length - 1]![0];
-  if (done === last) return;
+  const marker = `${last}#${PATCH_VERSION}`;
+  if (done === marker) return;
 
   for (const [name, sqlText] of MIGRATIONS) {
     const queries = splitStatements(sqlText).map((statement) => sql(statement));
@@ -133,16 +146,131 @@ async function applyMigrations(env: Env, db: DbHandle): Promise<void> {
       }
     }
   }
+
+  // 数据补丁：迁移之后、写标记之前。任一条失败就整体抛错，下一轮自举重跑
+  // （每条补丁自己幂等，重跑无害）。
+  for (const [name, run] of PATCHES) {
+    try {
+      await run(db);
+    } catch (err) {
+      throw new Error(`patch ${name} failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   // 不设 TTL：做过的 schema 就算做过了
-  await kvFor(env, 'flag').put(MARKER_KEY, last);
+  await kvFor(env, 'flag').put(MARKER_KEY, marker);
+}
+
+/**
+ * 数据补丁表。每条自己保证幂等；跑在迁移之后、写 marker 之前。
+ */
+const PATCHES: ReadonlyArray<readonly [name: string, run: (db: DbHandle) => Promise<void>]> = [
+  ['0022_model3d_viewer', patchModel3DViewer],
+];
+
+/**
+ * 3D 模型查看器 + 默认图标（对齐上游 e2204ea2 / migration
+ * `apply_default_model3d_viewer`）。
+ *
+ * 存量库的 `file_viewers` 是建站时播种的旧默认集（没有 model3d），
+ * `explorer_icons` 可能还是空的。两者都在这里补一格，规则与上游一致：
+ *   - 图标：已有 model3d 图标、或已有某个条目的 exts 命中了 3D 后缀 → 不动；
+ *   - 查看器：任何一组里已有 id=model3d → 不动；默认加到第一组末尾。
+ * 管理员的自定义配置只会被「追加」，不会被覆盖。
+ */
+async function patchModel3DViewer(db: DbHandle): Promise<void> {
+  const sql = db.sql;
+  const MODEL3D_EXTS = ['glb', 'gltf', 'fbx', 'obj', 'stl', 'ply'];
+
+  const rows = (await sql`
+    SELECT name, value FROM settings
+    WHERE name IN ('explorer_icons', 'file_viewers') AND deleted_at IS NULL
+  `) as { name: string; value: string | null }[];
+  const byName = new Map(rows.map((r) => [r.name, r.value ?? '']));
+
+  const parseArray = (raw: string): unknown[] | null => {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : null;
+    } catch {
+      // 坏 JSON 原样留着，不因为一格脏数据让整次自举失败
+      return null;
+    }
+  };
+
+  const writeSetting = async (name: string, value: string): Promise<void> => {
+    await sql`
+      UPDATE settings SET value = ${value}, updated_at = now()
+      WHERE name = ${name} AND deleted_at IS NULL
+    `;
+  };
+
+  // 1. 默认图标
+  const iconsRaw = byName.get('explorer_icons');
+  if (iconsRaw !== undefined) {
+    const icons = parseArray(iconsRaw);
+    if (icons) {
+      const hasModel3D = icons.some((item) => {
+        if (item === null || typeof item !== 'object') return false;
+        const entry = item as { icon?: unknown; exts?: unknown };
+        if (entry.icon === 'model3d') return true;
+        const exts = Array.isArray(entry.exts) ? entry.exts : [];
+        return exts.some((ext) => MODEL3D_EXTS.includes(String(ext).toLowerCase()));
+      });
+      if (!hasModel3D) {
+        icons.push({ exts: MODEL3D_EXTS, color: '#7e57c2', icon: 'model3d' });
+        await writeSetting('explorer_icons', JSON.stringify(icons));
+      }
+    }
+  }
+
+  // 2. 内置查看器
+  const viewersRaw = byName.get('file_viewers');
+  if (viewersRaw !== undefined) {
+    const groups = parseArray(viewersRaw);
+    if (groups) {
+      const hasModel3D = groups.some((group) => {
+        if (group === null || typeof group !== 'object') return false;
+        const viewers = (group as { viewers?: unknown }).viewers;
+        if (!Array.isArray(viewers)) return false;
+        return viewers.some(
+          (viewer) =>
+            viewer !== null &&
+            typeof viewer === 'object' &&
+            (viewer as { id?: unknown }).id === 'model3d',
+        );
+      });
+      if (!hasModel3D) {
+        const viewer = {
+          id: 'model3d',
+          type: 'builtin',
+          display_name: 'fileManager.model3dViewer',
+          exts: MODEL3D_EXTS,
+          max_size: 104857600,
+        };
+        if (groups.length === 0) {
+          groups.push({ viewers: [viewer] });
+        } else {
+          const first = groups[0];
+          const target =
+            first !== null && typeof first === 'object'
+              ? (first as { viewers?: unknown })
+              : (groups[0] = {} as Record<string, unknown>);
+          const viewers = Array.isArray(target.viewers) ? target.viewers : [];
+          viewers.push(viewer);
+          target.viewers = viewers;
+        }
+        await writeSetting('file_viewers', JSON.stringify(groups));
+      }
+    }
+  }
 }
 
 /**
  * 播种系统数据。字段值逐条对齐 scripts/seed.mjs，而 seed.mjs 对齐的是
  * 上游 `application/migrator` 的 migrateAdminGroup / migrateUserGroup /
  * migrateAnonymousGroup。全部 ON CONFLICT DO NOTHING，重复执行无害。
- */
-async function seedSystemData(env: Env, db: DbHandle): Promise<void> {
+ */async function seedSystemData(env: Env, db: DbHandle): Promise<void> {
   const sql = db.sql;
 
   // 权限位号来自 inventory/types/types.go 的 GroupPermission（LSB-first）

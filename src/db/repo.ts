@@ -1829,6 +1829,38 @@ export class FileRepo {
   }
 
   /**
+   * 删除用的窄查询：按 id 升序翻一页直接子节点（对齐上游 `ListChildrenForDelete`）。
+   *
+   * 只取四个字段，不构造整行 —— 删一棵几万文件的目录树时，整行对象的数量就是
+   * Worker 的内存上限；这里一页多少行由调用方定（上游 2000）。
+   *
+   * `afterId` 是跨父目录的全局游标：同一批父目录的子节点混在一起按 id 翻页，
+   * 翻完就 `afterId = 本页最后一行的 id`。父目录很多时也不会漏。
+   */
+  async listChildrenForDelete(
+    parentIds: number[],
+    afterId: number,
+    limit: number,
+  ): Promise<{ id: number; owner_id: number; type: number; is_symbolic: boolean }[]> {
+    if (parentIds.length === 0 || limit <= 0) return [];
+    const rows = (await this.sql(
+      `SELECT id, owner_id, type, is_symbolic
+         FROM files
+        WHERE file_children = ANY($1::int[])
+          AND id > $2
+        ORDER BY id ASC
+        LIMIT $3`,
+      [parentIds, afterId, limit],
+    )) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: toNum(r.id),
+      owner_id: toNum(r.owner_id),
+      type: toNum(r.type),
+      is_symbolic: r.is_symbolic === true || r.is_symbolic === 't' || r.is_symbolic === 1,
+    }));
+  }
+
+  /**
    * 批量算一批文件的完整路径（`/photos/nested/a.png`，根占位行为 `/`）。
    *
    * 给**递归搜索结果**用：searchUnder 返回的是子树任意深度的行，而列表响应
@@ -2043,13 +2075,14 @@ export class EntityRepo {
    * 正常路径 release → hardDelete 一条龙，能留下的只有中途崩了的残留；
    * upload_session_id 非空的行是还没被认领的上传占位，绝对不能碰。
    */
-  async listStale(limit = 200): Promise<EntityRow[]> {
+  async listStale(limit = 200, afterId = 0): Promise<EntityRow[]> {
     const rows = (await this.sql`
       SELECT * FROM entities
       WHERE reference_count <= 0
         AND deleted_at IS NULL
         AND upload_session_id IS NULL
         AND updated_at < now() - interval '24 hours'
+        AND id > ${afterId}
       ORDER BY id ASC
       LIMIT ${limit}
     `) as Record<string, unknown>[];
@@ -2380,13 +2413,19 @@ export class MetadataRepo {
    * 避免 `files JOIN metadata` 的跨库 JOIN（原 listExpiredTrash 在分域部署下恒为空，
    * 回收站永不自动清理）。
    */
-  async listExpiredCollectTime(nowSeconds: number, limit = 200): Promise<number[]> {
+  async listExpiredCollectTime(
+    nowSeconds: number,
+    limit = 200,
+    afterFileId = 0,
+  ): Promise<number[]> {
     const rows = (await this.sql(
       `SELECT file_id FROM metadata
        WHERE name = $1 AND deleted_at IS NULL
          AND value ~ '^[0-9]+$' AND value::bigint <= $2::bigint
+         AND file_id > $4
+       ORDER BY file_id ASC
        LIMIT $3`,
-      [MetadataExpectedCollectTime, nowSeconds, limit],
+      [MetadataExpectedCollectTime, nowSeconds, limit, afterFileId],
     )) as Record<string, unknown>[];
     return rows.map((r) => toNum(r.file_id));
   }
