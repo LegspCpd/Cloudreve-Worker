@@ -41,25 +41,24 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
  * 本地开发默认 cloudflare；CI 的 build-frontend 工作流显式传三个值。
  */
 /**
- * OPEN-VIP：构建时选前端版本。
+ * OPEN_VIP：构建时选前端版本。
  *
- *   OPEN-VIP=1  → 我们的补丁版（cloudflare / universal），解锁完整功能。
- *   OPEN-VIP=0 或其他值 / 不设 → 官方原版（vanilla），只有开源版功能。
+ *   OPEN_VIP=1  → 我们的补丁版（cloudflare / universal），解锁完整功能。
+ *   OPEN_VIP=0 或其他值 / 不设 → 官方原版（vanilla），只有开源版功能。
  *
- * 两个名字都认：`OPEN-VIP`（GitHub Actions secrets 常见写法）与
- * `OPEN_VIP`（Cloudflare / EdgeOne 变量名常用写法）。同时设了以 OPEN-VIP 为准。
+ * 主名字是 OPEN_VIP（下划线）—— Cloudflare Workers / EdgeOne / ESA 的变量名
+ * 只认下划线，连字符在 CF 里识别不了。`OPEN-VIP` 只作为老配置的兼容别名保留，
+ * 两个都设时以 OPEN_VIP 为准。
  *
- * FRONTEND_VARIANT 是平台侧的底层选择（cloudflare / universal / vanilla），
- * 显式传了就尊重它 —— CI 的 build-frontend 三个变体就是靠它并行出包的。
- * 只有在没显式传时，OPEN-VIP 才决定用补丁版还是 vanilla。
+ * FRONTEND_VARIANT 是平台侧的底层选择（cloudflare / universal / vanilla）。
+ * 没设 OPEN_VIP 时尊重它 —— CI 的 build-frontend 三个变体就是靠它并行出包的。
  */
-const OPEN_VIP = (process.env['OPEN-VIP'] ?? process.env.OPEN_VIP ?? '').trim();
+const OPEN_VIP = (process.env.OPEN_VIP ?? process.env['OPEN-VIP'] ?? '').trim();
 const VIP_ON = OPEN_VIP === '1';
 const platformVariant = process.env.FRONTEND_VARIANT;
-// 显式 FRONTEND_VARIANT 仍优先（build-frontend.yml 靠它并行出三包）。
-// 但 OPEN-VIP 明确设了值时，它才是用户意图，覆盖平台默认：
-//   OPEN-VIP=0（或任何非 1 的值）→ vanilla，哪怕平台想用 cloudflare/universal；
-//   OPEN-VIP=1 → 补丁版，平台是 EO（universal）就用 universal，否则 cloudflare。
+// OPEN_VIP 明确设了值时它才是用户意图，覆盖平台默认：
+//   OPEN_VIP=0（或任何非 1 的值）→ vanilla，哪怕平台想用 cloudflare/universal；
+//   OPEN_VIP=1 → 补丁版，平台是 EO（universal）就用 universal，否则 cloudflare。
 const explicitVip = OPEN_VIP !== '';
 const VARIANT = explicitVip
   ? VIP_ON
@@ -179,7 +178,7 @@ if (process.argv.includes('--asset-name')) {
 
 // 实际获取前端时打印选中版本，构建日志一眼看出用的是哪套（--asset-name 在上面已退出，不受影响）。
 console.log(
-  `  前端版本：${VARIANT}${platformVariant ? '（FRONTEND_VARIANT 显式指定）' : `（OPEN-VIP=${OPEN_VIP || '未设置'}）`}` +
+  `  前端版本：${VARIANT}${platformVariant ? '（FRONTEND_VARIANT 显式指定）' : `（OPEN_VIP=${OPEN_VIP || '未设置'}）`}` +
     ` → ${VARIANT === 'vanilla' ? '官方原版，无补丁' : '补丁版，完整功能'}`,
 );
 

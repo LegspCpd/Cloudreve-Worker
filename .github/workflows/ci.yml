@@ -55,9 +55,8 @@ jobs:
     name: Build Check
     runs-on: ubuntu-latest
     env:
-      # OPEN-VIP=1 用补丁版前端（解锁完整功能）；0/其他/不设用官方原版。
+      # OPEN_VIP=1 用补丁版前端（解锁完整功能）；0/其他/不设用官方原版。
       # 同时读 secrets 与 vars，任一处设了 1 都算开启。
-      OPEN-VIP: ${{ secrets['OPEN-VIP'] || vars['OPEN-VIP'] }}
       OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
     steps:
       - uses: actions/checkout@v4
@@ -75,7 +74,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: frontend
-          key: frontend-${{ hashFiles('scripts/fetch-frontend.mjs', 'frontend-patches/**') }}-${{ (env['OPEN-VIP'] == '1' || env.OPEN_VIP == '1') && 'vip' || 'official' }}
+          key: frontend-${{ hashFiles('scripts/fetch-frontend.mjs', 'frontend-patches/**') }}-${{ env.OPEN_VIP == '1' && 'vip' || 'official' }}
 
       - name: 安装依赖
         run: npm install
@@ -178,9 +177,8 @@ jobs:
     needs: build-check
     if: github.event_name != 'pull_request'
     env:
-      # OPEN-VIP=1 用补丁版前端（解锁完整功能）；0/其他/不设用官方原版。
+      # OPEN_VIP=1 用补丁版前端（解锁完整功能）；0/其他/不设用官方原版。
       # 同时读 secrets 与 vars，任一处设了 1 都算开启。
-      OPEN-VIP: ${{ secrets['OPEN-VIP'] || vars['OPEN-VIP'] }}
       OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -208,7 +206,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: frontend
-          key: frontend-${{ hashFiles('scripts/fetch-frontend.mjs', 'frontend-patches/**') }}-${{ (env['OPEN-VIP'] == '1' || env.OPEN_VIP == '1') && 'vip' || 'official' }}
+          key: frontend-${{ hashFiles('scripts/fetch-frontend.mjs', 'frontend-patches/**') }}-${{ env.OPEN_VIP == '1' && 'vip' || 'official' }}
 
       - name: 安装依赖
         run: npm install
@@ -257,9 +255,8 @@ jobs:
     name: EdgeOne Build Check
     runs-on: ubuntu-latest
     env:
-      # OPEN-VIP=1 用补丁版前端（解锁完整功能）；0/其他/不设用官方原版。
+      # OPEN_VIP=1 用补丁版前端（解锁完整功能）；0/其他/不设用官方原版。
       # 同时读 secrets 与 vars，任一处设了 1 都算开启。
-      OPEN-VIP: ${{ secrets['OPEN-VIP'] || vars['OPEN-VIP'] }}
       OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
     steps:
       - uses: actions/checkout@v4
@@ -273,7 +270,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: frontend
-          key: frontend-${{ hashFiles('scripts/fetch-frontend.mjs', 'frontend-patches/**') }}-${{ (env['OPEN-VIP'] == '1' || env.OPEN_VIP == '1') && 'vip' || 'official' }}
+          key: frontend-${{ hashFiles('scripts/fetch-frontend.mjs', 'frontend-patches/**') }}-${{ env.OPEN_VIP == '1' && 'vip' || 'official' }}
 
       - name: 安装依赖
         run: npm install
@@ -304,9 +301,8 @@ jobs:
     needs: [build-check, edgeone-build]
     if: github.event_name != 'pull_request'
     env:
-      # OPEN-VIP=1 用补丁版前端（解锁完整功能）；0/其他/不设用官方原版。
+      # OPEN_VIP=1 用补丁版前端（解锁完整功能）；0/其他/不设用官方原版。
       # 同时读 secrets 与 vars，任一处设了 1 都算开启。
-      OPEN-VIP: ${{ secrets['OPEN-VIP'] || vars['OPEN-VIP'] }}
       OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
       # 两种凭据二选一：API Token（控制台签发）或腾讯云 AK/SK。
       # 官方 CLI 只吃 Token，所以两条路都走 scripts/deploy-edgeone.mjs（内部用官方 SDK）。
