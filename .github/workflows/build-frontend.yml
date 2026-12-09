@@ -119,9 +119,11 @@ jobs:
           cp -r frontend "_pack/_frontend-src/${ASSET%.tar.gz}"
           tar -czf "$ASSET" -C _pack _frontend-src
           # 先把清单读进变量：grep -q 遇到匹配就关管道，tar 会 SIGPIPE，
-          # 在 pipefail 下整个步骤会假失败。
+          # 在 pipefail 下整个步骤会假失败。下面的 grep 用 here-string 直接吃
+          # 变量（不再经过管道），`printf|grep -q` 在包很大时同样会触发这个
+          # 竞态 —— 2026-12-10 universal 构建就是这么假死的。
           LIST=$(tar -tzf "$ASSET")
-          printf '%s\n' "$LIST" | grep -q "^_frontend-src/${ASSET%.tar.gz}/index.html$" || {
+          grep -qx "_frontend-src/${ASSET%.tar.gz}/index.html" <<<"$LIST" || {
             echo "Unexpected bundle layout: $ASSET"; exit 1;
           }
           # 只允许一个版本目录。之前包里被反复追加过 cloudflare/universal/
