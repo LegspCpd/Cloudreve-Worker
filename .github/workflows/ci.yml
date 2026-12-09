@@ -80,6 +80,12 @@ jobs:
     env:
       # Frontend variant selector. Read from secrets or vars.
       OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
+      # EO 云函数产物内联了 dist/index.html，而 index.html 因前端 variant
+      # （cloudflare / vanilla 的自愈脚本、占位符填充）而不同。这里**钉死
+      # cloudflare**：检查必须与提交产物用同一把尺子，否则 PR/环境变量差异
+      # 会让 --check 报「产物已过期」假失败（2026-12-10 PR #6 踩过）。
+      # 不缓存 frontend：Release 下载 30 秒，换来「每次都是同一份产物」。
+      FRONTEND_VARIANT: cloudflare
     steps:
       - uses: actions/checkout@v7
 
@@ -87,16 +93,6 @@ jobs:
         with:
           node-version: '24.24.0'
           cache: npm
-
-      # 缓存官方前端产物：键里带上 fetch-frontend.mjs（内含固定的上游
-      # COMMIT）与 frontend-patches/ 的内容哈希 —— 前端内容只因这两者变化，
-      # 所以命中即可直接复用，省掉 Release 包下载或整段源码构建。
-      # build 与 deploy 两个 job 共用同一键，后者复用前者刚存好的。
-      - name: 缓存前端产物
-        uses: actions/cache@v6
-        with:
-          path: frontend
-          key: frontend-${{ hashFiles('scripts/fetch-frontend.mjs', 'frontend-patches/**') }}-${{ env.OPEN_VIP == '1' && 'b' || 'a' }}
 
       - name: 安装依赖
         run: npm install
