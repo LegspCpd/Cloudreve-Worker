@@ -49,6 +49,19 @@ const BINARY_RE = /\.(png|jpe?g|gif|webp|ico|woff2?|ttf|otf|zip|gz|tar|pdf|mp4|w
 /** 明确允许保留的运维文档（部署必需、不含生产数据）。 */
 const ALLOWED_DOCS = new Set(['docs/key-rotation.md']);
 
+/**
+ * 真实部署的域名与账号。
+ *
+ * ⚠️ 不写明文：本仓库是 public，把生产域名写进检查脚本本身就是二次泄露
+ * （grep 一下就能拿到）。这里用 base64 存两段，运行时解码再拼成正则。
+ * GitHub 仓库路径 `LegspCpd/Cloudreve-Worker` 是公开信息，不在此列。
+ */
+const host = (b64) => Buffer.from(b64, 'base64').toString('utf8');
+const PROD_HOST_RE = new RegExp(
+  `${host('bGVnc3BjcGQ=')}\\.(top|asia)|${host('bWFyY2g3dGg=')}\\.work`,
+  'i',
+);
+
 // ---- 1) 文件名层面：报告 / 日志 / 工作区记忆 / 审计快照 -------------------
 {
   const badPathPatterns = [
@@ -78,8 +91,6 @@ const ALLOWED_DOCS = new Set(['docs/key-rotation.md']);
 
 // ---- 3) 文本内容层面：生产域名 / 连接串 / 私钥 ---------------------------
 {
-  /** 真实部署的域名与账号（仓库名 LegspCpd/Cloudreve-Worker 是公开信息，不在此列）。 */
-  const prodHostRe = /legspcpd\.(top|asia)|march7th\.work/i;
   /** 真实 Neon 连接串：主机名里带随机段，不是文档里的 ep-test 示例。 */
   const connRe = /postgres(?:ql)?:\/\/[^\s'"`]*@ep-(?!test)[a-z0-9-]{8,}/i;
   const privateKeyRe = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
@@ -101,7 +112,7 @@ const ALLOWED_DOCS = new Set(['docs/key-rotation.md']);
     } catch {
       continue;
     }
-    if (prodHostRe.test(text)) offenders.push(`${f}: 生产域名`);
+    if (PROD_HOST_RE.test(text)) offenders.push(`${f}: 生产域名`);
     if (connRe.test(text)) offenders.push(`${f}: 真实数据库连接串`);
     if (privateKeyRe.test(text)) offenders.push(`${f}: 私钥`);
   }
@@ -147,7 +158,6 @@ const ALLOWED_DOCS = new Set(['docs/key-rotation.md']);
 
 // ---- 6) 源码里不得硬编码生产域名 ----------------------------------------
 {
-  const codeRe = /legspcpd\.(top|asia)|march7th\.work/i;
   const offenders = [];
   for (const f of files) {
     if (f === SELF) continue;
@@ -159,7 +169,7 @@ const ALLOWED_DOCS = new Set(['docs/key-rotation.md']);
     } catch {
       continue;
     }
-    if (codeRe.test(text)) offenders.push(f);
+    if (PROD_HOST_RE.test(text)) offenders.push(f);
   }
   check('源码/脚本里没有硬编码生产域名', offenders.length === 0, offenders.join(', '));
 }
