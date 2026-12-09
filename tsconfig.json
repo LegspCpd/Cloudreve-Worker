@@ -1,9 +1,9 @@
 {
   "compilerOptions": {
-    "target": "es2022",
+    "target": "es2024",
     "module": "es2022",
     "moduleResolution": "bundler",
-    "lib": ["es2022", "webworker"],
+    "lib": ["es2024", "webworker"],
     "types": ["@cloudflare/workers-types"],
     "strict": true,
     "noImplicitAny": true,

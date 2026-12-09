@@ -61,5 +61,32 @@ export function applySiteIcons(html: string, icons: SiteIconSettings): string {
     `$1${medium}$2`,
   );
 
+  // 图标常常挂在对象存储/图床域名上（与站点不同源）。标签页 favicon 和首屏
+  // 遮罩的 logo 都是**首屏最关键路径**上的资源，浏览器要等解析到它们才开始
+  // DNS → TCP → TLS，一次冷握手在国内到海外节点上就是 200~400ms。这里把
+  // 外域 origin 提前 preconnect，握手与应用脚本解析并行。
+  //
+  // 不带 crossorigin：<link rel=icon> 与 CSS background-image 都是 no-cors
+  // 请求，带 crossorigin 的 preconnect 连接池键不匹配，等于白连。
+  const preconnect = preconnectTags([icons.small, icons.medium, icons.large]);
+  if (preconnect && !out.includes('rel="preconnect"')) {
+    out = out.replace('</head>', `  ${preconnect}\n  </head>`);
+  }
+
   return out;
+}
+
+/** 同源/相对路径跳过，外域最多取两个（再多就是噪音）。 */
+function preconnectTags(urls: string[]): string {
+  const origins: string[] = [];
+  for (const u of urls) {
+    if (!u || !/^https?:\/\//i.test(u)) continue;
+    try {
+      const origin = new URL(u).origin;
+      if (!origins.includes(origin) && origins.length < 2) origins.push(origin);
+    } catch {
+      /* 非法 URL 忽略 */
+    }
+  }
+  return origins.map((o) => `<link rel="preconnect" href="${attrEscape(o)}">`).join('');
 }

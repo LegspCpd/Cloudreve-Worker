@@ -24,6 +24,7 @@ import { ensureDomainShards } from '../db/domainBootstrap';
 import { warmPolicyCache } from './policyCache';
 import { FileSystemService } from './fs';
 import { syncNodeTasks } from './nodeTasks';
+import { runDailyBackup } from './backup';
 import { BOOTSTRAP_FLAG } from '../db/provision';
 
 /** EdgeOne HTTP cron 的节流窗口：这个端点是公开的，别让它被当 DoS 放大器。 */
@@ -119,5 +120,14 @@ export async function runCronTasks(env: Env): Promise<void> {
     }
   } catch (e) {
     console.error('entity collect failed', describeError(e));
+  }
+
+  // 6. 每日数据库快照 → R2（配置与账号表）。没绑 R2 就整体跳过；
+  //    不在备份时段内也直接 return，所以每小时都调到这里是零成本的。
+  //    失败只记日志：备份是安全网，不能让它挡住别的定时任务。
+  try {
+    await runDailyBackup(env);
+  } catch (e) {
+    console.error('daily backup failed', describeError(e));
   }
 }

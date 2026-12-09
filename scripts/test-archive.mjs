@@ -15,7 +15,8 @@
  * 跑法：`npm run test:archive`
  */
 import { build } from 'esbuild';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import {
   closeSync,
@@ -32,7 +33,29 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SEVEN_ZIP = 'C:/Program Files/7-Zip/7z.exe';
+/**
+ * 找 7-Zip 的可执行文件。Windows 装在 Program Files，Linux/CI 通常在 PATH
+ * （p7zip-full 的 7z / 7za）。找不到就返回 null —— 调用方打印 SKIP 并退 0，
+ * 让只跑逻辑测试的流水线（Node 矩阵）不会因为缺二进制就整片红。
+ */
+function find7z() {
+  const candidates =
+    process.platform === 'win32'
+      ? ['C:/Program Files/7-Zip/7z.exe', 'C:/Program Files (x86)/7-Zip/7z.exe', 'C:/Program Files/7-Zip/7za.exe']
+      : ['/usr/bin/7z', '/usr/bin/7za', '/usr/bin/7zz', '/usr/local/bin/7z', '/opt/homebrew/bin/7z'];
+  for (const c of candidates) if (existsSync(c)) return c;
+  for (const bin of ['7z', '7za', '7zz']) {
+    const r = spawnSync(process.platform === 'win32' ? 'where' : 'which', [bin], { encoding: 'utf8' });
+    if (r.status === 0 && r.stdout.trim()) return r.stdout.trim().split(/\r?\n/)[0].trim();
+  }
+  return null;
+}
+
+const SEVEN_ZIP = find7z();
+if (!SEVEN_ZIP) {
+  console.log('SKIP: 未找到 7z（Windows 装 7-Zip，Linux 装 p7zip-full）');
+  process.exit(0);
+}
 const FIXTURES = path.join(ROOT, 'scripts', 'fixtures', 'rar');
 const outDir = path.join(ROOT, 'node_modules', '.cache', 'archivetest');
 mkdirSync(outDir, { recursive: true });

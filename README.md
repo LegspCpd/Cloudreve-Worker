@@ -129,6 +129,9 @@ Cloudreve v4 的后端，用 TypeScript 照着重写，跑在 Cloudflare Workers
 
 ## 本地开发
 
+Node.js 22.12 起就能跑（`engines` 下限），推荐 24 LTS（`.node-version` 钉的是 24.24.0）。
+22 / 24 / 26 三个大版本都在 CI 里跑全量测试（`Node Matrix` 工作流），不强制升级。
+
 ```bash
 npm install                      # 装依赖
 cp .dev.vars.example .dev.vars   # 填 DATABASE_URL
@@ -137,7 +140,7 @@ npm run dev                      # 本地起服务
 npm run deploy                   # 部署
 ```
 
-其他脚本：`db:migrate` 建表、`db:sync` 主备同步、`kv:setup` 配 KV、`kv:purge` 清缓存重填、`smoke` 冒烟测试、`test:node` 从节点端到端测试、`test:share-og` 分享社交预览测试。
+其他脚本：`db:migrate` 建表、`kv:setup` 配 KV、`kv:prepare` 回填 KV ID、`kv:purge` 清缓存重填、`smoke` 冒烟测试、`test:node` 从节点端到端测试、`test:share-og` 分享社交预览测试。
 
 ## AI 辅助开发声明
 

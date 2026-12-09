@@ -6,19 +6,17 @@
   "description": "Cloudreve v4 backend reimplemented for Cloudflare Workers (KV + Neon + R2/OneDrive)",
   "type": "module",
   "engines": {
-    "node": ">=22.12"
+    "node": ">=22.12.0"
   },
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "node scripts/deploy.mjs",
     "deploy:edgeone": "node scripts/deploy-edgeone.mjs",
-    "build": "node scripts/fetch-frontend.mjs && wrangler deploy --dry-run --outdir=dist",
+    "build": "node scripts/check-node.mjs && node scripts/prepare-kv.mjs && node scripts/fetch-frontend.mjs && wrangler deploy --dry-run --outdir=dist",
     "typecheck": "tsc --noEmit",
     "db:migrate": "node scripts/migrate.mjs",
     "db:rotate-key": "node scripts/rotate-master-key.mjs",
     "db:seed": "node scripts/seed.mjs",
-    "db:sync": "node scripts/db-sync.mjs",
-    "db:sync:verify": "node scripts/db-sync.mjs --verify-only",
     "kv:setup": "node scripts/setup-kv.mjs",
     "kv:purge": "node scripts/kv-purge-refill.mjs",
     "kv:purge:dry": "node scripts/kv-purge-refill.mjs --dry",
@@ -27,10 +25,7 @@
     "test:db-failover": "node scripts/test-db-failover.mjs",
     "test:user-cache": "node scripts/test-user-cache.mjs",
     "test:cache-purge": "node scripts/test-cache-purge.mjs",
-    "test:copy:setup": "node scripts/test-copy-fixture.mjs",
-    "test:copy": "node scripts/test-copy-roundtrip.mjs",
-    "test:db-schema": "node scripts/test-db-schema-sync.mjs",
-    "test:multidb": "node scripts/test-kv-router.mjs && node scripts/test-db-failover.mjs && node scripts/test-user-cache.mjs && node scripts/test-cache-purge.mjs && node scripts/test-db-schema-sync.mjs && node scripts/test-copy-fixture.mjs && node scripts/test-copy-roundtrip.mjs",
+    "test:multidb": "node scripts/test-kv-router.mjs && node scripts/test-db-failover.mjs && node scripts/test-user-cache.mjs && node scripts/test-cache-purge.mjs",
     "test:node": "node scripts/test-node-relay.mjs && node scripts/test-node-tasks.mjs && node scripts/test-node-pool.mjs",
     "node:agent": "node agent/cloudreve-node-agent.mjs",
     "test:node-tasks": "node scripts/test-node-tasks.mjs",
@@ -63,7 +58,10 @@
     "test:edge-pro": "node scripts/test-edge-pro.mjs",
     "test:advanced-search": "node scripts/test-advanced-search.mjs",
     "test:video-cover": "node scripts/test-video-cover.mjs",
-    "test:neon-adapter": "node scripts/test-neon-1x-adapter.mjs"
+    "test:neon-adapter": "node scripts/test-neon-1x-adapter.mjs",
+    "kv:prepare": "node scripts/prepare-kv.mjs",
+    "check:node": "node scripts/check-node.mjs",
+    "test:backup": "node scripts/test-backup.mjs"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.2.2",

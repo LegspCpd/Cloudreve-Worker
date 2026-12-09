@@ -126,7 +126,7 @@ async function findAssetReleaseTag(slug, asset, limit = 10) {
  * patchIndexHtml / writeHeaders / 自愈脚本 / 占位符填充规则。
  * 纯获取逻辑（下载重试、OPEN_VIP 开关、日志）不影响产物，别动它。
  */
-const BUILD_RECIPE = 2;
+const BUILD_RECIPE = 4;
 
 function patchFingerprint(variant = VARIANT) {
   const dir = path.join(ROOT, 'frontend-patches');
@@ -329,12 +329,15 @@ function patchIndexHtml({ platformExtras = true } = {}) {
     finalHtml = finalHtml.replace('</head>', `  ${tag}\n  </head>`);
   }
 
-  // 首屏遮罩里的 logo 是 CSS 背景图，只有等样式生效才开始下载 —— 预加载一下
-  // 能让「白屏 → logo 出现」这一步提前，感知上快很多。
-  const logoTag = '<link rel="preload" as="image" href="/static/img/logo192.png">';
-  if (!finalHtml.includes(logoTag)) {
-    finalHtml = finalHtml.replace('</head>', `  ${logoTag}\n  </head>`);
-  }
+  // 首屏遮罩的 logo 不做 preload。原来这里注入了一条 `as="image"` 的预加载，
+  // 想让它比 CSS 背景图早一点开始下载，但 Chrome 判定「preload 后在 load 事件
+  // 几秒内没有被使用」—— CSS background-image 不算使用 —— 于是每次打开页面
+  // 控制台都有一条 preload 警告。收益只有几十毫秒，噪音是确定的，去掉。
+  // 顺带清掉旧产物里可能烘焙过的同一条（改 HTML 的规则换了，老包不一定重生成）。
+  finalHtml = finalHtml.replace(
+    /\s*<link rel="preload" as="image" href="\/static\/img\/logo192\.png">/,
+    '',
+  );
 
   // 站点图标运行时同步：服务端 applySiteIcons 只覆盖走 Worker 的路由（CF 的 /、
   // EO 的函数路由）。CF 的 /home 等前端路由、EO 的 / 都由静态层直接吐 index.html，
@@ -350,6 +353,23 @@ function patchIndexHtml({ platformExtras = true } = {}) {
     );
   } else {
     finalHtml = finalHtml.replace('</head>', `  ${iconsTag}\n  </head>`);
+  }
+
+  // 语言包预取：i18next 初始化在入口 JS 执行之后，application.json（中文 45KB）
+  // 的请求要再付一个往返 —— 这是首屏串行链上最后一环。这里在读 HTML 时就按
+  // 「上次用的语言」prefetch，让请求与 1.5MB 入口包并行；i18next 真正请求时
+  // 直接命中 HTTP 缓存（locales 带 ETag，同 URL 共享）。
+  //
+  // 只预取首屏两个 namespace。dashboard 已经被 i18n 补丁挪到空闲时加载，
+  // 这里多预取一份就是白下 108KB。
+  const prefetchTag = `<script>${LOCALE_PREFETCH_SCRIPT}</script>`;
+  if (/<script>\s*\/\* __edge_locale_prefetch \*\/[\s\S]*?<\/script>/.test(finalHtml)) {
+    finalHtml = finalHtml.replace(
+      /<script>\s*\/\* __edge_locale_prefetch \*\/[\s\S]*?<\/script>/,
+      prefetchTag,
+    );
+  } else {
+    finalHtml = finalHtml.replace('</head>', `  ${prefetchTag}\n  </head>`);
   }
 
   // 自定义页脚代码运行时注入（设置键 siteScript）。见 SITE_SCRIPT_SYNC_SCRIPT。
@@ -535,6 +555,36 @@ const SITE_SCRIPT_SYNC_SCRIPT = `/* __edge_site_script */
  * （CF /home 等前端路由、EO 的全部页面）拿到的是构建期默认图标。这段脚本让所有
  * 路由、所有平台渲染一致。ES5、零依赖，跑在入口 module 之前。
  */
+/**
+ * 语言包预取脚本（内联进 index.html）。
+ *
+ * 与 i18n.ts 里的语言列表保持一致：13 种，映射规则也和 i18next 的
+ * browser-languagedetector 对齐（先看 localStorage 的 i18nextLng，再退到
+ * navigator.languages / navigator.language）。
+ *
+ * 只用 `rel=prefetch`（最低优先级）：它不会和入口 JS 抢带宽，抢在 i18next
+ * 前完成就赚一个往返，没抢到也不亏 —— 同 URL 的 HTTP 缓存是共享的。
+ */
+const LOCALE_PREFETCH_SCRIPT = `/* __edge_locale_prefetch */
+(function () {
+  var BASE = { ar: 'ar-AR', de: 'de-DE', en: 'en-US', es: 'es-ES', fr: 'fr-FR',
+               it: 'it-IT', ja: 'ja-JP', ko: 'ko-KR', pl: 'pl-PL', pt: 'pt-BR', ru: 'ru-RU' };
+  var lng = '';
+  try { lng = localStorage.getItem('i18nextLng') || ''; } catch (e) {}
+  if (!lng) lng = (navigator.languages && navigator.languages[0]) || navigator.language || 'en-US';
+  lng = String(lng).toLowerCase();
+  var pick;
+  if (lng.indexOf('zh') === 0) pick = /tw|hk|hant/.test(lng) ? 'zh-TW' : 'zh-CN';
+  else pick = BASE[lng.split('-')[0]] || 'en-US';
+  var ns = ['common', 'application'];
+  for (var i = 0; i < ns.length; i++) {
+    var l = document.createElement('link');
+    l.rel = 'prefetch';
+    l.href = '/locales/' + pick + '/' + ns[i] + '.json';
+    document.head.appendChild(l);
+  }
+})();`;
+
 const SITE_ICONS_SYNC_SCRIPT = `/* __edge_site_icons */
 (function () {
   var KEY = 'edge:siteIcons';

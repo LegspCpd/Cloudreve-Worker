@@ -185,35 +185,66 @@ if (bindingsNeedingWork.length === 0) {
   console.log('  已把 KV ID 回填进 wrangler.toml。');
 }
 
-console.log('▶ 2/6 检查 R2 bucket…');
+console.log('▶ 2/6 检查 R2（可选，默认不绑）…');
 {
-  const list = run(NPX, npxArgs(['r2', 'bucket', 'list']));
-  let exists = false;
-  if (list.code === 0) {
-    const arr = extractJsonArray(list.stdout);
-    exists = Array.isArray(arr) && arr.some((b) => b?.name === R2_BUCKET);
-  }
-  if (exists) {
-    console.log(`  ${R2_BUCKET} 已存在。`);
-  } else {
-    const created = run(NPX, npxArgs(['r2', 'bucket', 'create', R2_BUCKET]));
-    if (created.code !== 0 && !/already exists|10041/i.test(created.all)) {
-      // R2 是可选绑定（2026-11 需求：不强制 R2，用户可绑任意 S3 兼容存储）。
-      // 创建失败（套餐/权限/区域不支持）不该挡部署：把绑定从 wrangler.toml
-      // 摘掉继续发布，代价只是头像功能不可用 + 预置策略需要手填 AK/SK。
-      console.error(`  ⚠ 创建 R2 bucket 失败（exit ${created.code}），改用无 R2 绑定部署。`);
-      console.error(`    详情：${created.all.trim().split('\n').filter((l) => l.trim()).slice(-2).join(' | ')}`);
-      const toml = readFileSync(TOML_PATH, 'utf8');
+  // R2 只是内置的对象存储后端之一，**不是必选项**：免费账号经常没开 R2、
+  // 也没绑支付方式，硬绑会让部署卡在「创建 bucket」那一步，或者给站点留下
+  // 一个删不掉的默认存储。存储完全可以走任意 S3 兼容端点（COS/OBS/MinIO…）。
+  //
+  //   R2_BIND=1 → 确保 bucket 存在并绑上
+  //   R2_BIND=0 → 确保把绑定摘掉（想彻底不要 R2 时用）
+  //   未设置    → 跟随 wrangler.toml 现状：有绑定就确保 bucket，没有就跳过
+  const mode = (process.env.R2_BIND ?? '').trim();
+  let toml = readFileSync(TOML_PATH, 'utf8');
+  const hasBinding = /^\[\[r2_buckets\]\]/m.test(toml);
+  const shouldBind = mode === '1' ? true : mode === '0' ? false : hasBinding;
+
+  if (!shouldBind) {
+    if (hasBinding) {
       const stripped = toml.replace(/\n\[\[r2_buckets\]\][^\[]*(?=\n\[|$)/g, '\n');
-      if (stripped === toml) {
-        console.error('  ✘ 未能从 wrangler.toml 移除 [[r2_buckets]]，终止部署。');
-        process.exit(created.code);
+      if (stripped !== toml) {
+        writeFileSync(TOML_PATH, stripped);
+        console.log('  已移除 [[r2_buckets]]，本次部署不含 R2。');
+      } else {
+        console.log('  ⚠ 未能移除 [[r2_buckets]]，请手动检查 wrangler.toml。');
       }
-      writeFileSync(TOML_PATH, stripped);
-      console.log('  已从 wrangler.toml 移除 [[r2_buckets]]，本次部署不含 R2。');
-      console.log('  存储请在管理后台配 S3 兼容策略（COS/OBS/MinIO 均可）；头像功能不可用。');
     } else {
-      console.log(`  ${R2_BUCKET} 就绪。`);
+      console.log('  未绑定 R2（可选功能；不绑也能跑，存储用任意 S3 兼容端点）。');
+      console.log('  想启用内置 R2：部署时加 R2_BIND=1，或把 wrangler.toml 里的');
+      console.log('  [[r2_buckets]] 取消注释。');
+    }
+  } else {
+    const list = run(NPX, npxArgs(['r2', 'bucket', 'list']));
+    let exists = false;
+    if (list.code === 0) {
+      const arr = extractJsonArray(list.stdout);
+      exists = Array.isArray(arr) && arr.some((b) => b?.name === R2_BUCKET);
+    }
+    if (exists) {
+      console.log(`  ${R2_BUCKET} 已存在。`);
+    } else {
+      const created = run(NPX, npxArgs(['r2', 'bucket', 'create', R2_BUCKET]));
+      if (created.code !== 0 && !/already exists|10041/i.test(created.all)) {
+        // 创建失败不挡部署：摘掉绑定继续发，代价只是内置 R2 不可用
+        // （头像功能受影响，存储请走 S3 兼容策略）。
+        console.error(`  ⚠ 创建 R2 bucket 失败（exit ${created.code}），改用无 R2 绑定部署。`);
+        console.error(`    详情：${created.all.trim().split('\n').filter((l) => l.trim()).slice(-2).join(' | ')}`);
+        const stripped = toml.replace(/\n\[\[r2_buckets\]\][^\[]*(?=\n\[|$)/g, '\n');
+        if (stripped !== toml) {
+          writeFileSync(TOML_PATH, stripped);
+          console.log('  已移除 [[r2_buckets]]，本次部署不含 R2。');
+        }
+        console.log('  存储请在管理后台配 S3 兼容策略（COS/OBS/MinIO 均可）。');
+      } else {
+        console.log(`  ${R2_BUCKET} 就绪。`);
+      }
+    }
+    if (!hasBinding) {
+      const t = readFileSync(TOML_PATH, 'utf8');
+      if (!/^\[\[r2_buckets\]\]/m.test(t)) {
+        writeFileSync(TOML_PATH, `${t.trimEnd()}\n\n[[r2_buckets]]\nbinding = "R2"\nbucket_name = "${R2_BUCKET}"\n`);
+        console.log('  已把 R2 绑定写进 wrangler.toml。');
+      }
     }
   }
 }

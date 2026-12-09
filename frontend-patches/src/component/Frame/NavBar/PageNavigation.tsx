@@ -51,6 +51,14 @@ import SideNavItem from "./SideNavItem.tsx";
 
 export interface NavigationItem {
   label: string;
+  /**
+   * 直接显示的文字，优先于 label。
+   *
+   * 两类项必须用它，否则会被当成 i18n key 丢进 `t()`：
+   * - 商店：语言包里没有 navbar.shop，缺键时 i18next 会打 missingKey 警告；
+   * - 后台自定义导航：那是用户自己起的名字，本来就不该翻译。
+   */
+  labelText?: string;
   icon?: ((props: SvgIconProps) => JSX.Element)[] | (typeof SvgIcon)[];
   iconifyName?: string;
   path: string;
@@ -67,9 +75,9 @@ NavigationItems = [
 ];
 
 // 商店入口（edge 自建 Pro 功能）：shop_nav_enabled 打开时显示。
-// label 用纯文本（语言包没有 navbar.shop 键，缺键时 i18n 会原样显示 key）。
+// 显示文字由 PageNavigation 按当前语言填到 labelText，不走 i18next。
 const ShopNavigationItem: NavigationItem = {
-  label: "商店",
+  label: "navbar.shop",
   icon: [PaymentFilled, Payment],
   path: "/shop",
 };
@@ -98,6 +106,8 @@ export const SideNavItemComponent = ({ item }: { item: NavigationItem }) => {
   const location = useLocation();
   const theme = useTheme();
   const [proOpen, setProOpen] = useState(false);
+  // labelText 优先。交给 t() 的只有真正的 i18n key。
+  const labelText = item.labelText ?? t(item.label);
   const active = useMemo(() => {
     return location.pathname == item.path || location.pathname.startsWith(item.path + "/");
   }, [location.pathname, item.path]);
@@ -112,7 +122,7 @@ export const SideNavItemComponent = ({ item }: { item: NavigationItem }) => {
         label={
           item.pro ? (
             <Box sx={{ display: "flex", alignItems: "center" }}>
-              {t(item.label)}
+              {labelText}
               <ProChip
                 sx={{
                   height: "16px",
@@ -124,7 +134,7 @@ export const SideNavItemComponent = ({ item }: { item: NavigationItem }) => {
               />
             </Box>
           ) : (
-            t(item.label)
+            labelText
           )
         }
         active={active}
@@ -263,6 +273,7 @@ export const AdminPageNavigation = memo(() => {
 });
 
 const PageNavigation = () => {
+  const { i18n } = useTranslation("application");
   const shopNavEnabled = useAppSelector((state) => state.siteConfig.basic.config.shop_nav_enabled);
   const appPromotionEnabled = useAppSelector((state) => state.siteConfig.basic.config.app_promotion);
   const user = SessionManager.currentLoginOrNull();
@@ -277,6 +288,14 @@ const PageNavigation = () => {
   }, [user?.user?.group?.permission, appPromotionEnabled]);
   const isLogin = !!user;
   const customNavItems = useAppSelector((state) => state.siteConfig.basic.config.custom_nav_items);
+  // 商店的显示文字跟当前语言走。语言包里没有 navbar.shop，所以才写在这里。
+  const shopNavigationItem = useMemo<NavigationItem>(
+    () => ({
+      ...ShopNavigationItem,
+      labelText: (i18n.language ?? "").toLowerCase().startsWith("zh") ? "商店" : "Shop",
+    }),
+    [i18n.language],
+  );
 
   return (
     <>
@@ -287,7 +306,7 @@ const PageNavigation = () => {
               <SideNavItemComponent key={item.label} item={item} />
             ))}
             {connectEnabled && <SideNavItemComponent item={ConnectNavigationItem} />}
-            {shopNavEnabled && <SideNavItemComponent item={ShopNavigationItem} />}
+            {shopNavEnabled && <SideNavItemComponent item={shopNavigationItem} />}
             <SideNavItemComponent item={TaskNavigationItem} />
             {remoteDownloadEnabled && <SideNavItemComponent item={RemoteDownloadNavigationItem} />}
           </>
@@ -300,6 +319,7 @@ const PageNavigation = () => {
               key={item.name}
               item={{
                 label: item.name,
+                labelText: item.name,
                 iconifyName: item.icon,
                 path: item.url,
               }}
