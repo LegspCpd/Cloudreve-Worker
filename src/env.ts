@@ -103,6 +103,11 @@ export interface Env {
   /** 可选的 R2 公共域名，配置后 R2 直链不带签名 */
   R2_PUBLIC_BASE?: string;
   /**
+   * 每日数据库快照的触发小时（UTC，0-23），默认 18（北京凌晨 2 点）。
+   * 只在 R2 绑定时生效，见 `services/backup.ts`。
+   */
+  BACKUP_HOUR?: string;
+  /**
    * 兜底管理员（两者都配了才生效）：保证这个邮箱存在、密码一致、属于
    * 管理员组。用于找回管理员权限 —— 手机部署没有本机 CLI，没处跑
    * 原版的 `cloudreve --reset-admin-password`。见 `services/envAdmin.ts`。

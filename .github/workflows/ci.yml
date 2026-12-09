@@ -7,14 +7,14 @@
 # 这次发出来之后，同指纹的后续构建都能秒级命中。
 #
 # 可选 Secrets / Variables：
-#   DATABASE_URL      主库连接串（deploy-check 用）
-#   DATABASE_URL_2..5 备库连接串（可选；配了就会在部署前做一次全量同步）
+#   DATABASE_URL      主库连接串（deploy.mjs 写进 Worker 运行时 secret）
 #   KV_COUNT          要创建的 KV namespace 个数，1–5，默认 1
+#   R2_BIND           填 1 启用内置 R2（默认不绑，见 wrangler.toml）
 #   DB_FAILOVER       填 1 打开主库故障切换（慎用，见 README）
 #
-# 本地另有需要真实 PostgreSQL 的测试（不进 CI）：
-#   npm run test:copy:setup && npm run test:copy    # COPY 全量同步真机往返
-#   npm run test:multidb                            # 上面全部 + 路由测试
+# 主备同步与「迁移检查」已移除：仓库 Secret 里的 DATABASE_URL 指向的库与生产
+# 不是同一个，对着一份空库做全量同步/结构校验没有任何意义。每日备份改成
+# Worker 自己的 cron 写 R2 快照（见 src/services/backup.ts，R2 未绑则跳过）。
 # ---------------------------------------------------------------------------
 name: Build & Deploy
 
@@ -135,6 +135,11 @@ jobs:
       - name: Neon 1.x 调用形态回归
         run: npm run test:neon-adapter
 
+      # 每日快照只在 R2 绑定时生效；这里验证「非备份时段不跑 / 同一天不重复 /
+      # 表缺失不中断」这几条分支，避免每小时 cron 白跑或重复写。
+      - name: 每日备份行为回归
+        run: npm run test:backup
+
       # 数据库语义回归：用 PGlite（编译成 WASM 的真 Postgres）跑一遍
       # migrations/*.sql 与那批 JSONB 单语句写路径（mergeSettings /
       # applyGroupPack / tryDeductCredit / createFoldersIfAbsent 等）。
@@ -228,30 +233,6 @@ jobs:
               echo '未配置凭据，本次只是构建校验，线上 Worker 没有更新。'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
-
-      # 全量同步放在部署**之前**：备库先对齐到主库当前状态，
-      # 再把新代码发布出去，避免出现「新代码 + 旧数据」的窗口。
-      # 备库**结构性失败**（连不上 / 建不出表 / 缺表）会让这一步变红 ——
-      # 那意味着这个备库根本没被用上，静默通过会让它永远是空库。
-      # 只有数据搬运的偶发错误不阻断部署（备库是安全网）。
-      - name: 检查是否配置了备库
-        id: backups
-        run: |
-          if [ -n "$DATABASE_URL" ] && [ -n "$DATABASE_URL_2" ]; then
-            echo "ok=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ok=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::未配置备库（DATABASE_URL_2..），跳过全量同步"
-            {
-              echo '## 备库同步已跳过'
-              echo ''
-              echo '没有配置 `DATABASE_URL_2`（或更高），本次未做全量同步。'
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - name: 主库 → 备库全量同步（自动为备库建表）
-        if: steps.creds.outputs.ok == 'true' && steps.backups.outputs.ok == 'true'
-        run: npm run db:sync
 
       - name: 真实部署（自动复用/创建 KV、R2）
         if: steps.creds.outputs.ok == 'true'

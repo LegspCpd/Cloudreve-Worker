@@ -3,7 +3,7 @@
   "installCommand": "npm install",
   "buildCommand": "node scripts/build-edgeone.mjs",
   "outputDirectory": "dist",
-  "nodeVersion": "22.16.0",
+  "nodeVersion": "24.18.0",
   "headers": [
     {
       "source": "/index.html",
