@@ -73,6 +73,7 @@ Workers & Pages → Create → 选你 fork 的仓库，只填两格：
 | `FRONTEND_URL` | 否 | 前端单独部署到别处时才填，填了反代优先于内置资源 |
 | `CORS_ALLOW_ORIGINS` | 否 | 允许跨域的源，逗号分隔，比如 `https://a.com,https://b.com`。前后端同源不用配 |
 | `R2_PUBLIC_BASE` | 否 | R2 的公共域名，配了生成的直链不带签名 |
+| `OPEN_VIP` | 否 | Frontend bundle variant: `1` = extended build, unset / other = stock build. Must be a build-time variable (Workers Builds env var / repo Actions secrets or vars). |
 | `KV_COUNT` | 否 | 建几个 KV namespace，1–5，默认 1。⚠️ 见下面那条 |
 | `DATABASE_URL_2` … `_5` | 否 | 备库，按顺序。全部自动从主库整库同步（只读）；除最后一个外都可作为 `DB_FAILOVER` 的切换目标，最后一个只做备份 |
 | `AUDIT_DB` / `METADATA_DB` | 否 | 可选：把审计日志 / 文件元数据单独写一个库（拆列表热路径）。不占备库槽位，普通部署不用配 |

@@ -94,6 +94,7 @@ Cloudreve v4 的后端，用 TypeScript 照着重写，跑在 Cloudflare Workers
 | `FRONTEND_URL` | 否 | 前端单独部署到别处才填，反代优先 |
 | `CORS_ALLOW_ORIGINS` | 否 | 允许跨域的源，逗号分隔；同源不用配 |
 | `R2_PUBLIC_BASE` | 否 | R2 公共域名，配了直链不带签名 |
+| `OPEN_VIP` | 否 | Frontend bundle variant. `1` = extended build; unset / other = stock build. Build-time variable (Workers Builds / repo Actions secrets & vars), not a runtime one. |
 | `KV_COUNT` | 否 | KV namespace 数量，1–5，默认 1 |
 | `DATABASE_URL_2` … `_5` | 否 | 备库，按顺序。全部自动从主库整库同步；除最后一个外都可作为 `DB_FAILOVER` 的切换目标 |
 | `AUDIT_DB` / `METADATA_DB` | 否 | 可选：审计日志 / 文件元数据单独写一个库（拆热路径），不占上面的备库槽位 |
