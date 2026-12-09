@@ -141,10 +141,13 @@ Workers 没有 TCP/UDP socket，BT 的 peer 协议在运行时层面跑不了。
 | 键 | 必填 | 默认 | 说明 |
 |---|---|---|---|
 | `torrent_gateway_enabled` | 是 | `0` | 置 `1` 开启 |
-| `torrent_gateway_username` | 是 | 空 | Seedr 账号邮箱 |
-| `torrent_gateway_password` | 是 | 空 | Seedr 密码（basic 认证） |
-| `torrent_gateway_provider` | 否 | `seedr` | 网关类型，目前仅 seedr |
+| `torrent_gateway_provider` | 否 | `seedr` | 网关类型：`seedr` / `torbox` / `offcloud`（全部免费注册、不用绑卡） |
+| `torrent_gateway_username` | seedr | 空 | Seedr 账号邮箱 |
+| `torrent_gateway_password` | seedr | 空 | Seedr 密码（basic 认证），免费档 2GB |
+| `torrent_gateway_api_key` | torbox / offcloud | 空 | 对应网关的 API Key（TorBox 在 Settings → API；OffCloud 在账户设置页）。key 型网关只填这一个 |
 | `torrent_gateway_max_file_size` | 否 | `524288000` | 单文件上限（字节）。免费档 Workers 50 子请求/请求，500MB 是安全量级；付费档可调到 2GB |
+
+各家免费档差异：Seedr 2GB 空间、速度中等；TorBox 免费档每天限量、速度较慢但稳定；OffCloud 免费注册，种子转存可能提示 `not_available`（免费档不含该能力，报错会带原因）。挑一个用就行，任务与配额逻辑完全一致。
 
 任务进度由 cron 推进：CF 每 2 分钟一条专用触发器，EdgeOne 靠 HTTP cron（约 10 分钟一轮）。文件按 25MB 分片写入，Worker 内存里最多同时一个分片。
 

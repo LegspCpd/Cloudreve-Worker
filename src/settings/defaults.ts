@@ -227,6 +227,8 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   torrent_gateway_provider: 'seedr',
   torrent_gateway_username: '',
   torrent_gateway_password: '',
+  // key 型网关（torbox / offcloud）的凭据；seedr 用账号密码，不用这个
+  torrent_gateway_api_key: '',
   // 单文件大小上限（字节）。免费档 Workers 单请求 50 个子请求，R2 驱动默认
   // 25MB 分片 → 500MB ≈ 20 片，是免费档能跑满的量级；付费档（1000 子请求）
   // 可以调到 2GB。

@@ -20,7 +20,7 @@ import { getSql } from '../db';
 import { loadSettings } from '../settings/provider';
 import { describeError } from '../lib/errors';
 import { AppContext } from './context';
-import { isGatewayConfigured, newSeedrGateway, type GatewayFile, type TorrentGateway } from './torrentGateway';
+import { gatewayFromSettings, isGatewayConfigured, type GatewayFile, type TorrentGateway } from './torrentGateway';
 import { WorkflowService } from './workflow';
 import { FileSystemService } from './fs';
 import { URI } from './uri';
@@ -116,10 +116,7 @@ async function syncTorrentTasksInner(env: Env): Promise<{ checked: number; updat
       }
       if (!state?.gateway_job || !state.phase) continue;
 
-      const gateway: TorrentGateway = newSeedrGateway(
-        settings.get('torrent_gateway_username', '').trim(),
-        settings.get('torrent_gateway_password', '').trim(),
-      );
+      const gateway: TorrentGateway = gatewayFromSettings(ctx);
 
       const changed = await advanceTorrentTask(ctx, gateway, row.id, state);
       let touched = changed;
@@ -254,10 +251,7 @@ export async function cancelTorrentTask(ctx: AppContext, privateState: string): 
     return;
   }
   if (!state?.gateway_job) return;
-  const gateway = newSeedrGateway(
-    ctx.settings.get('torrent_gateway_username', '').trim(),
-    ctx.settings.get('torrent_gateway_password', '').trim(),
-  );
+  const gateway = gatewayFromSettings(ctx);
   await gateway.cancel(state.gateway_job).catch(() => undefined);
 }
 

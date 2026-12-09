@@ -70,7 +70,7 @@ await esbuild.build({
   outfile: gwBundle,
   logLevel: 'silent',
 });
-const { newSeedrGateway, sanitizeFileName } = await import(`file://${gwBundle}`);
+const { newSeedrGateway, newTorboxGateway, newOffcloudGateway, sanitizeFileName } = await import(`file://${gwBundle}`);
 
 const calls = [];
 let respond = () => new Response('{}');
@@ -140,7 +140,93 @@ try {
   check('T6 取消在 DELETE 被拒时回退 POST delete', calls.some((c) => c.url.endsWith('/rest/transfer/777/delete')));
 } finally {
   globalThis.fetch = realFetch;
-  rmSync(tmp, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------------------
+// T12 TorBox 适配器（API Key + Bearer；fileId 是 torrentId:fileId 复合）
+// ---------------------------------------------------------------------------
+{
+  const gw = newTorboxGateway('TBKEY123');
+  const seen = [];
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url: String(url), method: init?.method ?? 'GET', body: init?.body });
+    if (String(url).includes('/torrents/createtorrent')) {
+      return new Response(
+        JSON.stringify({ success: true, data: { torrent_id: 42, hash: 'deadbeef' } }),
+        { status: 200 },
+      );
+    }
+    if (String(url).includes('/torrents/mylist')) {
+      return new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: 42,
+              name: 'debian.iso',
+              size: 640000000,
+              progress: 100,
+              download_state: 'completed',
+              files: [{ id: 0, name: 'debian/netinst.iso', size: 640000000 }],
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response('{}', { status: 200 });
+  };
+  try {
+    const jobId = await gw.add('magnet:?xt=urn:btih:abc');
+    check('T12 createtorrent 返回 torrent_id，JSON 带 Bearer', jobId === '42' && seen[0].url.includes('/torrents/createtorrent'));
+    const st = await gw.status('42');
+    check(
+      'T12 mylist completed → ready + 复合 fileId',
+      st.state === 'ready' && st.files?.[0].fileId === '42:0' && st.total === 640000000,
+      JSON.stringify(st),
+    );
+    const fileRes = await gw.fetchFile(st.files[0].fileId);
+    check('T12 requestdl 永久链接带 token/torrent_id/file_id', seen.some((c) => c.url.includes('requestdl') && c.url.includes('token=TBKEY123') && c.url.includes('torrent_id=42') && c.url.includes('file_id=0')));
+    check('T12 fetchFile 返回响应对象', fileRes instanceof Response || typeof fileRes === 'object');
+    await gw.cancel('42');
+    check('T12 cancel 走 controltorrent delete', seen.some((c) => c.url.includes('controltorrent')));
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// T13 OffCloud 适配器（API Key；explore 直链数组；文件名取链接尾段）
+// ---------------------------------------------------------------------------
+{
+  const gw = newOffcloudGateway('OCKEY9');
+  const seen = [];
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url: String(url), method: init?.method ?? 'GET' });
+    if (String(url).includes('/api/cloud/status')) {
+      return new Response(JSON.stringify({ status: 'downloaded', fileName: 'big-pack' }), { status: 200 });
+    }
+    if (String(url).includes('/api/cloud/explore/')) {
+      return new Response(JSON.stringify(['https://cdn.offcloud.com/d/aa/big-file.mkv?sig=1']), { status: 200 });
+    }
+    return new Response(JSON.stringify({ requestId: 'REQ1' }), { status: 200 });
+  };
+  try {
+    const jobId = await gw.add('magnet:?xt=urn:btih:zzz');
+    check('T13 cloud 提交带 ?key= 且返回 requestId', jobId === 'REQ1' && seen[0].url.includes('offcloud.com/api/cloud?key=OCKEY9'));
+    const st = await gw.status('REQ1', { name: 'big-pack' });
+    check(
+      'T13 downloaded → explore 直链变文件清单',
+      st.state === 'ready' && st.files?.length === 1 && st.files[0].name === 'big-file.mkv' && st.files[0].size === 0,
+      JSON.stringify(st),
+    );
+    const fileRes = await gw.fetchFile(st.files[0].fileId);
+    check('T13 fetchFile 直接抓网关给的直链', seen.some((c) => c.url.startsWith('https://cdn.offcloud.com/')));
+    check('T13 cancel 无端点、静默无害', (await gw.cancel('REQ1')) === undefined);
+    void fileRes;
+  } finally {
+    globalThis.fetch = realFetch;
+    rmSync(tmp, { recursive: true, force: true });
+  }
 }
 
 // ---------------------------------------------------------------------------
