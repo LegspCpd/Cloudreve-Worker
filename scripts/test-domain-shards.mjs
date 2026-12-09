@@ -41,7 +41,7 @@ const { auditDomainUrl, metadataDomainUrl, resolveDomainHandle, noteDomainFailur
 const PRIMARY = 'postgres://u:p@ep-primary.neon.tech/db';
 const DB2 = 'postgres://u:p@ep-db2.neon.tech/db';
 const DB3 = 'postgres://u:p@ep-db3.neon.tech/db';
-const env = (urls) => ({ DATABASE_URL: urls[0], DATABASE_URL_2: urls[1] ?? '', DATABASE_URL_3: urls[2] ?? '' });
+const env = (urls) => ({ DATABASE_URL: urls[0], AUDIT_DB: urls[1] ?? '', METADATA_DB: urls[2] ?? '' });
 
 console.log('── 分域库解析 ──');
 
@@ -61,8 +61,8 @@ console.log('── 分域库解析 ──');
   assert.equal(metadataDomainUrl(e), DB3);
   const audit = resolveDomainHandle(e, 'audit');
   const meta = resolveDomainHandle(e, 'metadata');
-  assert.equal(audit.index, 1, '审计域 = DATABASE_URL_2');
-  assert.equal(meta.index, 2, '元数据域 = DATABASE_URL_3');
+  assert.equal(audit.index, 1, '审计域 = AUDIT_DB');
+  assert.equal(meta.index, 2, '元数据域 = METADATA_DB');
   assert.notEqual(audit.sql, meta.sql, '两个域是不同的客户端');
   assert.notEqual(audit.sql, getSql(e), '域客户端不等于主库客户端');
 }

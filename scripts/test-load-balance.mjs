@@ -19,9 +19,11 @@ await build({
   entryPoints: [new URL('../src/storage/loadBalance.ts', import.meta.url).pathname.slice(1)],
   bundle: true,
   format: 'esm',
-  platform: 'neutral',
+  // neutral 下 esbuild 不认 node 内置模块，而依赖链里的 postgres.js 会
+  // import stream/os/fs —— 本地跑测试要 platform=node，并把 node: 留给运行时。
+  platform: 'node',
   outfile,
-  external: ['cloudflare:*'],
+  external: ['cloudflare:*', 'node:*'],
   loader: { '.sql': 'text' },
   logLevel: 'silent',
 });
@@ -64,9 +66,9 @@ const ctx = (rows) => ({
     .then(() => ok(false, 'expand: 空配置应报错'))
     .catch((e) => ok(e.message.includes('没有配置任何存储策略'), 'expand: 空配置报明确错误'));
 
-  // slave 3 不存在；slave 4 是 local（无驱动）→ 只剩 1、2，按 id 排序
+  // slave 3 不存在；slave 4 是不支持的类型（无驱动）→ 只剩 1、2，按 id 排序
   const lbPolicy = mkPolicy(9, 'load_balance', { slave_policy_ids: [2, 3, 1, 4, 2, 0, -1] });
-  const rows = [S3(1), S3(2), mkPolicy(4, 'local')];
+  const rows = [S3(1), S3(2), mkPolicy(4, 'unsupported_type')];
   const expanded = await lb.expandLoadBalance(ctx(rows), lbPolicy);
   ok(
     JSON.stringify(expanded.map((p) => p.id)) === '[1,2]',
@@ -75,7 +77,7 @@ const ctx = (rows) => ({
 
   const allGone = mkPolicy(9, 'load_balance', { slave_policy_ids: [4] });
   await lb
-    .expandLoadBalance(ctx([mkPolicy(4, 'local')]), allGone)
+    .expandLoadBalance(ctx([mkPolicy(4, 'unsupported_type')]), allGone)
     .then(() => ok(false, 'expand: 全不可用应报错'))
     .catch((e) => ok(e.message.includes('均不可用'), 'expand: 全不可用报明确错误'));
 }
@@ -149,7 +151,7 @@ const ctx = (rows) => ({
 
 // ---- validateLoadBalanceSettings ----
 {
-  const repo = ctx([S3(1), mkPolicy(4, 'local'), mkPolicy(5, 'load_balance')]).policies;
+  const repo = ctx([S3(1), mkPolicy(4, 'unsupported_type'), mkPolicy(5, 'load_balance')]).policies;
   const expectFail = async (settings, kw) => {
     try {
       await lb.validateLoadBalanceSettings(repo, settings);
