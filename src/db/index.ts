@@ -1,3 +1,4 @@
+/// <reference types="node" />
 /**
  * PostgreSQL 访问层（多驱动）。
  *

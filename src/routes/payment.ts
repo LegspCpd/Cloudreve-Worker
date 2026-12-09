@@ -142,7 +142,8 @@ const CALLBACK_BODY_LIMIT = 64 * 1024;
 
 async function collectParams(c: import('hono').Context): Promise<Record<string, string>> {
   const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(c.req.query())) out[k] = v;
+  // Hono 5 的 query() 值可能是 undefined（重复参数等），跳过而不是写进 Record<string,string>
+  for (const [k, v] of Object.entries(c.req.query())) if (v !== undefined) out[k] = v;
   const ct = c.req.header('Content-Type') ?? '';
   if (ct.includes('application/x-www-form-urlencoded')) {
     const text = await readBodyLimited(c.req.raw, CALLBACK_BODY_LIMIT);

@@ -62,7 +62,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
 
       # 缓存官方前端产物：键里带上 fetch-frontend.mjs（内含固定的上游
@@ -193,7 +193,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
 
       # 缓存官方前端产物：键里带上 fetch-frontend.mjs（内含固定的上游
@@ -260,7 +260,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
 
       - name: 缓存前端产物

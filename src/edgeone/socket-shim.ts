@@ -1,3 +1,4 @@
+/// <reference types="node" />
 /**
  * `cloudflare:sockets` 的 Node 实现（EdgeOne Node 云函数专用）。
  *

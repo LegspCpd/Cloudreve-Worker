@@ -367,24 +367,24 @@ app.use('/d/*', contentCors);
  * 例外（上游 PR #3234）：社交媒体爬虫不重定向，直接渲染带 og:* meta 的
  * 预览页，社交平台卡片能展示分享名/大小/属主。
  */
-app.get('/s/:id', (c) => {
+app.get('/s/:id', async (c) => {
   const ctx = ctxOf(c);
   const share = new ShareService(ctx, new FileSystemService(ctx));
   const query = new URL(c.req.url).searchParams;
   const target = share.shortLinkRedirect(c.req.param('id'), undefined, query);
   if (isSocialMediaBot(c.req.header('User-Agent'))) {
-    return renderSharePreview(c, ctx, c.req.param('id'), undefined, target);
+    return await renderSharePreview(c, ctx, c.req.param('id'), undefined, target);
   }
   return c.redirect(target, 302);
 });
 
-app.get('/s/:id/:password', (c) => {
+app.get('/s/:id/:password', async (c) => {
   const ctx = ctxOf(c);
   const share = new ShareService(ctx, new FileSystemService(ctx));
   const query = new URL(c.req.url).searchParams;
   const target = share.shortLinkRedirect(c.req.param('id'), c.req.param('password'), query);
   if (isSocialMediaBot(c.req.header('User-Agent'))) {
-    return renderSharePreview(c, ctx, c.req.param('id'), c.req.param('password'), target);
+    return await renderSharePreview(c, ctx, c.req.param('id'), c.req.param('password'), target);
   }
   return c.redirect(target, 302);
 });
