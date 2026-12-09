@@ -38,31 +38,48 @@ const NEEDS_PG = new Set(['archive-write-once']);
  */
 const SELF = 'test-all.mjs';
 
+/**
+ * 测试目录。`scripts/test-*.mjs` 是历史遗留（一起扫，避免一次性大搬家引入
+ * 回归），`test/*.mjs` 是新的归口目录 —— 新写的测试放这里，文件名不用加
+ * `test-` 前缀，进目录即入集合。
+ */
+const TEST_DIRS = [
+  { dir: path.join(ROOT, 'scripts'), re: /^test-(.+)\.mjs$/ },
+  { dir: path.join(ROOT, 'test'), re: /^(.+)\.mjs$/ },
+];
+
 const includePg = process.env.INCLUDE_PG === '1';
 const bail = process.argv.includes('--bail');
 const timeoutMs = Number(process.env.TEST_TIMEOUT_MS) || 180_000;
 
-const files = readdirSync(SCRIPTS)
-  .filter((f) => /^test-.*\.mjs$/.test(f))
-  .filter((f) => f !== SELF)
-  .sort();
+const entries = [];
+for (const { dir, re } of TEST_DIRS) {
+  let names;
+  try {
+    names = readdirSync(dir);
+  } catch {
+    continue; // 目录不存在就跳过
+  }
+  for (const f of names) {
+    if (f === SELF) continue; // 排除自己，否则无限递归
+    const m = f.match(re);
+    if (!m) continue;
+    entries.push({ name: m[1], file: path.join(dir, f) });
+  }
+}
+entries.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
 
-const picked = files.filter((f) => {
-  const name = f.replace(/^test-/, '').replace(/\.mjs$/, '');
-  if (NEEDS_PG.has(name) && !includePg) return false;
-  return true;
-});
-
-const skipped = files.length - picked.length;
+const picked = entries.filter(({ name }) => !(NEEDS_PG.has(name) && !includePg));
+const skipped = entries.length - picked.length;
 
 console.log(
-  `Node ${process.version} · 共 ${files.length} 个测试，跑 ${picked.length} 个` +
+  `Node ${process.version} · 共 ${entries.length} 个测试，跑 ${picked.length} 个` +
     `${skipped ? `，跳过 ${skipped} 个（需要 PG）` : ''}\n`,
 );
 
 function runOne(file) {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [path.join(SCRIPTS, file)], {
+    const child = spawn(process.execPath, [file], {
       cwd: ROOT,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -88,8 +105,7 @@ function runOne(file) {
 const failures = [];
 const started = Date.now();
 
-for (const file of picked) {
-  const name = file.replace(/^test-/, '').replace(/\.mjs$/, '');
+for (const { name, file } of picked) {
   // 先报「正在跑」，卡住时能看出是哪一个（异步 spawn 不会有输出死锁）。
   process.stdout.write(`  · ${name}…\r`);
   const t0 = Date.now();

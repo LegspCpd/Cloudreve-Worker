@@ -452,6 +452,36 @@ app.get('/d/:slug/', directShortLinkHandler);
 //      这里做一次原样反代，保证同源、Cookie 与 /api 路径都不出问题。
 // ---------------------------------------------------------------------------
 
+/**
+ * HTML 壳的缓存策略。
+ *
+ * 30 秒：连续导航（点开文件、返回列表）直接吃浏览器缓存，HTML 与首屏 JS
+ * 并行发起，省掉一次完整往返。客户端每隔 30s 会带 If-None-Match 回来验证，
+ * 内容没变只回 304 —— 站点设置（图标、标题）改动最多延迟一个窗口生效，
+ * 这在「刷新页面才看到新配置」的原版行为里是可接受的。
+ *
+ * stale-while-revalidate 让过期后先用手上的旧壳渲染、后台再验证，避免边缘
+ * 节点抖动时用户干等；s-maxage 给 CDN 层，浏览器不认它。
+ */
+const HTML_CACHE_CONTROL = 'public, max-age=30, s-maxage=30, stale-while-revalidate=290';
+
+/**
+ * HTML 内容指纹（两个 32 位滚动哈希拼接）。
+ *
+ * 不用 crypto.subtle：那是一次异步调用 + Promise 链，在每次导航的热路径上
+ * 没必要。12KB 字符串跑两遍 imul 是几十微秒，碰撞概率 2^-64，对 ETag 足够。
+ */
+function contentHash(s: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < s.length; i += 1) {
+    const cc = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ cc, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 + cc, 0x85ebca6b) >>> 0;
+  }
+  return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
+}
+
 /** 非 /api 请求的兜底：优先反代到 FRONTEND_URL，其次交给静态资源绑定。 */
 async function serveFrontend(c: Context<AppBindings>): Promise<Response> {
   const frontendUrl = c.env.FRONTEND_URL?.replace(/\/+$/, '');
@@ -467,9 +497,14 @@ async function serveFrontend(c: Context<AppBindings>): Promise<Response> {
   if (c.env.ASSETS) {
     const res = await c.env.ASSETS.fetch(c.req.raw);
     // 静态层会把 index.html 缓存成 CF-Cache-Status: HIT，部署后浏览器仍拿到
-    // 旧壳（引用已经不存在的 chunk）。`/` 与 `/index.html` 已在
-    // run_worker_first 里交给 Worker，这里把 HTML 改成 no-store，
-    // 之后每次导航都回源拿当前版本。
+    // 旧壳（引用已经不存在的 chunk）。以前这里一律 no-store：每次导航都完整
+    // 回源一次（国内到边缘一次往返 ≈0.2s），首屏的 JS 也只能等 HTML 到了才
+    // 开始下载。现在改成「内容指纹 + 短缓存」：
+    //   - ETag 是替换后的 HTML 内容哈希，站点图标/标题变了就自动换。
+    //   - max-age=30 让连续导航直接从浏览器缓存读，HTML 与 JS 并行下载。
+    //   - 30s 后带 If-None-Match 回来，内容没变只回 304（几百字节）。
+    // 部署换前端时旧 HTML 最多再用 30s；那时它引用的旧 chunk 已 404，由页面里
+    // 的 __edge_self_heal 脚本清 SW + 整页重载拿到新壳（这套兜底本来就有）。
     if (res.headers.get('content-type')?.includes('text/html')) {
       // 官方 index.html 的 favicon / 首屏 logo 是模板占位符，构建期只能填
       // 默认值。这里按站点设置运行时替换，管理后台改 PWA 图标才能生效。
@@ -479,9 +514,18 @@ async function serveFrontend(c: Context<AppBindings>): Promise<Response> {
         medium: s.get('pwa_medium_icon'),
         large: s.get('pwa_large_icon'),
       });
-      const noStore = new Response(html, res);
-      noStore.headers.set('Cache-Control', 'no-store');
-      return noStore;
+      const etag = `W/"${contentHash(html)}"`;
+      const inm = c.req.header('If-None-Match');
+      if (inm && inm.split(',').some((t) => t.trim() === etag)) {
+        return new Response(null, {
+          status: 304,
+          headers: { ETag: etag, 'Cache-Control': HTML_CACHE_CONTROL },
+        });
+      }
+      const cached = new Response(html, res);
+      cached.headers.set('Cache-Control', HTML_CACHE_CONTROL);
+      cached.headers.set('ETag', etag);
+      return cached;
     }
     return res;
   }
