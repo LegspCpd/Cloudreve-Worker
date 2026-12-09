@@ -58,11 +58,11 @@ jobs:
       # Frontend variant selector. Read from secrets or vars.
       OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: '24.24.0'
           cache: npm
 
       # 缓存官方前端产物：键里带上 fetch-frontend.mjs（内含固定的上游
@@ -70,7 +70,7 @@ jobs:
       # 所以命中即可直接复用，省掉 Release 包下载或整段源码构建。
       # build 与 deploy 两个 job 共用同一键，后者复用前者刚存好的。
       - name: 缓存前端产物
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: frontend
           key: frontend-${{ hashFiles('scripts/fetch-frontend.mjs', 'frontend-patches/**') }}-${{ env.OPEN_VIP == '1' && 'b' || 'a' }}
@@ -194,11 +194,11 @@ jobs:
       # 留空即不设置，让 setup-kv.mjs 去读仓库里的 KV_COUNT 文件。
       KV_COUNT: ${{ vars.KV_COUNT }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: '24.24.0'
           cache: npm
 
       # 缓存官方前端产物：键里带上 fetch-frontend.mjs（内含固定的上游
@@ -206,7 +206,7 @@ jobs:
       # 所以命中即可直接复用，省掉 Release 包下载或整段源码构建。
       # build 与 deploy 两个 job 共用同一键，后者复用前者刚存好的。
       - name: 缓存前端产物
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: frontend
           key: frontend-${{ hashFiles('scripts/fetch-frontend.mjs', 'frontend-patches/**') }}-${{ env.OPEN_VIP == '1' && 'b' || 'a' }}
@@ -271,15 +271,15 @@ jobs:
       # Frontend variant selector. Read from secrets or vars.
       OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: '24.24.0'
           cache: npm
 
       - name: 缓存前端产物
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: frontend
           key: frontend-${{ hashFiles('scripts/fetch-frontend.mjs', 'frontend-patches/**') }}-${{ env.OPEN_VIP == '1' && 'b' || 'a' }}
@@ -301,7 +301,7 @@ jobs:
           node -e "const c=require('./edgeone-publish/edgeone.json'); if(!c.rewrites||!c.schedules||!c.cloudFunctions) throw new Error('edgeone.json 缺平台配置'); console.log('平台配置 OK:', Object.keys(c).join(','))"
 
       - name: 上传部署产物
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: edgeone-publish
           path: edgeone-publish/
@@ -348,7 +348,7 @@ jobs:
 
       - name: 下载构建产物
         if: steps.creds.outputs.ok == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: edgeone-publish
           path: edgeone-publish

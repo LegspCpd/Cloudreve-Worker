@@ -126,7 +126,7 @@ async function findAssetReleaseTag(slug, asset, limit = 10) {
  * patchIndexHtml / writeHeaders / 自愈脚本 / 占位符填充规则。
  * 纯获取逻辑（下载重试、OPEN_VIP 开关、日志）不影响产物，别动它。
  */
-const BUILD_RECIPE = 2;
+const BUILD_RECIPE = 3;
 
 function patchFingerprint(variant = VARIANT) {
   const dir = path.join(ROOT, 'frontend-patches');
@@ -329,12 +329,15 @@ function patchIndexHtml({ platformExtras = true } = {}) {
     finalHtml = finalHtml.replace('</head>', `  ${tag}\n  </head>`);
   }
 
-  // 首屏遮罩里的 logo 是 CSS 背景图，只有等样式生效才开始下载 —— 预加载一下
-  // 能让「白屏 → logo 出现」这一步提前，感知上快很多。
-  const logoTag = '<link rel="preload" as="image" href="/static/img/logo192.png">';
-  if (!finalHtml.includes(logoTag)) {
-    finalHtml = finalHtml.replace('</head>', `  ${logoTag}\n  </head>`);
-  }
+  // 首屏遮罩的 logo 不做 preload。原来这里注入了一条 `as="image"` 的预加载，
+  // 想让它比 CSS 背景图早一点开始下载，但 Chrome 判定「preload 后在 load 事件
+  // 几秒内没有被使用」—— CSS background-image 不算使用 —— 于是每次打开页面
+  // 控制台都有一条 preload 警告。收益只有几十毫秒，噪音是确定的，去掉。
+  // 顺带清掉旧产物里可能烘焙过的同一条（改 HTML 的规则换了，老包不一定重生成）。
+  finalHtml = finalHtml.replace(
+    /\s*<link rel="preload" as="image" href="\/static\/img\/logo192\.png">/,
+    '',
+  );
 
   // 站点图标运行时同步：服务端 applySiteIcons 只覆盖走 Worker 的路由（CF 的 /、
   // EO 的函数路由）。CF 的 /home 等前端路由、EO 的 / 都由静态层直接吐 index.html，
