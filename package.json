@@ -62,7 +62,8 @@
     "test:dav-locks": "node scripts/test-dav-locks.mjs",
     "test:edge-pro": "node scripts/test-edge-pro.mjs",
     "test:advanced-search": "node scripts/test-advanced-search.mjs",
-    "test:video-cover": "node scripts/test-video-cover.mjs"
+    "test:video-cover": "node scripts/test-video-cover.mjs",
+    "test:neon-adapter": "node scripts/test-neon-1x-adapter.mjs"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.2.2",

@@ -130,6 +130,11 @@ jobs:
       - name: SQL 驱动适配层回归
         run: npm run test:sql-adapter
 
+      # neon 1.x 起模板函数只能当标签模板调用，普通调用 sql('...', params)
+      # 会抛错。这个测试拦驱动发出的 HTTP 请求，守住 sqlForUrl 里的兼容层。
+      - name: Neon 1.x 调用形态回归
+        run: npm run test:neon-adapter
+
       # 数据库语义回归：用 PGlite（编译成 WASM 的真 Postgres）跑一遍
       # migrations/*.sql 与那批 JSONB 单语句写路径（mergeSettings /
       # applyGroupPack / tryDeductCredit / createFoldersIfAbsent 等）。

@@ -192,7 +192,22 @@ export function sqlForUrl(url: string, provider?: DbProvider): Sql {
     const cached = clients.get(key);
     if (cached) return cached;
     installRetryingFetch();
-    const sql = neon(url) as unknown as Sql;
+    // ⚠️ neon 1.x 起，返回的模板函数**只能当标签模板用**（sql`...`）；
+    // 原来的普通调用 sql('SELECT ...', [params]) 会直接抛错
+    // （1.0.0 breaking change，为的是堵住字符串插值导致的注入）。
+    // 业务代码里还有 23 处那种写法，这里补一层适配：字符串首参转发到
+    // 驱动的 .query()（同样是 $1 占位 + 参数数组，参数化语义不变），
+    // 模板调用原样透传 —— transaction 收的也是模板查询，不受影响。
+    const raw = neon(url) as unknown as {
+      (strings: TemplateStringsArray, ...values: unknown[]): SqlQuery;
+      query(text: string, values?: readonly unknown[]): SqlQuery;
+      transaction<T = Record<string, unknown>>(queries: readonly SqlQuery<T>[]): Promise<T[][]>;
+    };
+    const sql = ((first: TemplateStringsArray | string, ...rest: unknown[]) => {
+      if (typeof first === 'string') return raw.query(first, rest[0] as readonly unknown[]);
+      return raw(first, ...rest);
+    }) as unknown as Sql;
+    sql.transaction = (queries) => raw.transaction(queries);
     clients.set(key, sql);
     return sql;
   }
