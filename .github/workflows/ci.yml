@@ -216,7 +216,12 @@ jobs:
             echo "ok=true" >> "$GITHUB_OUTPUT"
           else
             echo "ok=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::未配置 CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID secrets，跳过真实部署检查"
+            echo "::warning::未配置 CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID，本次不部署 —— 线上会停留在旧代码"
+            {
+              echo '## ⚠ Cloudflare 未部署'
+              echo ''
+              echo '未配置凭据，本次只是构建校验，线上 Worker 没有更新。'
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
 
       # 全量同步放在部署**之前**：备库先对齐到主库当前状态，
@@ -321,7 +326,14 @@ jobs:
             echo "::notice::用腾讯云 AK/SK 部署"
           else
             echo "ok=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::未配置 EdgeOne 凭据（EDGEONE_API_TOKEN 或 TENCENTCLOUD_SECRET_ID/KEY），跳过部署"
+            echo "::warning::未配置 EdgeOne 凭据（EDGEONE_API_TOKEN 或 TENCENTCLOUD_SECRET_ID/KEY），本次不部署 —— 线上会停留在旧产物"
+            # job 仍然 success，但写进 step summary，避免「全绿但没发布」被忽略
+            {
+              echo '## ⚠ EdgeOne 未部署'
+              echo ''
+              echo '未配置凭据，本次只是构建校验，线上产物没有更新。'
+              echo '配好 `EDGEONE_API_TOKEN`（或腾讯云 AK/SK）后重跑。'
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: 下载构建产物
