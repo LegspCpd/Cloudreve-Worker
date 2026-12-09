@@ -236,7 +236,12 @@ jobs:
             echo "ok=true" >> "$GITHUB_OUTPUT"
           else
             echo "ok=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::未配置备库（DATABASE_URL_2..），跳过全量同步"
+            echo "::warning::未配置备库（DATABASE_URL_2..），跳过全量同步"
+            {
+              echo '## 备库同步已跳过'
+              echo ''
+              echo '没有配置 `DATABASE_URL_2`（或更高），本次未做全量同步。'
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: 主库 → 备库全量同步（自动为备库建表）

@@ -53,7 +53,12 @@ jobs:
             echo "ok=true" >> "$GITHUB_OUTPUT"
           else
             echo "ok=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::未配置备库（DATABASE_URL_2..），跳过每日备份"
+            echo "::warning::未配置备库（DATABASE_URL_2..），本次没有备份"
+            {
+              echo '## ⚠ 备份已跳过'
+              echo ''
+              echo '没有配置 `DATABASE_URL_2`（或更高），本次未执行主库 → 备库同步。'
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
 
       # 这里**用 --strict**：定时备份与构建期同步的取舍不同 ——

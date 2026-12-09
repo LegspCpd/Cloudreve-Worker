@@ -367,27 +367,33 @@ app.use('/d/*', contentCors);
  * 例外（上游 PR #3234）：社交媒体爬虫不重定向，直接渲染带 og:* meta 的
  * 预览页，社交平台卡片能展示分享名/大小/属主。
  */
-app.get('/s/:id', async (c) => {
+const shareShortLinkHandler = async (c: AppRequest) => {
   const ctx = ctxOf(c);
   const share = new ShareService(ctx, new FileSystemService(ctx));
   const query = new URL(c.req.url).searchParams;
-  const target = share.shortLinkRedirect(c.req.param('id'), undefined, query);
+  const target = share.shortLinkRedirect(c.req.param('id') ?? '', undefined, query);
   if (isSocialMediaBot(c.req.header('User-Agent'))) {
-    return await renderSharePreview(c, ctx, c.req.param('id'), undefined, target);
+    return await renderSharePreview(c, ctx, c.req.param('id') ?? '', undefined, target);
   }
   return c.redirect(target, 302);
-});
+};
+// 带尾斜杠的也挂上：Hono 5 严格匹配路径，`/s/xxx/` 会漏到 SPA fallback，
+// 用户从聊天软件复制来的链接常带尾斜杠，落到首页就等于分享打不开。
+app.get('/s/:id', shareShortLinkHandler);
+app.get('/s/:id/', shareShortLinkHandler);
 
-app.get('/s/:id/:password', async (c) => {
+const shareShortLinkWithPasswordHandler = async (c: AppRequest) => {
   const ctx = ctxOf(c);
   const share = new ShareService(ctx, new FileSystemService(ctx));
   const query = new URL(c.req.url).searchParams;
-  const target = share.shortLinkRedirect(c.req.param('id'), c.req.param('password'), query);
+  const target = share.shortLinkRedirect(c.req.param('id') ?? '', c.req.param('password'), query);
   if (isSocialMediaBot(c.req.header('User-Agent'))) {
-    return await renderSharePreview(c, ctx, c.req.param('id'), c.req.param('password'), target);
+    return await renderSharePreview(c, ctx, c.req.param('id') ?? '', c.req.param('password'), target);
   }
   return c.redirect(target, 302);
-});
+};
+app.get('/s/:id/:password', shareShortLinkWithPasswordHandler);
+app.get('/s/:id/:password/', shareShortLinkWithPasswordHandler);
 
 /**
  * 文件直链。原版 `AnonymousPermLink` 会用 `c.Redirect(302, ...)` 跳到存储后端
@@ -419,7 +425,7 @@ app.get('/f/d/:id/:name', permLinkHandler);
  * 旧短链 `/d/<slug>` 兼容入口：已不再生成新短码，只为存量链接继续跳转。
  * 校验属主权限后 302 到文件直链（复用 /f/ 的全套校验），行为与上游 /f/ 一致。
  */
-app.get('/d/:slug', async (c: AppRequest) => {
+const directShortLinkHandler = async (c: AppRequest) => {
   const ctx = ctxOf(c);
   const service = new FileSystemService(ctx);
   const download = new DownloadService(ctx, service);
@@ -430,7 +436,9 @@ app.get('/d/:slug', async (c: AppRequest) => {
   } catch (e) {
     return fail(c, e, 404);
   }
-});
+};
+app.get('/d/:slug', directShortLinkHandler);
+app.get('/d/:slug/', directShortLinkHandler);
 
 // ---------------------------------------------------------------------------
 // 前端
