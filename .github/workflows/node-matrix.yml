@@ -17,11 +17,15 @@
 name: Node Matrix
 
 on:
+  # 只手动触发：这套矩阵是「想验证兼容性时跑一遍」的工具，不跟每次 push/PR
+  # 绑定 —— 三个版本 × 40 多个测试会吃掉大量 Actions 额度，而构建主线
+  # （ci.yml）自己已经跑了必要的那部分。
   workflow_dispatch:
-  # push 到分支时不必单独跑：一开 PR 就会触发 pull_request，重复跑纯烧额度。
-  pull_request:
-  push:
-    branches: [main]
+    inputs:
+      include_pg:
+        description: '连真实 PostgreSQL 的测试也跑（需要 runner 上有实例，通常不用）'
+        type: boolean
+        default: false
 
 permissions:
   contents: read

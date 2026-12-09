@@ -279,6 +279,58 @@ async function fetchWithRetry(url, attempts = 4) {
 }
 
 /**
+ * 公开反代前缀。直连 GitHub Release 在国内网络下经常 TLS 断流 / 超时 / 被
+ * 限流，而这几个站点把同一份资产原样转出来。按顺序试，谁先成功用谁。
+ *
+ * 只在**非 404** 的失败上启用：404 的含义是「这个指纹的包还没发」，换镜像
+ * 一样是 404，纯浪费几十秒构建时间。
+ *
+ * 顺序按可用性排：gh-proxy.com 对 `releases/latest/download` 的 302 支持最好，
+ * ghfast.top 次之，ghproxy.net / gh-proxy.net 作最后兜底。
+ */
+const MIRROR_PREFIXES = [
+  'https://gh-proxy.com/',
+  'https://ghfast.top/',
+  'https://ghproxy.net/',
+  'https://gh-proxy.net/',
+];
+
+/**
+ * 下载预构建包：先直连，连不上再走镜像。
+ *
+ * 返回值与 `fetchWithRetry` 一致（ok / status），好让调用方沿用原来那套
+ * 「404 → 翻更早的 release → 源码构建」的分支。
+ */
+async function fetchRelease(url, attempts = 3) {
+  const direct = await fetchWithRetry(url, attempts);
+  if (direct.ok || direct.status === 404) return direct;
+
+  const why = direct.status ? `HTTP ${direct.status}` : '网络错误';
+  for (const prefix of MIRROR_PREFIXES) {
+    const mirror = `${prefix}${url}`;
+    let hostName = prefix;
+    try {
+      hostName = new URL(mirror).host;
+    } catch {
+      /* 打日志用原前缀 */
+    }
+    console.log(`  直连失败（${why}），改用镜像 ${hostName}…`);
+    const r = await fetchWithRetry(mirror, 2);
+    if (r.ok) {
+      console.log(`  ✅ 镜像 ${hostName} 下载成功。`);
+      return r;
+    }
+    if (r.status === 404) {
+      // 镜像也说没有 → 包确实还没发布，别再逐个试别的镜像。
+      console.log(`  镜像 ${hostName} 也返回 404，判定该包尚未发布。`);
+      return r;
+    }
+  }
+  console.log('  所有镜像都没成功。');
+  return direct;
+}
+
+/**
  * 官方前端的 index.html 是个模板：{siteName} / {pwa_small_icon} /
  * var(--defaultThemeColor) 这些占位符在原版里由 Go 后端运行时填充
  * （middleware/frontend.go），静态部署拿不到这一步，浏览器会直接看到
@@ -717,13 +769,13 @@ try {
   if (slug && process.env.CLOUDREV_FE_RELEASE !== '0') {
     const url = releaseDownloadUrl(slug, RELEASE_ASSET);
     console.log(`  尝试从 Release 下载预构建包：${url}`);
-    let res = await fetchWithRetry(url);
+    let res = await fetchRelease(url);
     // latest 里没有（最新那个 release 是别的补丁指纹构建的）→ 往前翻几个
     if (!res.ok && !(process.env.FRONTEND_RELEASE_TAG || '').trim()) {
       const tag = await findAssetReleaseTag(slug, RELEASE_ASSET);
       if (tag) {
         console.log(`  最新 release 里没有这个包，改从 ${tag} 下载。`);
-        res = await fetchWithRetry(releaseDownloadUrl(slug, RELEASE_ASSET, tag), 2);
+        res = await fetchRelease(releaseDownloadUrl(slug, RELEASE_ASSET, tag), 2);
       }
     }
     if (res.ok) {

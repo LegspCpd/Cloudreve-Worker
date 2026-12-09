@@ -1,0 +1,155 @@
+# ---------------------------------------------------------------------------
+# 定时同步上游前端
+#
+# 以前前端版本是手工改 `scripts/fetch-frontend.mjs` 里的 COMMIT。结果是：
+# 上游修了 bug / 加了功能，这边一直不知道，直到有人想起来去翻。
+#
+# 现在每 3 天查一次 cloudreve/frontend 的 master：
+#   · 和 pin 一样 → 什么都不做（绝大多数情况，零成本）
+#   · 有新提交   → 改 pin → 提交（带 [skip ci]）→ 立刻触发 Build Frontend
+#
+# 为什么带 [skip ci]：只改 pin 的那次提交如果也让 ci.yml 跑，会与
+# Build Frontend 并行 —— ci 去下载「新 pin 的包」，而包正在被生成，必然 404，
+# 退回源码构建白烧 2~3 分钟。Build Frontend 跑完后自己会 dispatch ci，
+# 那时包已经在 Release 里，走的是秒级快路径。
+# ---------------------------------------------------------------------------
+name: Sync Upstream Frontend
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '只检查不提交'
+        type: boolean
+        default: false
+  schedule:
+    # 每 3 天 04:00 UTC（北京时间 12:00）。不每天跑：上游一周也就几个提交，
+    # 每天查一次纯属浪费额度，还会让线上前端版本频繁变动。
+    - cron: '0 4 */3 * *'
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream-frontend
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Check cloudreve/frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          # 取最近一次构建用的 pin 需要完整文件；1 个 commit 就够
+          fetch-depth: 1
+
+      - name: 读当前 pin
+        id: pin
+        run: |
+          CUR=$(grep -oP "const COMMIT = '\K[0-9a-f]{40}" scripts/fetch-frontend.mjs | head -1)
+          echo "current=$CUR" >> "$GITHUB_OUTPUT"
+          echo "当前 pin: $CUR"
+
+      - name: 查上游最新提交
+        id: upstream
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHA=$(curl -sSf --max-time 30 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/cloudreve/frontend/commits/master" \
+            | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{const j=JSON.parse(s);console.log(j.sha||'')}catch(e){console.log('')}})")
+          if [ -z "$SHA" ]; then
+            echo "::warning::查不到上游提交（可能是限流或网络问题），本次跳过"
+            echo "sha=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "上游最新: $SHA"
+
+      - name: 判断是否需要更新
+        id: decide
+        run: |
+          CUR="${{ steps.pin.outputs.current }}"
+          NEW="${{ steps.upstream.outputs.sha }}"
+          if [ -z "$NEW" ]; then
+            echo "update=false" >> "$GITHUB_OUTPUT"
+          elif [ "$CUR" = "$NEW" ]; then
+            echo "update=false" >> "$GITHUB_OUTPUT"
+            echo "已是最新（$CUR），无需更新"
+          else
+            echo "update=true" >> "$GITHUB_OUTPUT"
+            echo "需要更新：$CUR → $NEW"
+          fi
+
+      - name: 更新 pin 并提交
+        if: steps.decide.outputs.update == 'true' && inputs.dry_run != true
+        env:
+          OLD: ${{ steps.pin.outputs.current }}
+          NEW: ${{ steps.upstream.outputs.sha }}
+        run: |
+          node -e "
+          const fs = require('fs');
+          const p = 'scripts/fetch-frontend.mjs';
+          let s = fs.readFileSync(p, 'utf8');
+          s = s.replace(/const COMMIT = '[0-9a-f]{40}'/, \"const COMMIT = '\" + process.env.NEW + \"'\");
+          fs.writeFileSync(p, s);
+          console.log('pin 已更新');
+          "
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add scripts/fetch-frontend.mjs
+          # [skip ci]：只改 pin，真正的构建由下面 dispatch 的 Build Frontend 做，
+          # 避免 ci.yml 同时在「包还没生成」时去下载（必然 404 → 源码构建）。
+          git commit -q -m "chore: 同步上游前端 ${OLD:0:7} → ${NEW:0:7} [skip ci]"
+          git push origin main
+          echo "✅ 已提交新 pin"
+
+      - name: 触发前端构建并等待
+        if: steps.decide.outputs.update == 'true' && inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run build-frontend.yml --ref main
+          echo "已触发 Build Frontend，等待它产出三个包…"
+
+          # 拿到刚触发的那次 run（按创建时间取最新，dispatch 后立刻就查）
+          RUN=""
+          for i in $(seq 1 12); do
+            sleep 5
+            RUN=$(gh run list --workflow=build-frontend.yml --branch=main --limit 1 \
+                    --json databaseId,createdAt \
+                    -q 'sort_by(.createdAt) | reverse | .[0].databaseId' 2>/dev/null || true)
+            [ -n "$RUN" ] && break
+          done
+
+          if [ -z "$RUN" ]; then
+            echo "::warning::没拿到 Build Frontend 的 run id，直接触发 ci（可能退回源码构建）"
+            gh workflow run ci.yml --ref main
+            exit 0
+          fi
+
+          echo "run id: $RUN"
+          # 最多等 20 分钟。失败也继续：ci 有自己的源码构建兜底，不让同步卡死。
+          if gh run watch "$RUN" --exit-status --interval 20 > /dev/null 2>&1; then
+            echo "✅ 前端包已发布"
+          else
+            echo "::warning::Build Frontend 未成功，ci 会退回源码构建"
+          fi
+
+          # 包已在 Release 里，这时 ci 走的是秒级快路径。
+          gh workflow run ci.yml --ref main
+          echo "✅ 已触发 ci.yml"
+
+      - name: 结果
+        run: |
+          {
+            echo '## 上游前端同步'
+            echo ''
+            echo "- 当前 pin：\`${{ steps.pin.outputs.current }}\`"
+            echo "- 上游最新：\`${{ steps.upstream.outputs.sha }}\`"
+            echo "- 需要更新：${{ steps.decide.outputs.update }}"
+          } >> "$GITHUB_STEP_SUMMARY"

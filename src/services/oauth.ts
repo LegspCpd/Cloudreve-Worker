@@ -163,7 +163,7 @@ const AUTO_SCOPES = [
  * 所以校验要靠 `redirectURIMatches` 放宽端口。
  */
 const CLI_CLIENT_GUID = '6326d2af-2fef-4a99-94da-1ee8ef0ca53f';
-const CLI_CLIENT_SECRET = 'yoFiNgbxvSCzK2Nm92T3TNaREh4qBjq4';
+const CLI_CLIENT_SECRET = 'yoFiNgbxvSCzK2Nm92T3TNaREh4qBjq4'; // secret-scan:allow 上游公开常量，编进官方 CLI 二进制
 const CLI_CLIENT_REDIRECT = 'http://127.0.0.1/callback';
 const CLI_CLIENT_SCOPES = [
   'profile',
