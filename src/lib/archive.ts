@@ -23,6 +23,7 @@ import type { ArchiveEntry, RangeReader } from './zipread';
 import { readSevenZipDirectory } from './sevenzip';
 import { readRarDirectory } from './rar';
 import { parseTar, rangeByteSource, streamByteSource } from './tar';
+import { extractXz, MAX_XZ_EXTRACT_BYTES } from './xz';
 
 export type { ArchiveEntry } from './zipread';
 export {
@@ -66,7 +67,16 @@ export function detectArchiveFormat(name: string): ArchiveFormat {
 
 /** 能随机读条目内容（解压）的格式。 */
 export function canExtractFormat(fmt: ArchiveFormat): boolean {
-  return fmt === 'zip' || fmt === '7z' || fmt === 'tar' || fmt === 'tar.gz' || fmt === 'gz';
+  return (
+    fmt === 'zip' ||
+    fmt === '7z' ||
+    fmt === 'tar' ||
+    fmt === 'tar.gz' ||
+    fmt === 'gz' ||
+    // xz 必须整段进内存（格式不支持随机访问），但仍能解 —— 上限更严。
+    fmt === 'tar.xz' ||
+    fmt === 'xz'
+  );
 }
 
 /** 浏览 / 解压都做不到时用这个文案，明确告诉用户下一步怎么做。 */
@@ -83,7 +93,7 @@ export function unsupportedMessage(fmt: ArchiveFormat): string {
       return 'bzip2 compression is not supported on the edge runtime; download the file and extract locally';
     case 'tar.xz':
     case 'xz':
-      return 'xz compression is not supported on the edge runtime; download the file and extract locally';
+      return 'This xz file uses a filter chain (BCJ / Delta) or exceeds the in-memory limit of the edge runtime; download the file and extract locally';
     default:
       return 'Unsupported archive format';
   }
@@ -158,6 +168,39 @@ export function gunzip(stream: ReadableStream<Uint8Array>): ReadableStream<Uint8
   );
 }
 
+/**
+ * 把整段流读成字节（xz 用：格式不支持随机访问，必须整包进内存）。
+ *
+ * 上限按 `MAX_XZ_EXTRACT_BYTES` 的 4 倍卡「压缩包本身」的大小：压缩比再高也
+ * 不该把几百 MB 的归档拖进 Worker。
+ */
+async function readAllBytes(src: ArchiveSource): Promise<Uint8Array> {
+  const reader = (await src.openFull()).getReader();
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value);
+    total += value.length;
+    if (total > MAX_XZ_EXTRACT_BYTES * 4) {
+      throw new ZipError('xz archive is too large to read into memory');
+    }
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+/** 内存字节 → RangeReader（tar 解析器要随机读头）。 */
+function memoryReader(bytes: Uint8Array): RangeReader {
+  return async (start, end) => bytes.slice(start, end + 1);
+}
+
 /** 列出归档内容。`displayName` 只用于单文件 gzip 的显示名。 */
 export async function listArchive(
   fmt: ArchiveFormat,
@@ -179,6 +222,21 @@ export async function listArchive(
     }
     case 'gz':
       return [await readGzipEntry(src, opts.displayName ?? 'archive.gz')];
+    case 'tar.xz': {
+      const tarBytes = extractXz(await readAllBytes(src));
+      return parseTar(rangeByteSource(memoryReader(tarBytes), tarBytes.length));
+    }
+    case 'xz': {
+      const bytes = extractXz(await readAllBytes(src));
+      return [
+        {
+          name: stripSuffix(opts.displayName ?? 'archive.xz', '.xz'),
+          size: bytes.length,
+          isDir: false,
+          mtime: new Date(0),
+        },
+      ];
+    }
     default:
       throw new ZipError(unsupportedMessage(fmt));
   }

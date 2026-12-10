@@ -376,7 +376,7 @@ Workers Builds 会在仓库有新提交时自动重新部署。你是 fork 的�
 | 下载限速 | 代理下载**会限速**：组的 `speed_limit` 编进 `:speed` 段，由 `lib/throttle.ts` 按「每片读完睡一片的时间」压平均速率。直链（公共域名 / OneDrive 直链）不经过 Worker，绕不过去也管不到 |
 | 磁力 / BT | 不支持。Workers 没有 TCP/UDP socket，BT 协议跑不了；离线下载只认 HTTP(S) 直链 |
 | 离线下载体积 | 没配从节点时单请求上限 200MB（`MAX_WORKFLOW_BYTES`），超过报「太大」而不是排队 |
-| 解压 | zip / 7z / tar / tar.gz / gz 都能解。7z 用内置 LZMA/LZMA2 解码器，带 BCJ / Delta / PPMd 滤镜链的归档会明确报错（那种链只在压可执行文件时出现）；rar 只能浏览目录；bz2 / xz 不支持 |
+| 解压 | zip / 7z / tar / tar.gz / gz / xz / tar.xz 都能解。7z 用内置 LZMA/LZMA2 解码器，xz 复用同一个解码器（xz 必须整包进内存，上限 64 MiB）。带 BCJ / Delta / PPMd 滤镜链的归档会明确报错；rar 只能浏览目录；bz2 不支持 |
 | 媒体信息 | EXIF 只读 JPEG；音频标签 mp3 / m4a / aac / alac / **flac**；视频探测 mp4 / mov / 3gp；mkv / webm / avi 不探测 |
 | 视频封面 | 靠浏览器在上传时截帧回传，服务端没有 ffprobe |
 | 全文检索 | 配了 Tika + Meilisearch 才有正文搜索；没配就按文件名匹配。`GET /api/v4/admin/tool/ftsStatus` 看索引健康（配置是否完整 / 文档数 / 库里可索引文件数 / `empty_index` 告警） |

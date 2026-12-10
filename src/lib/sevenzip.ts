@@ -440,8 +440,24 @@ function lzmaDecode(props: LzmaProps, input: Uint8Array, outSize: number): Uint8
   return out;
 }
 
-/** LZMA2 = 带 chunk 分帧的 LZMA，允许 chunk 内混未压缩块。 */
-function lzma2Decode(props: Uint8Array, input: Uint8Array, outSize: number): Uint8Array {
+/**
+ * LZMA2 解码核心，输出缓冲按需增长。
+ *
+ * 为什么需要「未知长度」模式：7z 的 folder 大小写在文件表里，但 **xz 的
+ * block header 可以不写 uncompressed size**（`xz` 命令行与 7-Zip 生成的
+ * 归档默认都不写）。那种情况下只能边解边扩容 —— 先给 1 MiB，不够翻倍，
+ * 上限由调用方给。
+ *
+ * LzmaDecoder 用整块输出缓冲做回溯（每次 decode 传入，不持有引用），所以
+ * 扩容时把已解出的前缀复制过去就能继续工作。
+ *
+ * 返回的 `bytes` 是 **slice**（独立 buffer），不保留扩容过的多余空间。
+ */
+function lzma2DecodeDynamic(
+  props: Uint8Array,
+  input: Uint8Array,
+  maxOut: number,
+): { bytes: Uint8Array; length: number; consumed: number } {
   if (props.length < 1) throw new ZipError('Corrupt 7z LZMA2 properties');
   const d = props[0]!;
   if (d >= 225) throw new ZipError('Corrupt 7z LZMA2 properties');
@@ -451,10 +467,20 @@ function lzma2Decode(props: Uint8Array, input: Uint8Array, outSize: number): Uin
   const defPb = Math.floor(r0 / 5);
   if (defLc + defLp > 12) throw new ZipError('Unsupported 7z LZMA2 properties');
 
-  const out = new Uint8Array(outSize);
+  let out = new Uint8Array(Math.min(1 << 20, Math.max(1, maxOut)));
   let inPos = 0;
   let outPos = 0;
   let dec: LzmaDecoder | null = null;
+
+  const ensure = (need: number): void => {
+    if (need <= out.length) return;
+    if (need > maxOut) throw new ZipError('LZMA2 output exceeds the in-memory limit');
+    let cap = out.length;
+    while (cap < need) cap = Math.min(cap * 2, maxOut);
+    const next = new Uint8Array(cap);
+    next.set(out.subarray(0, outPos));
+    out = next;
+  };
 
   for (;;) {
     if (inPos >= input.length) throw new ZipError('Truncated 7z LZMA2 stream');
@@ -465,9 +491,8 @@ function lzma2Decode(props: Uint8Array, input: Uint8Array, outSize: number): Uin
       if (inPos + 2 > input.length) throw new ZipError('Truncated 7z LZMA2 stream');
       const size = ((input[inPos]! << 8) | input[inPos + 1]!) + 1;
       inPos += 2;
-      if (inPos + size > input.length || outPos + size > outSize) {
-        throw new ZipError('Corrupt 7z LZMA2 stream');
-      }
+      if (inPos + size > input.length) throw new ZipError('Corrupt 7z LZMA2 stream');
+      ensure(outPos + size);
       out.set(input.subarray(inPos, inPos + size), outPos);
       inPos += size;
       outPos += size;
@@ -495,16 +520,29 @@ function lzma2Decode(props: Uint8Array, input: Uint8Array, outSize: number): Uin
       dec = new LzmaDecoder(defLc, defLp, defPb);
     }
 
-    if (inPos + packSize > input.length || outPos + unpackSize > outSize) {
-      throw new ZipError('Corrupt 7z LZMA2 stream');
-    }
-    dec.decode(new RangeDecoder(input.subarray(inPos, inPos + packSize)), out, outPos, outPos + unpackSize);
+    if (inPos + packSize > input.length) throw new ZipError('Corrupt 7z LZMA2 stream');
+    ensure(outPos + unpackSize);
+    dec.decode(
+      new RangeDecoder(input.subarray(inPos, inPos + packSize)),
+      out,
+      outPos,
+      outPos + unpackSize,
+    );
     inPos += packSize;
     outPos += unpackSize;
   }
 
-  if (outPos !== outSize) throw new ZipError('Corrupt 7z LZMA2 stream (size mismatch)');
-  return out;
+  // consumed 是**压缩**字节数（inPos），xz 用它算下一个 block 的起点。
+  return { bytes: out.slice(0, outPos), length: outPos, consumed: inPos };
+}
+
+/** LZMA2 解码（已知输出长度）。7z 的数据流走这条。 */
+function lzma2Decode(props: Uint8Array, input: Uint8Array, outSize: number): Uint8Array {
+  const res = lzma2DecodeDynamic(props, input, outSize);
+  if (res.length !== outSize) {
+    throw new ZipError('Corrupt 7z LZMA2 stream (size mismatch)');
+  }
+  return res.bytes;
 }
 
 // ---------------------------------------------------------------------------
@@ -885,6 +923,27 @@ function decodeWithCoder(
   if (coder.id === '030101') return lzmaDecode(parseLzmaProps(coder.props), input, outSize);
   if (coder.id === '21') return lzma2Decode(coder.props, input, outSize);
   throw new ZipError(`Unsupported 7z codec ${coder.id}`);
+}
+
+/**
+ * 给 xz 容器用的 LZMA2 入口（`src/lib/xz.ts`）。
+ *
+ * xz 的 LZMA2 filter properties 只有 1 字节（字典大小码），**不含** lc/lp/pb：
+ * 那两个参数由每个 chunk 的 state reset 自带，未 reset 时用约定默认值
+ * lc=3 / lp=0 / pb=2。这里的 `93` 就是这组默认值的编码（3 + 0*9 + 2*45）。
+ *
+ * 现有 LzmaDecoder 只用整块输出缓冲做回溯，不依赖字典大小，所以字典码
+ * 只做合法性校验，不参与解码。
+ */
+export function decodeLzma2ForXz(
+  dictByte: number,
+  input: Uint8Array,
+  maxOut = MAX_7Z_EXTRACT_BYTES,
+): { bytes: Uint8Array; consumed: number } {
+  if (dictByte > 40) throw new ZipError('Corrupt xz LZMA2 filter properties');
+  // xz 的 block header 经常不写 uncompressed size，走动态扩容那条。
+  const res = lzma2DecodeDynamic(new Uint8Array([93]), input, maxOut);
+  return { bytes: res.bytes, consumed: res.consumed };
 }
 
 // ---------------------------------------------------------------------------

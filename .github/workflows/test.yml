@@ -134,6 +134,7 @@ jobs:
           npm run test:archive
           npm run test:media
           npm run test:flac
+          npm run test:xz
           npm run test:7z
           npm run test:site-icons
           npm run test:site-script

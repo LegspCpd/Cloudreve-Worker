@@ -34,6 +34,7 @@
     "test:share-og": "node scripts/test-share-og.mjs",
     "test:dav": "node scripts/test-dav-path.mjs",
     "test:flac": "node scripts/test-flac.mjs",
+    "test:xz": "node scripts/test-xz.mjs",
     "test:dav-protocol": "node scripts/test-dav-protocol.mjs",
     "test:ssrf": "node scripts/test-ssrf.mjs",
     "test:security": "node scripts/test-ssrf.mjs && node scripts/test-rate-limit.mjs && node scripts/test-dav-path.mjs && node scripts/test-dav-password.mjs && node scripts/test-sse.mjs && node scripts/test-share-og.mjs",
