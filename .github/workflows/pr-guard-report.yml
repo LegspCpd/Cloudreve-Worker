@@ -1,0 +1,62 @@
+# PR Guard Report — posts the PR guard verdict back to the pull request.
+#
+# The guard judgement (checks.yml, job "guard") runs on pull_request with a
+# read-only token and uploads the verdict as an artifact. This workflow picks
+# it up via workflow_run, which runs in the default-branch context with a write
+# token. It reads only the verdict produced by the base-branch script and never
+# executes PR code.
+#
+# Why a separate file: GitHub forbids a workflow listening to itself via
+# workflow_run ("Workflow 'Checks' cannot listen to itself"), and
+# pull_request_target is blocked on public repos by default since 2026-12-02,
+# so the two-step split is the only supported shape.
+
+name: PR Guard Report
+
+on:
+  workflow_run:
+    workflows: ['Checks']
+    types: [completed]
+
+permissions:
+  actions: read # download the upstream run's artifact
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: pr-guard-report-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  report:
+    # Report on success (all green) and failure (rules matched); skipped,
+    # cancelled and startup-failed runs have nothing to say.
+    if: >-
+      github.event.workflow_run.name == 'Checks' &&
+      (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fetch reporter script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24.24.0'
+
+      - name: Download verdict
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0 (cross-run download since v4.1)
+        with:
+          run-id: ${{ github.event.workflow_run.id }}
+          name: pr-guard-${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Post verdict to the PR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: node scripts/ci/pr-guard-report.mjs

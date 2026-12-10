@@ -7,11 +7,10 @@
 #     tests            offline unit & contract tests (no build, no deploy)
 #     structure        repo hygiene: references exist, tests registered, syntax
 #     secret-scan      worktree + full history credential scan
-#     guard            PR rules; read-only token, verdict goes to an artifact
-#     guard-report     consumes the guard artifact (workflow_run) and posts
-#                      the verdict back to the PR — needs a write token, and
-#                      pull_request_target is blocked by default on public
-#                      repos since 2026-12-02, hence the two-step split
+#     guard            PR rules; read-only token, verdict goes to an artifact;
+#                      the verdict is posted back by pr-guard-report.yml,
+#                      which needs a write token and its own workflow_run
+#                      trigger (a workflow cannot listen to itself)
 #     dep-review       CVE/license review of dependency changes in the PR
 #     codeql           semantic scan (security-and-quality)
 #   issues
@@ -37,9 +36,6 @@ on:
   pull_request:
   issues:
     types: [opened, edited, reopened]
-  workflow_run:
-    workflows: ['Checks']
-    types: [completed]
   schedule:
     # Daily 02:30 UTC. Jobs below check the calendar themselves:
     # secret-scan and codeql run on Mondays, sync-frontend every 3rd day.
@@ -74,7 +70,6 @@ concurrency:
     ${{
       github.event_name == 'pull_request' && format('checks-pr-{0}', github.event.pull_request.number) ||
       github.event_name == 'issues' && format('checks-issue-{0}', github.event.issue.number) ||
-      github.event_name == 'workflow_run' && format('checks-report-{0}', github.event.workflow_run.id) ||
       github.event_name == 'schedule' && 'checks-scheduled' ||
       format('checks-{0}', github.ref)
     }}
@@ -298,44 +293,6 @@ jobs:
           name: pr-guard-${{ github.run_id }}
           path: pr-guard-verdict/
           retention-days: 1
-
-  # -------------------------------------------------------------------------
-  # PR guard reporter (workflow_run)
-  #
-  # Runs in the default-branch context with a write token. Reads only the
-  # verdict produced by the base-branch script above; never executes PR code.
-  # -------------------------------------------------------------------------
-  guard-report:
-    name: PR guard report
-    if: >-
-      github.event_name == 'workflow_run' &&
-      (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure') &&
-      github.event.workflow_run.name == 'Checks'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Fetch reporter script
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-          sparse-checkout: scripts/ci
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: '24.24.0'
-
-      - name: Download verdict
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0 (cross-run download since v4.1)
-        with:
-          run-id: ${{ github.event.workflow_run.id }}
-          name: pr-guard-${{ github.event.workflow_run.id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Post verdict to the PR
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-        run: node scripts/ci/pr-guard-report.mjs
 
   # -------------------------------------------------------------------------
   # Issue triage (issues)
