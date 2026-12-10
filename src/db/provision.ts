@@ -51,7 +51,7 @@ import { resolveDb, type DbHandle } from './shard';
 // 都必须 bump 这里的版本号。ensureSettings 只在「flag 不存在」时跑一次，
 // 不 bump 的话老部署永远补不上新增的设置行 —— 管理端读 values.xxx 得到
 // undefined 就会在渲染阶段崩（v20 → v21 就是因为 siteURL 缺失导致整页白屏）。
-export const BOOTSTRAP_FLAG = 'bootstrap:done:v28';
+export const BOOTSTRAP_FLAG = 'bootstrap:done:v29';
 
 const MIGRATIONS: ReadonlyArray<readonly [name: string, sqlText: string]> = [
   ['0001_init.sql', m0001],
@@ -463,6 +463,13 @@ async function patchModel3DViewer(db: DbHandle): Promise<void> {
   // 应用由闭源部分播种（开源仓库的 migrator 无此步骤，已核对），边缘版按
   // 前端可用 scope 自建。guid 固定 + ON CONFLICT DO NOTHING 保证幂等；
   // secret 只在首次插入时随机生成，重复播种不会覆盖。
+  //
+  // props.auto_provisioned 是必须的：这两个客户端的回调地址写死在闭源端
+  // （桌面端是 `/callback/desktop`，也可能是 `cloudreve://` 自定义 scheme），
+  // 没法预先登记。授权时的分支是「白名单非空 → 精确匹配；否则
+  // auto_provisioned → 只校验 scheme 安全；两者都不是 → 直接拒」。
+  // 早先这里 props 是空对象，官方桌面端点「登录」就撞上
+  // `This client has no registered redirect URI`，表现为「授权页打不开」。
   const defaultClients = [
     {
       guid: 'c54e1b95-4f30-4b57-9e2a-3d9ff1b11c0e',
@@ -489,10 +496,23 @@ async function patchModel3DViewer(db: DbHandle): Promise<void> {
     await sql`
       INSERT INTO oauth_clients (guid, secret, name, homepage_url, redirect_uris, scopes, props, is_enabled)
       VALUES (${cl.guid}, ${randomString(48)}, ${cl.name}, 'https://cloudreve.org',
-              '[]'::jsonb, ${JSON.stringify(cl.scopes)}::jsonb, '{}'::jsonb, true)
+              '[]'::jsonb, ${JSON.stringify(cl.scopes)}::jsonb,
+              '{"auto_provisioned": true}'::jsonb, true)
       ON CONFLICT (guid) DO NOTHING
     `;
   }
+
+  // 存量修复（幂等）：上面那句 ON CONFLICT DO NOTHING 不会更新已有的行，
+  // 老库里这两个客户端还是 `props = {}`，授权照样被拒。这里只补「没登记过
+  // 回调、也没打过标记」的行 —— 管理员自己登记过白名单的不动。
+  await sql`
+    UPDATE oauth_clients
+       SET props = props || '{"auto_provisioned": true}'::jsonb
+     WHERE guid IN ('c54e1b95-4f30-4b57-9e2a-3d9ff1b11c0e',
+                    '8a3f9d6c-2b14-4a7e-b6c5-1e0d7f4a92b3')
+       AND props->>'auto_provisioned' IS NULL
+       AND (redirect_uris IS NULL OR jsonb_array_length(redirect_uris) = 0)
+  `;
 
   // 数据修复：存量的 http:// 头像一律升级成 https://。
   //

@@ -366,7 +366,23 @@ EdgeOne 项目必须是「直接上传」类型。绑着 Git 集成的项目，p
 
 Workers Builds 会在仓库有新提交时自动重新部署。你是 fork 的话，在 GitHub 上 Sync fork，或者到 Cloudflare 手动 Retry deployment。
 
-## 13. 排错
+## 13. 边缘版的功能边界
+
+这些不是配置问题，是平台限制或还没做。列出来免得当成故障排查。
+
+| 能力 | 现状 |
+|---|---|
+| 下载限速 | 用户组的 `speed_limit` 只在直链 URL 里留了 `:speed` 段，Workers 不在数据通路上整形 —— 配了也不会真的慢 |
+| 磁力 / BT | 不支持，离线下载只认 HTTP(S) 直链，磁力链接直接报错 |
+| 离线下载体积 | 没配从节点时单请求上限 200MB（`MAX_WORKFLOW_BYTES`），超过报「太大」而不是排队 |
+| 解压 | zip / tar / tar.gz / gz 能解；7z / rar 只能浏览目录；bz2 / xz 不支持 |
+| 媒体信息 | EXIF 只读 JPEG；音频标签 mp3 / m4a 系；视频探测 mp4 / mov / 3gp；mkv / webm / avi 不探测 |
+| 视频封面 | 靠浏览器在上传时截帧回传，服务端没有 ffprobe |
+| 全文检索 | 配了 Tika + Meilisearch 才有正文搜索；没配就按文件名匹配，索引失败只写日志 |
+
+从节点协议是子集：`GET slave/credential/:id` 和「主站当从节点」没有实现，依赖这两个 RPC 的混合部署会缺功能。
+
+## 14. 排错
 
 | 现象 | 怎么回事 |
 |---|---|
