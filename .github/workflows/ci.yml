@@ -191,6 +191,11 @@ jobs:
       - name: 存储后端回归
         run: npm run test:storage-matrix
 
+      # 桌面客户端枚举同步根时依赖的 ListResponse 契约：根 path 不带尾斜杠、
+      # parent 必须存在、空页不能把 total_items 退化成 0。
+      - name: 文件列表契约回归（桌面客户端）
+        run: npm run test:file-contract
+
       # 「还原 Pro 功能」那批：分享白名单、OAuth state 签名、WOPI 另存为文件名
       # 真跑一遍，其余挂在路由里的做接线断言。
       - name: Pro 功能还原回归

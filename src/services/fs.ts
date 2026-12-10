@@ -718,9 +718,13 @@ export class FileSystemService {
     // 官方根 URI 是 `cloudreve://my`（dbfs/navigator.go:542 的 newMyUri + NewUriFromString
     // 会去掉路径尾斜杠），**不带**尾斜杠；本实现的 URI 恒带 path '/'，故根目录要去掉尾斜
     // 杠，与官方字节级一致（严格客户端可能对 path 做字符串比较）。
-    res.path = userViewUri.isRoot
-      ? userViewUri.toString().replace(/\/+$/, '')
-      : userViewUri.toString();
+    //
+    // query 也要剥掉：`path` 是文件系统路径，搜索/分类的 `?category=image` 属于
+    // 本次请求的过滤条件，跟着 path 下发会让客户端把整串当成目录名。
+    const pathUri = userViewUri.withQuery(new URLSearchParams());
+    res.path = pathUri.isRoot
+      ? pathUri.toString().replace(/\/+$/, '')
+      : pathUri.toString();
 
     // 能力位：上游 BuildListResponse 对**每个文件和 parent** 都下发
     // navigator 能力（service/explorer/response.go:388,401），前端「新建」菜单、
@@ -1084,9 +1088,18 @@ export class FileSystemService {
       mixed_type: params.typeFilter === null || params.typeFilter === undefined,
     };
 
-    if (dir) {
-      response.parent = await this.buildFileResponse(dir, {
-        owned: viewer !== undefined && dir.owner_id === viewer.id,
+    // parent 必须**始终**有（官方 dbfs.go:206 对根目录也解析 parent）：桌面
+    // 客户端把 parent 当作同步根的元信息来源，缺了它整条 ListResponse 的
+    // 反序列化就不完整。`dir` 为空只发生在「my 根还没建」的冷启动窗口，
+    // 这里补一次 ensureRoot，别让首个同步请求撞上那个窗口。
+    const parentDir =
+      dir ??
+      (uri.fsType === FileSystemType.My && viewer
+        ? await this.ctx.files.ensureRoot(viewer.id)
+        : null);
+    if (parentDir) {
+      response.parent = await this.buildFileResponse(parentDir, {
+        owned: viewer !== undefined && parentDir.owner_id === viewer.id,
         uri,
       });
     }

@@ -1332,6 +1332,9 @@ export class FileRepo {
     }
 
     const where = conds.length > 0 ? conds.join(' AND ') : 'TRUE';
+    // 空页兜底要用「只含 where 参数」的副本：下面 add() 会往同一个数组里追加
+    // LIMIT/OFFSET 的占位符，直接复用会多出两个参数，Postgres 直接报错。
+    const whereParams = params.slice();
 
     const limitPlaceholder = add(args.pageSize);
     const offsetPlaceholder = add(Math.max(0, args.page) * args.pageSize);
@@ -1346,10 +1349,11 @@ export class FileRepo {
     //   - 内层先在**裁剪前**的完整结果集上算出 total（窗口函数在 LIMIT 之前求值）
     //   - 外层再做 ORDER BY + LIMIT/OFFSET，只把 total 透传出去
     //
-    // 语义差异仅一处：翻到**空页**时窗口函数不产出任何行，total 会退化成 0，
-    // 而原来的 COUNT 查询仍能给出真实总数。前端只拿 total 渲染分页器，
-    // 且本部署的列表都短到只有一页，该差异不可见。用一次往返换掉一次往返，
-    // 收益远大于这个边界差异。
+    // 边界：翻到**空页**时窗口函数不产出任何行，total 会退化成 0。这个差异
+    // 对网页列表无所谓，但官方**桌面客户端**是按 `total_items` 推算还有没有
+    // 下一页的（list_files_all）：offset 越过末尾拿到 total=0 时，它会把目录
+    // 判成空的并中止同步根枚举。所以这里对「空页且不是第一页」补一次 COUNT ——
+    // 只在越界那次请求多一个往返，热路径仍是单查询。
     const rows = (await this.sql(
       `SELECT * FROM (
          SELECT f.*, COUNT(*) OVER () AS _total FROM files f
@@ -1360,7 +1364,14 @@ export class FileRepo {
       params,
     )) as Record<string, unknown>[];
 
-    // 空页时 rows 为空 → total 取 0（与上面注释的边界差异一致）
+    if (rows.length === 0 && args.page > 0) {
+      const countRows = (await this.sql(
+        `SELECT COUNT(*)::int AS total FROM files f WHERE ${where}`,
+        whereParams,
+      )) as Record<string, unknown>[];
+      return { files: [], total: toNum(countRows[0]?.total) };
+    }
+
     return { files: rows.map(normalizeFile), total: toNum(rows[0]?._total) };
   }
 
