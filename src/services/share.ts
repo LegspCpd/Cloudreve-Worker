@@ -855,8 +855,11 @@ export class ShareService {
     if (share.props?.disable_download === true) {
       throw new AppError(CodeNoPermissionErr, 'Download is disabled for this share');
     }
-    // 限次分享：已经用完了就不许再转存（resolveShareSource 只判分享有效性）
-    if (share.remain_downloads !== null && share.remain_downloads <= 0) {
+    // 限次分享：**先原子预占**再复制。原来读一下 remain_downloads 判 >0、
+    // 复制完才 incrementDownloads，两个并发转存都能通过读检查、都复制成功，
+    // 限次分享等于无限次拷贝。预占失败说明超额，直接拒绝。
+    const reservedDownload = await this.ctx.shares.reserveShareDownload(share.id);
+    if (!reservedDownload) {
       throw new AppError(CodeRateLimited, 'Download limit for this share has been reached');
     }
 
@@ -934,14 +937,16 @@ export class ShareService {
         await this.ctx.files.updatePrimaryEntity(cloned.id, file!.primary_entity);
       }
 
-      // 转存计入下载量
-      // 转存扣一次下载配额（原来传 0，限次分享等于无限次拷贝）
-      await this.ctx.shares.incrementDownloads(share.id, 1);
+      // 配额已在上面原子预占（reserveShareDownload 同时 +downloads 并 -remain），
+      // 这里不能再 increment 一次，否则同一次转存被记两次。
     } catch (e) {
       if (reserved) {
         // 预占了容量但转存没完成：退还，别让用户凭空丢空间
         await this.ctx.users.addStorage(user.id, -Number(file!.size)).catch(() => {});
       }
+      // 下载配额同理：转存失败就不该扣掉分享的下载次数（否则分享者会看到
+      // 配额被「无事发生」地消耗掉）。退还是把 remain 加回去、downloads 减回来。
+      await this.ctx.shares.refundShareDownload(share.id).catch(() => undefined);
       throw e;
     }
   }

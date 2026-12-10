@@ -31,6 +31,7 @@ import { decryptAeadStream, aeadFrameOffset, aeadCipherLength, AEAD_CHUNK_SIZE }
 import {
   AppError,
   CodeFileNotFound,
+  CodeRateLimited,
   CodeEntityNotExist,
   CodeEncryptError,
   CodeGroupNotAllowed,
@@ -197,12 +198,23 @@ export class DownloadService {
       }
       const name = file.name;
 
-      // 分享下载计数。原版在 GetEntityUrls 时触发（downloads +1 / remain -1）。
-      // 去重窗口避免 HLS 逐切片换签把限次分享的配额瞬间扣光。
+      // 分享下载配额：**先原子预占再发内容**。原版在 GetEntityUrls 时触发
+      // （downloads +1 / remain -1）。去重窗口避免 HLS 逐切片换签把限次分享的
+      // 配额瞬间扣光。
+      //
+      // 必须预占而不是事后 +1：事后写法下两个并发请求都能通过「remain > 0」
+      // 的读检查、都发出内容，最后才把计数减到 0 —— 限次分享实际可被多下。
+      // 预占失败说明这次是超额的，按「已用完」拒绝，不发内容。
       if (uri.fsType === FileSystemType.Share && uri.id) {
         const shareId = this.ctx.codec.decodeShareID(uri.id);
         if (shareId !== null && shouldCountShareDownload(shareId, String(entity.id))) {
-          await this.ctx.shares.incrementDownloads(shareId);
+          const reserved = await this.ctx.shares.reserveShareDownload(shareId);
+          if (!reserved) {
+            throw new AppError(
+              CodeRateLimited,
+              'Download limit for this share has been reached',
+            );
+          }
         }
       }
 
