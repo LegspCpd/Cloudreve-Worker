@@ -80,6 +80,7 @@
     "test:shard-metadata-search": "node test/shard-metadata-search-contract.mjs",
     "test:sync-shard-skip": "node test/sync-shard-skip-contract.mjs",
     "test:directlink-trash": "node test/directlink-trash-contract.mjs",
+    "test:paths": "node test/paths-contract.mjs",
     "test:auth-epoch": "node scripts/test-auth-epoch.mjs",
     "test:security-parity": "node scripts/test-security-parity.mjs",
     "test:cache-fence": "node scripts/test-cache-fence.mjs",
