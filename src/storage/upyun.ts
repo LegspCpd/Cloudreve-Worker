@@ -228,10 +228,20 @@ export class UpyunDriver implements StorageDriver {
     session: UploadSession,
     _index: number,
     body: ReadableStream,
-    _length: number,
+    length: number,
   ): Promise<UploadedPart | null> {
     // 单次写入路径：整个文件一次 PUT（又拍云自动创建父目录）
     const buf = new Uint8Array(await new Response(body).arrayBuffer());
+    // ⚠️ 校验实际读到的字节数与调用方声明一致。
+    //
+    // 这里没有声明 content-length（又拍云按实际收到的字节存），所以上游流
+    // 提前结束不会报错 —— 会静默存下一个比声明的短的文件。与 OneDrive 那条
+    // 分片路径同一类问题：上传接口返回成功，对象却是截断的。
+    if (length > 0 && buf.length !== length) {
+      throw new Error(
+        `Upyun upload incomplete: expected ${length} bytes, read ${buf.length}`,
+      );
+    }
     await this.fetchUpyun('PUT', this.objectUrl(session.savePath), {
       body: buf,
       headers: session.mimeType ? { 'content-type': session.mimeType } : {},
@@ -252,12 +262,18 @@ export class UpyunDriver implements StorageDriver {
     }
   }
 
-  async put(file: UploadRequest, body: ReadableStream, _contentLength: number): Promise<void> {
+  async put(file: UploadRequest, body: ReadableStream, contentLength: number): Promise<void> {
     if (!file.overwrite) {
       const existing = await this.meta(file.savePath);
       if (existing) throw new Error('Object existed');
     }
     const buf = new Uint8Array(await new Response(body).arrayBuffer());
+    // 同上：声明长度与实际读到的必须一致，否则对象会被静默截断。
+    if (contentLength > 0 && buf.length !== contentLength) {
+      throw new Error(
+        `Upyun upload incomplete: expected ${contentLength} bytes, read ${buf.length}`,
+      );
+    }
     await this.fetchUpyun('PUT', this.objectUrl(file.savePath), {
       body: buf,
       headers: file.mimeType ? { 'content-type': file.mimeType } : {},
