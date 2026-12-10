@@ -1885,13 +1885,19 @@ export class FileSystemService {
         }
         notifyFsEvent(this.ctx, file, 'delete', file.name, '');
       } catch (e) {
-        errors.push(uri.toString());
+        // 记「URI + 真实原因」而不是只记 URI。原来只 push uri.toString()，
+        // 批量删除部分失败时用户看到的是「One or more operation(s) failed:
+        // cloudreve://my/a.txt」—— 完全没说为什么失败；而真正的错误（权限
+        // 不足 / 文件不存在 / 策略不允许）在单个删除时能抛出、批量时却被
+        // 整个丢掉，线上排查只能靠猜。
+        const reason = e instanceof AppError ? e.message : e instanceof Error ? e.message : String(e);
+        errors.push(`${uri.toString()}: ${reason}`);
         if (uris.length === 1) throw e;
       }
     }
 
     if (errors.length > 0) {
-      throw new AppError(40081, `One or more operation(s) failed: ${errors.join(', ')}`);
+      throw new AppError(40081, `One or more operation(s) failed: ${errors.join('; ')}`);
     }
   }
 
@@ -1922,7 +1928,18 @@ export class FileSystemService {
     // 索引服务异常（如 Meilisearch 抖动）绝不应阻断回收站逻辑，吞掉即可。
     await new SearchService(this.ctx).deleteByFileIds([file.id]).catch(() => undefined);
 
-    const retention = this.ctx.user?.group.settings?.trash_retention ?? 0;
+    // 保留期必须按**文件属主**的组取，不能按当前请求者。
+    // 管理员替别人删文件（后台/分享链接触发的清理）时，请求者是管理员，
+    // 拿他的组设置算保留期就等于「用管理员的策略决定用户文件的回收站寿命」，
+    // 通常还比用户组更宽松，结果用户的文件被留得远比预期久（或反过来被
+    // 提前清掉）。属主查不到（已删）时退回 0 = 不自动清理，宁可留着。
+    let retention = 0;
+    if (file.owner_id) {
+      const ownerGroup = await this.ctx.users.byId(file.owner_id).then((u) =>
+        u?.group_users ? this.ctx.groups.byId(u.group_users) : null,
+      );
+      retention = ownerGroup?.settings?.trash_retention ?? 0;
+    }
     if (retention > 0) {
       const collectAt = Math.floor(Date.now() / 1000) + retention;
       await this.ctx.metadata.upsert(
