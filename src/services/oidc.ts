@@ -208,8 +208,10 @@ export async function handleCallback(
       console.warn(
         `[oidc] id_token signature verification skipped (oidc_allow_unsigned_id_token=1): ${(e as Error).message}`,
       );
+      // 降级的是签名验证，不是 nonce：缺 nonce 的旧 token 仍能重放，
+      // 所以这里与 oidcVerify.ts 保持一致——nonce 必须存在且相等。
       const claims = decodeJwtPayload(tokenJson.id_token);
-      if (claims && typeof claims.nonce === 'string' &&
+      if (!claims || typeof claims.nonce !== 'string' ||
           !timingSafeEqual(claims.nonce, loginState.nonce)) {
         throw new AppError(CodeParamErr, 'OIDC nonce mismatch');
       }

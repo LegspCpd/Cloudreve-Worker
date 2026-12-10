@@ -57,6 +57,7 @@
     "test:storage-matrix": "node scripts/test-storage-matrix.mjs",
     "test:file-contract": "node scripts/test-file-contract.mjs",
     "test:security-fixes": "node test/security-fixes.mjs",
+    "test:zip-eocd": "node test/zip-eocd-contract.mjs",
     "test:auth-epoch": "node scripts/test-auth-epoch.mjs",
     "test:security-parity": "node scripts/test-security-parity.mjs",
     "test:cache-fence": "node scripts/test-cache-fence.mjs",
