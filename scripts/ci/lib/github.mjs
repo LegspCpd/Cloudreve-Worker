@@ -1,7 +1,8 @@
-// GitHub REST 的最小客户端：只做这件事，所以不引 @octokit。
+// Minimal GitHub REST client on purpose — no @octokit.
 //
-// CI 里要用的端点就十来个，多一个依赖就多一次 npm ci 的时间、多一份供应链面。
-// 重试只对 5xx 和网络错误做；403/404/422 是语义结果，重试只会烧额度。
+// CI needs about a dozen endpoints; every extra dependency costs an npm ci and
+// widens the supply chain. Retries only cover 5xx and network errors:
+// 403/404/422 are semantic results, retrying them just burns quota.
 
 import { appendFileSync, readFileSync } from 'node:fs';
 
@@ -49,7 +50,7 @@ export async function apiJson(path, { method = 'GET', body, headers = {} } = {})
       if (res.ok) return text ? JSON.parse(text) : null;
 
       const err = new HttpError(res.status, method, path, text.slice(0, 400));
-      // 4xx 是确定的结论，重试没有意义。
+      // A 4xx is a definite answer; retrying is pointless.
       if (res.status < 500) throw err;
       lastErr = err;
     } catch (e) {
@@ -60,7 +61,7 @@ export async function apiJson(path, { method = 'GET', body, headers = {} } = {})
   throw lastErr ?? new Error(`${method} ${path} failed`);
 }
 
-/** 分页拉全量（GitHub 单页上限 100）。 */
+/** Fetch all pages (GitHub caps a page at 100 items). */
 export async function apiList(path) {
   const out = [];
   const sep = path.includes('?') ? '&' : '?';
@@ -73,7 +74,7 @@ export async function apiList(path) {
   return out;
 }
 
-/** 读某个仓库某个 ref 下的文件，读不到返回 null（fork 的分支、二进制、不存在）。 */
+/** Read a file at a ref; null when missing/unreadable (fork branch, binary, absent). */
 export async function readRepoFile(fullName, ref, filePath) {
   try {
     const r = await apiJson(`/repos/${fullName}/contents/${encodeURI(filePath)}?ref=${ref}`);
@@ -85,7 +86,7 @@ export async function readRepoFile(fullName, ref, filePath) {
   }
 }
 
-/** 递归 tree：path → size（字节）。取不到就返回空 Map，调用方按「未知」处理。 */
+/** Recursive tree: path → size in bytes. Empty Map on failure — callers treat as "unknown". */
 export async function repoTree(fullName, ref) {
   const sizes = new Map();
   try {
@@ -94,13 +95,13 @@ export async function repoTree(fullName, ref) {
       if (node.type === 'blob') sizes.set(node.path, node.size ?? 0);
     }
   } catch {
-    // tree 取不到不影响主判定，只是跳过体积检查。
+    // An unavailable tree does not affect the main verdict — size checks are skipped.
   }
   return sizes;
 }
 
 // ---------------------------------------------------------------------------
-// 评论：同一条 sticky 评论复用，避免每次 push 都在 PR 里堆一层机器人发言。
+// Comments: reuse one sticky comment per marker, so pushes don't stack bot noise.
 // ---------------------------------------------------------------------------
 
 export async function stickyComment(issueNumber, marker, body) {
@@ -112,10 +113,6 @@ export async function stickyComment(issueNumber, marker, body) {
   }
   const created = await apiJson(`/repos/${repo()}/issues/${issueNumber}/comments`, { method: 'POST', body: { body } });
   return `created ${created.html_url}`;
-}
-
-export async function closeComment(issueNumber, body) {
-  return apiJson(`/repos/${repo()}/issues/${issueNumber}/comments`, { method: 'POST', body: { body } });
 }
 
 export async function addLabels(issueNumber, labels) {
@@ -132,7 +129,7 @@ export async function removeLabel(issueNumber, name) {
   }
 }
 
-/** label 不存在时 GitHub 会 422，所以先补齐。已存在则不覆盖颜色。 */
+/** GitHub 422s on unknown labels, so create first; existing colors are left alone. */
 export async function ensureLabel(name, color, description) {
   try {
     await apiJson(`/repos/${repo()}/labels/${encodeURIComponent(name)}`);
@@ -141,7 +138,7 @@ export async function ensureLabel(name, color, description) {
     try {
       await apiJson(`/repos/${repo()}/labels`, { method: 'POST', body: { name, color, description } });
     } catch (e2) {
-      // 并发创建撞车（422）不算失败。
+      // Concurrent creation racing to a 422 is fine.
       if (!(e2 instanceof HttpError) || e2.status !== 422) throw e2;
     }
   }
@@ -149,19 +146,19 @@ export async function ensureLabel(name, color, description) {
 
 export function repo() {
   const r = process.env.GITHUB_REPOSITORY;
-  if (!r) throw new Error('GITHUB_REPOSITORY 未设置');
+  if (!r) throw new Error('GITHUB_REPOSITORY is not set');
   return r;
 }
 
-/** 事件 JSON（workflow 统一把 event 写进 GITHUB_EVENT_PATH）。 */
+/** Event JSON (workflows expose it via GITHUB_EVENT_PATH). */
 export function readEvent() {
   const p = process.env.GITHUB_EVENT_PATH;
-  if (!p) throw new Error('GITHUB_EVENT_PATH 未设置');
+  if (!p) throw new Error('GITHUB_EVENT_PATH is not set');
   return JSON.parse(readFileSync(p, 'utf8'));
 }
 
 // ---------------------------------------------------------------------------
-// 输出：annotations 在 diff 里直接标红，summary 是给人看的表格。
+// Output: annotations mark the diff directly; the summary is for humans.
 // ---------------------------------------------------------------------------
 
 function esc(s) {

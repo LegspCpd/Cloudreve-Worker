@@ -1,19 +1,21 @@
 #!/usr/bin/env node
-// 仓库结构自检：不跑业务测试、不装依赖，只验证「引用的东西真实存在」。
+// Repo structure self-check: no business tests, no dependency install — it only
+// verifies that "referenced things actually exist".
 //
-// 这类错误的共同点是**在 CI 里红得很晚**：脚本名写错时，要等那一步执行到才炸；
-// workflow 引用了不存在的 action 时，报错看不懂。这里在几秒内全扫一遍。
+// These errors all fail late in CI: a typo'd script name only blows up when
+// that step executes; a workflow referencing a nonexistent action produces an
+// unreadable error. This scan catches them in seconds.
 //
-// 覆盖：
-//   1. package.json 的 scripts 引用的文件是否存在
-//   2. scripts/test-*.mjs 是否都挂到了 npm script（没挂等于永不执行）
-//   3. 所有 .mjs / .cjs 能否通过语法解析（node --check）
-//   4. workflow 里 `npm run x` / `node <path>` 是否都存在
-//   5. workflow 的 uses 是否钉了版本（第三方必须钉 40 位 SHA）
-//   6. 每个 workflow 都有 name / on / jobs / permissions / concurrency
-//   7. 文档里写的 `npm run x` 是否都存在
+// Covered:
+//   1. every `node <file>` referenced by a package.json script exists
+//   2. scripts/test-*.mjs are all wired to an npm script (unwired = never runs)
+//   3. all .mjs / .cjs files parse (node --check)
+//   4. `npm run x` / `node <path>` inside workflows exist
+//   5. workflow `uses:` are pinned (third-party actions must pin a full SHA)
+//   6. every workflow has name / on / jobs / permissions / concurrency
+//   7. commands written in the docs exist
 import { execFile } from 'node:child_process';
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { appendFileSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -36,20 +38,20 @@ const pkg = JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 const scripts = pkg.scripts ?? {};
 
 // ---------------------------------------------------------------------------
-// 1. scripts 里的 node <file> 必须存在
+// 1. node <file> referenced by scripts must exist
 // ---------------------------------------------------------------------------
 const NODE_FILE_RE = /(?:^|\s)node\s+(\.?\/?(?:scripts|test|lib)\/[^\s'"]+)/g;
 for (const [name, cmd] of Object.entries(scripts)) {
   for (const m of cmd.matchAll(NODE_FILE_RE)) {
     const file = m[1].replace(/^\.?\//, '');
-    if (!exists(file)) fail('package.json', `scripts["${name}"] 引用了不存在的 ${file}`);
+    if (!exists(file)) fail('package.json', `scripts["${name}"] references a missing file: ${file}`);
   }
 }
 
 // ---------------------------------------------------------------------------
-// 2. scripts/test-*.mjs 必须挂到 npm script
+// 2. scripts/test-*.mjs must be wired to an npm script
 // ---------------------------------------------------------------------------
-// 聚合器不该被单个 script 引用，白名单放行。
+// Aggregators are not meant to be referenced by a single script — allowlist them.
 const TEST_SCRIPT_EXEMPT = new Set(['test-all.mjs']);
 const scriptBlob = JSON.stringify(scripts);
 const testScripts = readdirSync(path.join(ROOT, 'scripts'))
@@ -57,11 +59,11 @@ const testScripts = readdirSync(path.join(ROOT, 'scripts'))
   .filter((f) => !TEST_SCRIPT_EXEMPT.has(f));
 const unregistered = testScripts.filter((f) => !scriptBlob.includes(f));
 if (unregistered.length) {
-  fail('scripts/', `测试脚本没挂到 npm script，CI 不会跑到：${unregistered.join(', ')}`);
+  fail('scripts/', `test scripts not wired to an npm script, CI never runs them: ${unregistered.join(', ')}`);
 }
 
 // ---------------------------------------------------------------------------
-// 3. 语法解析（并发 8 个，30 个文件以上串行会拖到十几秒）
+// 3. Syntax parsing (8 concurrent; serial would take ~15s for 90 files)
 // ---------------------------------------------------------------------------
 function collect(dir, out = []) {
   for (const entry of readdirSync(path.join(ROOT, dir), { withFileTypes: true })) {
@@ -95,7 +97,7 @@ await Promise.all(
 for (const e of syntaxErrors) fail('syntax', `${e.file}: ${e.err}`);
 
 // ---------------------------------------------------------------------------
-// 4–6. workflow
+// 4–6. workflows
 // ---------------------------------------------------------------------------
 const WF_DIR = path.join(ROOT, '.github/workflows');
 const wfFiles = readdirSync(WF_DIR).filter((f) => /\.ya?ml$/i.test(f));
@@ -106,17 +108,17 @@ for (const wf of wfFiles) {
   const text = readFileSync(path.join(WF_DIR, wf), 'utf8');
   const lines = text.split('\n');
 
-  // 注释里出现的命令不算引用。
+  // Commands appearing in comments are not real references.
   const live = lines.filter((l) => !l.trim().startsWith('#')).join('\n');
 
   for (const m of live.matchAll(/npm run ([a-zA-Z0-9:_-]+)/g)) {
     const name = m[1];
-    if (!(name in scripts)) fail(file, `引用了不存在的 npm script：\`${name}\``);
+    if (!(name in scripts)) fail(file, `references a nonexistent npm script: \`${name}\``);
   }
 
   for (const m of live.matchAll(/(?:^|[\s'"=])node\s+((?:\.\/)?(?:scripts|test|lib)\/[^\s'"]+)/g)) {
     const p = m[1].replace(/^\.\//, '');
-    if (!exists(p)) fail(file, `引用了不存在的文件：\`${p}\``);
+    if (!exists(p)) fail(file, `references a missing file: \`${p}\``);
   }
 
   for (const m of live.matchAll(/uses:\s*([^@\s]+)@(\S+)/g)) {
@@ -125,53 +127,53 @@ for (const wf of wfFiles) {
     const owner = target.split('/')[0].toLowerCase();
     const pinned = /^[0-9a-f]{40}$/i.test(ref);
     if (!pinned && !GITHUB_OWNERS.has(owner)) {
-      fail(file, `第三方 action 未钉 SHA：\`${target}@${ref}\`（应写 40 位 commit SHA）`);
+      fail(file, `third-party action is not pinned to a SHA: \`${target}@${ref}\` (use the 40-char commit SHA)`);
     }
     if (!pinned && GITHUB_OWNERS.has(owner) && !/^v\d+(\.\d+)*$/.test(ref)) {
-      warn(file, `用了浮动 ref：\`${target}@${ref}\`（官方 action 至少钉到 vN）`);
+      warn(file, `floating ref: \`${target}@${ref}\` (official actions should at least pin to a vN tag)`);
     }
   }
 
-  // GitHub 只认顶层键；缺一个整个文件就是废的。
-  if (!/^name:\s*\S/m.test(text)) fail(file, '缺少顶层 name');
-  if (!/^on:/m.test(text)) fail(file, '缺少顶层 on');
-  if (!/^jobs:/m.test(text)) fail(file, '缺少顶层 jobs');
-  if (!/^permissions:/m.test(text)) fail(file, '缺少顶层 permissions（不写会拿到仓库默认权限）');
-  if (!/^concurrency:/m.test(text)) warn(file, '缺少 concurrency（同一分支会并发跑，浪费额度）');
+  // GitHub only recognizes these top-level keys; missing one renders the whole
+  // file dead.
+  if (!/^name:\s*\S/m.test(text)) fail(file, 'missing top-level `name`');
+  if (!/^on:/m.test(text)) fail(file, 'missing top-level `on`');
+  if (!/^jobs:/m.test(text)) fail(file, 'missing top-level `jobs`');
+  if (!/^permissions:/m.test(text)) fail(file, 'missing top-level `permissions` (omitting it grants repo-default permissions)');
+  if (!/^concurrency:/m.test(text)) warn(file, 'missing `concurrency` (runs on the same ref will run in parallel and burn minutes)');
 }
 
 // ---------------------------------------------------------------------------
-// 7. 文档里写的命令
+// 7. Commands written in the docs
 // ---------------------------------------------------------------------------
 for (const doc of ['README.md', 'DEPLOY.md']) {
   if (!exists(doc)) continue;
   const text = readFileSync(path.join(ROOT, doc), 'utf8');
   for (const m of text.matchAll(/npm run ([a-zA-Z0-9:_-]+)/g)) {
-    if (!(m[1] in scripts)) warn(doc, `文档写了不存在的命令：\`npm run ${m[1]}\``);
+    if (!(m[1] in scripts)) warn(doc, `docs reference a nonexistent command: \`npm run ${m[1]}\``);
   }
 }
 
 // ---------------------------------------------------------------------------
-// 输出
+// Output
 // ---------------------------------------------------------------------------
 for (const p of problems) console.error('FAIL ' + p);
 for (const w of warnings) console.log('warn ' + w);
 
 const summary = [
-  '### 仓库结构自检',
+  '### Repo structure self-check',
   '',
-  `扫描：${jsFiles.length} 个 JS 文件 · ${wfFiles.length} 个 workflow · ${Object.keys(scripts).length} 个 npm script`,
+  `Scanned: ${jsFiles.length} JS files · ${wfFiles.length} workflows · ${Object.keys(scripts).length} npm scripts`,
   '',
 ];
 if (problems.length) {
-  summary.push(`#### ❌ ${problems.length} 项失败`, '', ...problems.map((p) => `- ${p}`), '');
+  summary.push(`#### ❌ ${problems.length} problem(s)`, '', ...problems.map((p) => `- ${p}`), '');
 }
 if (warnings.length) {
-  summary.push(`#### ⚠️ ${warnings.length} 项提示`, '', ...warnings.map((w) => `- ${w}`), '');
+  summary.push(`#### ⚠️ ${warnings.length} warning(s)`, '', ...warnings.map((w) => `- ${w}`), '');
 }
-if (!problems.length && !warnings.length) summary.push('✅ 没有发现问题');
+if (!problems.length && !warnings.length) summary.push('✅ No issues found');
 if (process.env.GITHUB_STEP_SUMMARY) {
-  const { appendFileSync } = await import('node:fs');
   appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary.join('\n') + '\n');
 }
 

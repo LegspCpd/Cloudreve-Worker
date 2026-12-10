@@ -1,0 +1,680 @@
+# ---------------------------------------------------------------------------
+# Checks — every repository-level check in one workflow, split by event.
+#
+# One file, one entry point. Jobs decide what to run from the event type:
+#
+#   push / pull_request / workflow_dispatch
+#     tests            offline unit & contract tests (no build, no deploy)
+#     structure        repo hygiene: references exist, tests registered, syntax
+#     secret-scan      worktree + full history credential scan
+#     guard            PR rules; read-only token, verdict goes to an artifact
+#     guard-report     consumes the guard artifact (workflow_run) and posts
+#                      the verdict back to the PR — needs a write token, and
+#                      pull_request_target is blocked by default on public
+#                      repos since 2026-12-02, hence the two-step split
+#     dep-review       CVE/license review of dependency changes in the PR
+#     codeql           semantic scan (security-and-quality)
+#   issues
+#     triage           label, template completeness, possible duplicates
+#   schedule (02:30 UTC daily)
+#     stale            nag/close abandoned issues & PRs
+#     secret-scan      Mondays only
+#     codeql           Mondays only
+#     sync-frontend    every 3rd day: bump the pinned upstream frontend commit
+#   workflow_dispatch
+#     node-matrix      22 / 24 / 26 compatibility matrix (opt-in input)
+#     sync-frontend    opt-in input, optional dry run
+#
+# Build & Deploy lives in ci.yml (build-frontend.yml is its reusable callee).
+# Nothing in this file builds, releases or deploys.
+# ---------------------------------------------------------------------------
+
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  issues:
+    types: [opened, edited, reopened]
+  workflow_run:
+    workflows: ['Checks']
+    types: [completed]
+  schedule:
+    # Daily 02:30 UTC. Jobs below check the calendar themselves:
+    # secret-scan and codeql run on Mondays, sync-frontend every 3rd day.
+    - cron: '30 2 * * *'
+  workflow_dispatch:
+    inputs:
+      node_matrix:
+        description: 'Run the Node version matrix (22 / 24 / 26)'
+        type: boolean
+        default: false
+      sync_frontend:
+        description: 'Run the upstream frontend sync'
+        type: boolean
+        default: false
+      sync_dry_run:
+        description: 'Frontend sync: check only, do not commit'
+        type: boolean
+        default: false
+
+# Fork pull_request runs get a read-only token regardless of what is declared
+# here, so the broad set is safe: only jobs on trusted events (push, schedule,
+# issues, workflow_run) actually use the write grants.
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+  security-events: write
+  actions: read
+
+concurrency:
+  group: >-
+    ${{
+      github.event_name == 'pull_request' && format('checks-pr-{0}', github.event.pull_request.number) ||
+      github.event_name == 'issues' && format('checks-issue-{0}', github.event.issue.number) ||
+      github.event_name == 'workflow_run' && format('checks-report-{0}', github.event.workflow_run.id) ||
+      github.event_name == 'schedule' && 'checks-scheduled' ||
+      format('checks-{0}', github.ref)
+    }}
+  cancel-in-progress: false
+
+jobs:
+  # -------------------------------------------------------------------------
+  # Offline tests (push / pull_request / dispatch)
+  # -------------------------------------------------------------------------
+  tests:
+    name: Unit & contract tests
+    if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # Migration baseline comparison needs `git show` against base/HEAD~1.
+          fetch-depth: 50
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24.24.0'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Migration files / registry / bootstrap marker
+        # Baseline: PR compares against base branch, push against HEAD~1.
+        # Editing a migration without bumping the marker turns this red —
+        # the script matches SQLSTATE and content hashes, no text guessing.
+        env:
+          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD~1' }}
+        run: |
+          git fetch --no-tags --depth=50 origin "${{ github.base_ref || 'HEAD' }}" || true
+          node scripts/check-migrations.mjs --base "$BASE_REF"
+
+      # Count source precedence: repo Variable KV_COUNT > KV_COUNT file > default 1.
+      # Do NOT write `vars.KV_COUNT || '1'` — without configured Variables that
+      # would force '1' and override a committed KV_COUNT file.
+      - name: KV binding assembly (validate KV_COUNT limit)
+        run: npm run kv:setup
+        env:
+          KV_COUNT: ${{ vars.KV_COUNT }}
+
+      # Dry run: validates that the cache inventory parses and role mapping
+      # has not drifted. Deletes nothing (--dry), needs no Cloudflare creds.
+      - name: KV purge script dry run
+        run: npm run kv:purge:dry
+
+      # Multi-KV role routing, primary/backup failover decisions, user/group
+      # caches (including "every write auto-invalidates" — a miss means changes
+      # silently do not apply, bans included), and cache purge (must never
+      # touch the bootstrap flag).
+      - name: Multi-KV / failover / user cache / cache purge
+        run: |
+          npm run test:kv-router
+          npm run test:db-failover
+          npm run test:user-cache
+          npm run test:cache-purge
+
+      # SQL adapter layer (postgres.js): placeholder generation, lazy queries,
+      # transaction ordering / rollback. neon 1.x only allows template-function
+      # calls as tagged templates; the second test guards that compat shim.
+      - name: SQL driver adapters
+        run: |
+          npm run test:sql-adapter
+          npm run test:neon-adapter
+
+      # Recursive path SQL: a missing path must not return a parent dir
+      # (security property). PGlite (WASM Postgres) runs real migrations.
+      - name: SQL semantics (PGlite)
+        run: |
+          npm run test:sql-recursive
+          npm run test:sql-semantics
+
+      # File encryption primitives (CTR + chunked AEAD): frontend block-aligned
+      # slices == single stream, arbitrary chunk boundaries, Range frames.
+      # OIDC JWKS verification runs a real locally-generated RSA JWT.
+      - name: Crypto / OIDC verification
+        run: |
+          npm run test:enc
+          npm run test:oidc-verify
+
+      # Daily snapshots: no runs outside the window / no duplicates per day /
+      # missing tables do not abort.
+      - name: Backup behavior
+        run: npm run test:backup
+
+      # SSRF interception, rate-limit bucketing & fail-closed, DAV passwords,
+      # SSE, share OG, account epoch, security baseline parity, cache fence,
+      # advanced search.
+      - name: Security contracts
+        run: |
+          npm run test:security
+          npm run test:auth-epoch
+          npm run test:security-parity
+          npm run test:cache-fence
+          npm run test:advanced-search
+
+      # Content-Disposition, storage driver capability matrix, desktop client
+      # ListResponse contract, video cover script.
+      - name: File / storage / desktop contracts
+        run: |
+          npm run test:lib
+          npm run test:storage-matrix
+          npm run test:file-contract
+          npm run test:video-cover
+
+      - name: WebDAV
+        run: |
+          npm run test:dav-protocol
+          npm run test:dav-locks
+
+      - name: Slave nodes
+        run: npm run test:node
+
+      # L1/KV/DB caches and invalidation on writes, policy cache, OneDrive
+      # token rotation single-flight, load-balance virtual policies, domain
+      # shard resolution, archive WAL. The last one verifies DB triggers and
+      # skips itself when psql is absent (see the script header).
+      - name: Caches / storage policies / domain shards
+        run: |
+          npm run test:edge-cache
+          npm run test:policy-cache
+          npm run test:onedrive-cache
+          npm run test:load-balance
+          npm run test:domain-shards
+          npm run test:archive-wal
+          npm run test:archive-write-once
+
+      # Archives, media metadata, compressed archives, site icons & injected
+      # scripts, upstream parity.
+      - name: Archives / media / misc
+        run: |
+          npm run test:archive
+          npm run test:media
+          npm run test:flac
+          npm run test:xz
+          npm run test:bz2
+          npm run test:7z
+          npm run test:site-icons
+          npm run test:site-script
+          npm run test:upstream-parity
+
+      # Pro feature parity: share whitelist, OAuth state signing, WOPI filenames.
+      - name: Pro feature parity
+        run: npm run test:edge-pro
+
+      # Focused cases under test/ (not wired through package.json scripts):
+      # payment ledger / state machine, policy settings, bottom-up deletion,
+      # AEAD, HTML cache contract, i18n patch contract, repo hygiene, upstream sync.
+      - name: Focused cases (test/)
+        run: |
+          set -euo pipefail
+          for f in test/*.mjs; do
+            echo "▶ $f"
+            node "$f"
+          done
+
+  # -------------------------------------------------------------------------
+  # Repo structure (push / pull_request / dispatch)
+  # -------------------------------------------------------------------------
+  structure:
+    name: Repo structure
+    if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24.24.0'
+
+      - name: References / registration / syntax
+        run: node scripts/ci/repo-checks.mjs
+
+  # -------------------------------------------------------------------------
+  # PR guard (pull_request only)
+  #
+  # Judges PR metadata via the REST API and writes the verdict to an artifact.
+  # This job never checks out PR code — the rules must come from the base
+  # branch, and a read-only token must never touch attacker-controlled files.
+  # -------------------------------------------------------------------------
+  guard:
+    name: PR guard
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fetch guard scripts (base branch only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24.24.0'
+
+      - name: Evaluate rules
+        run: node scripts/ci/pr-guard.mjs --emit pr-guard-verdict
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+
+      # Always upload: a failed verdict still has to reach the reporter, or the
+      # PR would only show a bare red X with no explanation.
+      # The directory must not be dot-prefixed: upload-artifact skips hidden
+      # paths by default.
+      - name: Upload verdict
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pr-guard-${{ github.run_id }}
+          path: pr-guard-verdict/
+          retention-days: 1
+
+  # -------------------------------------------------------------------------
+  # PR guard reporter (workflow_run)
+  #
+  # Runs in the default-branch context with a write token. Reads only the
+  # verdict produced by the base-branch script above; never executes PR code.
+  # -------------------------------------------------------------------------
+  guard-report:
+    name: PR guard report
+    if: >-
+      github.event_name == 'workflow_run' &&
+      (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure') &&
+      github.event.workflow_run.name == 'Checks'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fetch reporter script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24.24.0'
+
+      - name: Download verdict
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0 (cross-run download since v4.1)
+        with:
+          run-id: ${{ github.event.workflow_run.id }}
+          name: pr-guard-${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Post verdict to the PR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: node scripts/ci/pr-guard-report.mjs
+
+  # -------------------------------------------------------------------------
+  # Issue triage (issues)
+  # -------------------------------------------------------------------------
+  triage:
+    name: Issue triage
+    if: github.event_name == 'issues'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24.24.0'
+
+      - name: Triage
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/ci/issue-triage.mjs
+
+  # -------------------------------------------------------------------------
+  # Dependency review (pull_request)
+  # -------------------------------------------------------------------------
+  dependency-review:
+    name: Dependency review
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # Reads the dependency graph only; never runs PR code. Requires the
+      # dependency graph to be enabled (public repos: on by default).
+      - uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: on-failure
+          warn-on-openssf-scorecard-level: 3
+
+  # -------------------------------------------------------------------------
+  # CodeQL (push / pull_request / Mondays)
+  # -------------------------------------------------------------------------
+  codeql:
+    name: CodeQL
+    if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # Scheduled runs fire every day; only spend the ~20 min scan on Mondays.
+      # Job-level `if` cannot read the calendar, so the gate lives here.
+      - name: Is it Monday?
+        id: when
+        if: github.event_name == 'schedule'
+        run: |
+          if [ "$(date -u +%u)" = "1" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "CodeQL runs on Mondays only; skipping today"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.when.outputs.run != 'false'
+        with:
+          persist-credentials: false
+
+      - uses: github/codeql-action/init@v3
+        if: steps.when.outputs.run != 'false'
+        with:
+          languages: javascript-typescript
+          build-mode: none
+          queries: security-and-quality
+
+      - uses: github/codeql-action/analyze@v3
+        if: steps.when.outputs.run != 'false'
+        with:
+          category: '/language:javascript-typescript'
+
+  # -------------------------------------------------------------------------
+  # Secret scan (push / pull_request / dispatch / Mondays)
+  # -------------------------------------------------------------------------
+  secret-scan:
+    name: Secret scan
+    if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # Scheduled runs fire every day; the full-history scan is expensive, so
+      # limit it to Mondays. Push/PR/dispatch always scan.
+      - name: Is it Monday?
+        id: when
+        if: github.event_name == 'schedule'
+        run: |
+          if [ "$(date -u +%u)" = "1" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Full-history secret scan runs on Mondays only; skipping today"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.when.outputs.run != 'false'
+        with:
+          # Full history: the default depth of 1 cannot scan historical blobs,
+          # and a secret that only ever existed in history is still a leak on
+          # a public repo.
+          fetch-depth: 0
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        if: steps.when.outputs.run != 'false'
+        with:
+          node-version: '24.24.0'
+
+      - name: Scan
+        if: steps.when.outputs.run != 'false'
+        # tee keeps the output in both the log and stdout; explicit bash gives
+        # us pipefail — without it the pipe would swallow the scan's exit code
+        # and a failure would count as success.
+        shell: bash
+        run: node scripts/secret-scan.mjs 2>&1 | tee secret-scan.log
+
+      - name: Archive result
+        if: always() && steps.when.outputs.run != 'false'
+        run: |
+          {
+            echo '## Secret Scan'
+            echo ''
+            if [ -f secret-scan.log ]; then
+              sed -n '1,80p' secret-scan.log
+            else
+              echo '(no output)'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+
+  # -------------------------------------------------------------------------
+  # Stale (schedule only)
+  # -------------------------------------------------------------------------
+  stale:
+    name: Stale sweep
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Deliberately generous: 45 days to warn, 15 more to close. Most issues
+      # here are deployment troubles that solve themselves within weeks, and a
+      # two-week cutoff would bury unresolved ones. Feature requests never age.
+      - uses: actions/stale@v9
+        with:
+          days-before-stale: 45
+          days-before-close: 15
+          days-before-issue-stale: 45
+          days-before-pr-stale: 30
+          days-before-pr-close: 15
+          stale-issue-label: 'stale'
+          stale-pr-label: 'stale'
+          exempt-issue-labels: 'pinned,security,keep,kind/feature,kind/docs'
+          exempt-pr-labels: 'pinned,security,keep,ci-approved'
+          remove-stale-when-updated: true
+          stale-issue-message: |
+            This issue has had no activity for 45 days.
+
+            If you are still waiting on a reply, add a short status update (new version tried, workaround found, or still broken) so it stays open. It will be closed automatically in 15 days otherwise, and can be reopened at any time.
+          close-issue-message: |
+            Closed for inactivity. This is not a judgement on the report — there is simply nothing to work with. Reopen it any time with reproduction steps attached.
+          stale-pr-message: |
+            This PR has been idle for 30 days and the base branch has moved on, so conflicts will only grow.
+
+            Rebase and leave a comment if you want to continue; if you are done with it, just close it — no hard feelings.
+          close-pr-message: |
+            Closed for inactivity. The change itself was not rejected; open a fresh PR whenever you want to pick it back up.
+
+  # -------------------------------------------------------------------------
+  # Upstream frontend sync (schedule: every 3rd day / dispatch)
+  #
+  # Every 3 days, compare the pinned cloudreve/frontend commit with master.
+  # Same pin → no-op (the common case, zero cost). New commit → bump the pin,
+  # commit with [skip ci], dispatch ci.yml.
+  #
+  # Why [skip ci]: a pin-only commit triggering ci.yml would race the bundle
+  # build — ci would try to download a bundle that does not exist yet, fall
+  # back to a source build and waste 2-3 minutes. Build Frontend finishes,
+  # then dispatches ci.yml explicitly, at which point the fast path works.
+  # -------------------------------------------------------------------------
+  sync-frontend:
+    name: Sync upstream frontend
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.sync_frontend == true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Job-level `if` cannot read the calendar; the gate lives here.
+      - name: Every 3rd day?
+        id: when
+        if: github.event_name == 'schedule'
+        # Mirrors the old cron `*/3`: days 1, 4, 7, ... of the month.
+        run: |
+          if [ $(( $(date -u +%-d) % 3 )) = "1" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Frontend sync runs every 3rd day; skipping today"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.when.outputs.run != 'false'
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Read current pin
+        id: pin
+        if: steps.when.outputs.run != 'false'
+        run: |
+          CUR=$(grep -oP "const COMMIT = '\K[0-9a-f]{40}" scripts/fetch-frontend.mjs | head -1)
+          echo "current=$CUR" >> "$GITHUB_OUTPUT"
+          echo "Current pin: $CUR"
+
+      - name: Fetch upstream latest commit
+        id: upstream
+        if: steps.when.outputs.run != 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHA=$(curl -sSf --max-time 30 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/cloudreve/frontend/commits/master" \
+            | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{const j=JSON.parse(s);console.log(j.sha||'')}catch(e){console.log('')}})")
+          if [ -z "$SHA" ]; then
+            echo "::warning::Could not fetch upstream commit (rate limit or network) - skipping this run"
+            echo "sha=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "Upstream latest: $SHA"
+
+      - name: Decide whether to update
+        id: decide
+        if: steps.when.outputs.run != 'false'
+        run: |
+          CUR="${{ steps.pin.outputs.current }}"
+          NEW="${{ steps.upstream.outputs.sha }}"
+          if [ -z "$NEW" ]; then
+            echo "update=false" >> "$GITHUB_OUTPUT"
+          elif [ "$CUR" = "$NEW" ]; then
+            echo "update=false" >> "$GITHUB_OUTPUT"
+            echo "Already up to date ($CUR) - nothing to do"
+          else
+            echo "update=true" >> "$GITHUB_OUTPUT"
+            echo "Update needed: $CUR -> $NEW"
+          fi
+
+      - name: Bump pin and commit
+        if: steps.decide.outputs.update == 'true' && inputs.sync_dry_run != true
+        env:
+          OLD: ${{ steps.pin.outputs.current }}
+          NEW: ${{ steps.upstream.outputs.sha }}
+        run: |
+          node -e "
+          const fs = require('fs');
+          const p = 'scripts/fetch-frontend.mjs';
+          let s = fs.readFileSync(p, 'utf8');
+          s = s.replace(/const COMMIT = '[0-9a-f]{40}'/, \"const COMMIT = '\" + process.env.NEW + \"'\");
+          fs.writeFileSync(p, s);
+          console.log('pin updated');
+          "
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add scripts/fetch-frontend.mjs
+          git commit -q -m "chore: sync upstream frontend ${OLD:0:7} → ${NEW:0:7} [skip ci]"
+          git push origin main
+          echo "✅ New pin committed"
+
+      - name: Trigger the build
+        if: steps.decide.outputs.update == 'true' && inputs.sync_dry_run != true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # ci.yml's first job is "Ensure frontend bundle" (calls build-frontend);
+          # the build-check job waits on it via `needs`. One dispatch covers
+          # bundle, build, test and deploy — no separate Build Frontend run needed.
+          gh workflow run ci.yml --ref main
+          echo "✅ Dispatched ci.yml (ensures frontend bundle first, then build/test/deploy)"
+
+      - name: Result
+        if: steps.when.outputs.run != 'false'
+        run: |
+          {
+            echo '## Upstream frontend sync'
+            echo ''
+            echo "- Current pin: \`${{ steps.pin.outputs.current }}\`"
+            echo "- Upstream latest: \`${{ steps.upstream.outputs.sha }}\`"
+            echo "- Update needed: ${{ steps.decide.outputs.update }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # -------------------------------------------------------------------------
+  # Node version matrix (dispatch, opt-in)
+  # -------------------------------------------------------------------------
+  node-matrix:
+    name: Node ${{ matrix.node }}
+    if: github.event_name == 'workflow_dispatch' && inputs.node_matrix == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # 22 is the floor (Hono 5 requires >=22.12), 24 is recommended,
+        # 26 is what the CF Builds panel may pin.
+        node: ['22.23.4', '24.24.0', '26.15.0']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install dependencies
+        # Dependencies only, never the frontend: none of these tests need frontend/.
+        run: npm ci --no-audit --no-fund
+
+      # Archive tests need a real 7z binary (test-7z / test-archive generate
+      # samples on the fly). Runner images do not ship it; p7zip-full provides
+      # /usr/bin/7z. If the install fails the two tests SKIP with exit 0.
+      - name: Install 7-Zip
+        run: |
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq p7zip-full || echo "::warning::p7zip-full install failed - archive tests will be skipped"
+
+      - name: Version self-check (engines / NODE_VERSION hints)
+        run: node scripts/check-node.mjs
+        env:
+          NODE_VERSION: ${{ matrix.node }}
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: All offline tests
+        run: node scripts/test-all.mjs
