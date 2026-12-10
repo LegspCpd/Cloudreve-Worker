@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 管理后台「内容」端点。对应上游 `routers/router.go` 的
  * `admin/user`、`admin/file`、`admin/entity`、`admin/share`、`admin/queue`、
  * `admin/node`、`admin/oauthClient` 七个分组（`router.go:1048-1237`）。
@@ -934,8 +934,41 @@ adminContentRoutes.post('/entity/batch/delete', async (c) => {
   const ids = idList(body.ids);
   if (ids.length === 0) return fail(c, Err.param('No entity selected'));
   try {
-    await ctx.entities.hardDelete(ids);
-    return ok(c);
+    // 必须走「筛孤儿 → 删物理对象 → 删行」，不能直接 hardDelete：
+    //   1. 直接删行会把**仍被文件引用**的实体带走（reference_count > 0），
+    //      那些文件立刻变成 404，file_entities 里的引用也悬空；
+    //   2. 存储后端里的对象永远不会被删，桶里留一堆孤儿占空间 —— 行删掉后
+    //      连「谁指向这个对象」都不知道了，事后无从清理。
+    // 也不能只调 release()：它会把仍被引用的实体计数减掉（2 → 1）却不删，
+    // 管理员点一次「删除」就悄悄破坏了别人文件的引用，下次删除才真变 404。
+    // 所以先按引用计数筛出孤儿，只处理这些。顺序与正常回收路径
+    // （services/upload.ts capVersionEntities）一致。
+    const uniqueIds = [...new Set(ids)].filter((n) => Number.isSafeInteger(n) && n > 0);
+    const rows = await ctx.entities.byIds(uniqueIds);
+    // 既可删的：引用计数已归零。注意**不能**把它们交给 release() 再删 ——
+    // release 的 WHERE 是 reference_count > 0（它服务的是「刚减到 0」的场景），
+    // 传引用本来就是 0 的行进去什么都不会返回，结果一个都没删。
+    const orphans = rows.filter((e) => Number(e.reference_count) <= 0);
+    for (const entity of orphans) {
+      try {
+        const policy = await ctx.policies.byId(entity.storage_policy_entities);
+        if (policy) await ctx.driverFor(policy).delete([entity.source]);
+      } catch {
+        // 物理删除失败不回滚数据库（与原版一致，留待人工清理）
+      }
+      if (entity.created_by) {
+        await ctx.users.addStorage(entity.created_by, -Number(entity.size)).catch(() => undefined);
+      }
+    }
+    // 仍被文件引用的实体保留在库里，结果里明确区分两类，避免以为全删了。
+    const orphanIdSet = new Set(orphans.map((e) => e.id));
+    const stillReferenced = uniqueIds.filter((id) => !orphanIdSet.has(id));
+    if (orphans.length > 0) await ctx.entities.hardDelete(orphans.map((e) => e.id));
+    return ok(c, {
+      deleted: orphans.length,
+      skipped: stillReferenced.length,
+      skipped_reason: stillReferenced.length ? 'still referenced by files' : undefined,
+    });
   } catch (e) {
     return fail(c, e);
   }
