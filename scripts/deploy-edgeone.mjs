@@ -46,9 +46,11 @@ let ZONE_ID = (process.env.EO_ZONE_ID ?? process.env.EDGEONE_MAKERS_ZONE_ID ?? '
 // fails Projects.create with "name can only contain lowercase letters,
 // digits and dashes".
 const PROJECT_NAME = (process.env.EDGEONE_PROJECT || 'cloudreve-worker-edgeone').trim();
-const ENV_SLUG = (process.env.EDGEONE_ENV ?? 'Production').trim();
-const REGION = (process.env.EDGEONE_REGION ?? 'global').trim();
-const PUBLISH_DIR = path.resolve(ROOT, process.env.EDGEONE_PUBLISH_DIR ?? 'edgeone-publish');
+// Same empty-string pitfall as PROJECT_NAME above: an unset repo Variable
+// arrives as '' and `??` keeps it.
+const ENV_SLUG = (process.env.EDGEONE_ENV || 'Production').trim();
+const REGION = (process.env.EDGEONE_REGION || 'global').trim();
+const PUBLISH_DIR = path.resolve(ROOT, process.env.EDGEONE_PUBLISH_DIR || 'edgeone-publish');
 
 function die(msg) {
   console.error(`✗ ${msg}`);
