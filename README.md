@@ -127,6 +127,31 @@ Cloudreve v4 的后端，用 TypeScript 照着重写，跑在 Cloudflare Workers
 
 **和官方的差异：** Pro 功能已全部对齐。主从多机集群用「负载均衡虚拟策略」近似，Office 协作委托外部 OnlyOffice（本站当 WOPI host），视频转码未做——边缘没有常驻转码进程。
 
+## 种子 / 磁力离线下载（预览）
+
+Workers 没有 TCP/UDP socket，BT 的 peer 协议在运行时层面跑不了。磁力/种子下载走**种子网关**：网关（默认 Seedr，免费注册即可，什么都不用装）替站点加入 swarm，完成后给 HTTP 直链，Worker 再把文件分片流式写进**当前登录用户的空间**——占用户配额，容量不够在开始写入前就被拦下并明确提示，取消任务会连网关上的下载一起停。
+
+两条入口，数据同源（同一张任务表、同一套配额与落盘逻辑）：
+
+- 网盘里右键「离线下载」，直接贴磁力/种子链接（官方弹窗原样，无需任何前端改动）；
+- `https://你的域名/qbittorrent`——Cloudreve 风格管理页，中英双语，提交 / 进度 / 取消。
+
+配置（管理员，设置 API 或后台设置提交，键都走 `PATCH /api/v4/admin/settings`）：
+
+| 键 | 必填 | 默认 | 说明 |
+|---|---|---|---|
+| `torrent_gateway_enabled` | 是 | `0` | 置 `1` 开启 |
+| `torrent_gateway_provider` | 否 | `seedr` | 网关类型：`seedr` / `torbox` / `offcloud`（全部免费注册、不用绑卡） |
+| `torrent_gateway_username` | seedr | 空 | Seedr 账号邮箱 |
+| `torrent_gateway_password` | seedr | 空 | Seedr 密码（basic 认证），免费档 2GB |
+| `torrent_gateway_api_key` | torbox / offcloud | 空 | 对应网关的 API Key（TorBox 在 Settings → API；OffCloud 在账户设置页）。key 型网关只填这一个 |
+| `torrent_gateway_max_file_size` | 否 | `524288000` | 单文件上限（字节）。免费档 Workers 50 子请求/请求，500MB 是安全量级；付费档可调到 2GB |
+
+各家免费档差异：Seedr 2GB 空间、速度中等；TorBox 免费档每天限量、速度较慢但稳定；OffCloud 免费注册，种子转存可能提示 `not_available`（免费档不含该能力，报错会带原因）。挑一个用就行，任务与配额逻辑完全一致。
+
+任务进度由 cron 推进：CF 每 2 分钟一条专用触发器，EdgeOne 靠 HTTP cron（约 10 分钟一轮）。文件按 25MB 分片写入，Worker 内存里最多同时一个分片。
+
+
 ## 本地开发
 
 Node.js 22.12 起就能跑（`engines` 下限），推荐 24 LTS（`.node-version` 钉的是 24.24.0）。

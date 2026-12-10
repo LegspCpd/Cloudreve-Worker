@@ -218,6 +218,22 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   // 默认关：官方前端这几个表单没有验证码输入框，开了会让操作直接失败。
   reauth_2fa: '0',
 
+  // --- 种子网关（磁力/种子离线下载）---
+  // Workers 没有 socket，BT 引擎跑不了；磁力下载走「种子网关」：网关替我们
+  // 加入 swarm，完成后给 HTTP 直链，Worker 再流式写进用户空间。默认 Seedr
+  // （免费档即可用），管理员填账号后把开关置 1。文件落点、配额预检、任务
+  // 进度全部走网盘自己的链路，见 services/torrentGateway.ts。
+  torrent_gateway_enabled: '0',
+  torrent_gateway_provider: 'seedr',
+  torrent_gateway_username: '',
+  torrent_gateway_password: '',
+  // key 型网关（torbox / offcloud）的凭据；seedr 用账号密码，不用这个
+  torrent_gateway_api_key: '',
+  // 单文件大小上限（字节）。免费档 Workers 单请求 50 个子请求，R2 驱动默认
+  // 25MB 分片 → 500MB ≈ 20 片，是免费档能跑满的量级；付费档（1000 子请求）
+  // 可以调到 2GB。
+  torrent_gateway_max_file_size: '524288000',
+
   // --- 前端展示 ---
   explorer_icons: '[]',
   emojis: '{}',

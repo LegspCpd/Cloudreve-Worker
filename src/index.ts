@@ -47,6 +47,7 @@ import { fileRoutes } from './routes/file';
 import { shareRoutes } from './routes/share';
 import { adminRoutes } from './routes/admin';
 import { workflowRoutes } from './routes/workflow';
+import { qbtRoutes, registerQbtPage } from './routes/qbt';
 import { callbackRoutes } from './routes/callback';
 import { slaveRoutes } from './routes/slave';
 import { devicesRoutes } from './routes/devices';
@@ -288,6 +289,7 @@ app.route('/api/v4/file', fileRoutes);
 app.route('/api/v4/share', shareRoutes);
 app.route('/api/v4/admin', adminRoutes);
 app.route('/api/v4/workflow', workflowRoutes);
+app.route('/api/v4/qbt', qbtRoutes);
 app.route('/api/v4/payment/admin', paymentAdminRoutes);
 app.route('/api/v4/payment', paymentRoutes);
 
@@ -394,6 +396,9 @@ const shareShortLinkWithPasswordHandler = async (c: AppRequest) => {
 };
 app.get('/s/:id/:password', shareShortLinkWithPasswordHandler);
 app.get('/s/:id/:password/', shareShortLinkWithPasswordHandler);
+
+// 种子下载页（/qbittorrent）。必须在 SPA fallback 之前注册，否则会回 index.html。
+registerQbtPage(app);
 
 /**
  * 文件直链。原版 `AnonymousPermLink` 会用 `c.Redirect(302, ...)` 跳到存储后端
@@ -662,7 +667,19 @@ async function fetchWithFallback(
  */
 export default {
   fetch: fetchWithFallback,
-  async scheduled(_event: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
+  async scheduled(event: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
+    // 每 2 分钟的那条只跑种子网关同步（磁力/种子任务要分钟级推进，
+    // 挂在整点 cron 上会让用户等一个小时才看到文件）；没有活动任务时
+    // 是一次 SQL 查询的成本。
+    if (event.cron === '*/2 * * * *') {
+      const { syncTorrentTasks } = await import('./services/torrentSync');
+      try {
+        await syncTorrentTasks(env);
+      } catch (e) {
+        console.error('torrent gateway sync failed:', e instanceof Error ? e.message : e);
+      }
+      return;
+    }
     await runCronTasks(env);
   },
 };

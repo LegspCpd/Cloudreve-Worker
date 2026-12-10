@@ -153,4 +153,18 @@ async function runCronTasksInner(env: Env): Promise<void> {
   } catch (e) {
     console.error('daily backup failed', describeError(e));
   }
+
+  // 7. 种子网关任务同步（磁力/种子 → 网关 → 写入用户空间）。没有活动任务时
+  //    是一次 SQL 查询的成本；EdgeOne 部署没有独立的 2 分钟 cron，靠这条
+  //    每 10 分钟推一轮。CF 部署另有每 2 分钟的专用触发器，两边重复跑无害
+  //    （torrentSync 内部有互斥 + 行级状态推进）。
+  try {
+    const { syncTorrentTasks } = await import('./torrentSync');
+    const r = await syncTorrentTasks(env);
+    if (r.checked > 0) {
+      console.log(`torrent gateway sync: checked=${r.checked} updated=${r.updated}`);
+    }
+  } catch (e) {
+    console.error('torrent gateway sync failed', describeError(e));
+  }
 }

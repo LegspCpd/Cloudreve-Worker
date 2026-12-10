@@ -52,6 +52,24 @@ import {
 import { joinUnder, URI, validateName } from './uri';
 import { dispatchRemoteDownload, markDispatched } from './nodeTasks';
 import { assertSafeRemoteUrl, safeFetch, UnsafeRemoteUrlError, type SsrfOptions } from '../lib/ssrf';
+import { gatewayFromSettings } from './torrentGateway';
+
+/**
+ * 磁力 / .torrent 链接判定。走种子网关路径（见 torrentGateway.ts）。
+ *
+ * 磁力链接没有 host，`assertSafeRemoteUrl` 那套 SSRF 校验对它无意义；
+ * .torrent 链接的真正抓取方是网关，不是 Worker，所以也不做 IP 字面量限制。
+ */
+export function isTorrentLink(url: string): boolean {
+  const lower = url.trim().toLowerCase();
+  if (lower.startsWith('magnet:')) return true;
+  try {
+    const u = new URL(url.trim());
+    return (u.protocol === 'http:' || u.protocol === 'https:') && /\.torrent(\?|#|$)/i.test(u.pathname + u.search);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * 单个任务允许处理的字节上限。
@@ -273,12 +291,18 @@ export class WorkflowService {
    * 把一个 HTTP(S) 地址的内容存到 `dst`。
    *
    * 对应上游 `explorer.DownloadWorkflowService` + `controllers.CreateRemoteDownload`。
-   * 上游支持种子/磁力（走 aria2 从节点），边缘版只支持**直链** HTTP(S)。
+   * 直链走请求内 fetch；磁力/种子走种子网关（见 torrentGateway.ts）。
    */
   async createRemoteDownload(args: { url: string; dst: string }): Promise<TaskRow> {
     const user = this.ctx.requireUser();
     if (!args.url) throw Err.param('url is required');
     if (!args.dst) throw Err.param('dst is required');
+
+    // 磁力 / .torrent 链接：Workers 没有 socket，BT 引擎跑不了；
+    // 走种子网关（网关替我们加入 swarm，完成后给 HTTP 直链，再流式写入用户空间）。
+    if (isTorrentLink(args.url)) {
+      return this.createTorrentDownload(args);
+    }
 
     // 服务端替用户去抓 URL，必须挡住内网/回环/云元数据（SSRF）。
     // 这里用的是带 CVE-2026-79913 修复的版本：会先拆开 NAT64 / 6to4 /
@@ -289,11 +313,10 @@ export class WorkflowService {
       parsed = assertSafeRemoteUrl(args.url, ssrf);
     } catch (e) {
       if (e instanceof UnsafeRemoteUrlError) {
-        // magner/torrent 之类不是「不安全」，单独给一条更贴切的文案
         if (e.message === 'Only HTTP(S) links are supported') {
           throw new AppError(
             CodeFeatureNotEnabled,
-            'Only HTTP(S) links are supported; torrents and magnet links need a slave node',
+            'Only HTTP(S) links are supported (magnet/torrent links are handled separately)',
           );
         }
         throw Err.param(e.message);
@@ -403,6 +426,56 @@ export class WorkflowService {
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       await this.ctx.tasks.updateStatus(task.id, 'error', {
+        error: message,
+        error_history: [message],
+      });
+      throw e;
+    }
+  }
+
+  /**
+   * 磁力 / .torrent 下载：交给种子网关，完成后由 cron 把文件流式写进用户空间。
+   *
+   * 任务生命周期的每一步都落在 `tasks` 表（上游语义一致）：
+   *   queued    → 已提交给网关，swarm 下载中（cron 每轮同步进度）
+   *   processing → 网关就绪，正在逐文件写进用户空间
+   *   error     → 网关失败 / 容量预检不过（明确写原因）
+   *   completed → 全部文件已写入 dst
+   */
+  private async createTorrentDownload(args: { url: string; dst: string }): Promise<TaskRow> {
+    const user = this.ctx.requireUser();
+    // 网关没配置时在创建任务**之前**就报错：别让用户看到一个永远不动的僵尸任务。
+    const gateway = gatewayFromSettings(this.ctx);
+
+    const task = await this.ctx.tasks.create({
+      type: 'remote_download',
+      userId: user.id,
+      publicState: { summary: { props: { src: args.url, dst: args.dst } } },
+    });
+
+    try {
+      const jobId = await gateway.add(args.url);
+      await this.ctx.tasks.updateState(
+        task.id,
+        'queued',
+        {
+          summary: {
+            props: { src: args.url, dst: args.dst },
+          },
+        },
+        JSON.stringify({
+          gateway: gateway.name,
+          gateway_job: jobId,
+          phase: 'downloading',
+          files_done: 0,
+          files: [],
+        }),
+      );
+      return (await this.ctx.tasks.byId(task.id))!;
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      await this.ctx.tasks.updateStatus(task.id, 'error', {
+        summary: { props: { src: args.url, dst: args.dst } },
         error: message,
         error_history: [message],
       });
@@ -977,7 +1050,7 @@ export class WorkflowService {
    * 分片大小必须和上传会话声明的一致（`expectedChunkLength` 会严格校验），
    * 所以这里按会话给的 `chunk_size` 切分后再逐片提交。
    */
-  private async writeToUri(
+  async writeToUri(
     uri: string,
     size: number,
     source: ReadableStream<Uint8Array>,
