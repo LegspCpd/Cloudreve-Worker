@@ -5,6 +5,7 @@
  * 归一化（bigint → number、bytea → Uint8Array、jsonb → object）。
  */
 import { toByteaLiteral, toBytes, toDate, toJson, toNum, toNumOrNull, type Sql } from './index';
+import { CREDIT_TRANSFER_SQL } from './creditTransfer';
 import type {
   EntityRow,
   FileProps,
@@ -649,26 +650,10 @@ export class UserRepo {
     amount: number,
   ): Promise<'ok' | 'insufficient' | 'payee_missing'> {
     if (amount <= 0 || fromId === toId) return 'ok';
-    const rows = (await this.sql(
-      `WITH charged AS (
-         UPDATE users SET settings = jsonb_set(
-           COALESCE(settings, '{}'::jsonb), '{credit}',
-           to_jsonb(COALESCE((settings->>'credit')::numeric, 0) - $3::numeric)
-         ), updated_at = now()
-         WHERE id = $1 AND COALESCE((settings->>'credit')::numeric, 0) >= $3::numeric
-         RETURNING id
-       ), payee AS (
-         UPDATE users SET settings = jsonb_set(
-           COALESCE(settings, '{}'::jsonb), '{credit}',
-           to_jsonb(COALESCE((settings->>'credit')::numeric, 0) + $3::numeric)
-         ), updated_at = now()
-         WHERE id = $2 AND EXISTS (SELECT 1 FROM charged)
-         RETURNING id
-       )
-       SELECT (SELECT count(*)::int FROM charged) AS charged,
-              (SELECT count(*)::int FROM payee) AS payee`,
-      [fromId, toId, amount],
-    )) as Array<{ charged: number; payee: number }>;
+    const rows = (await this.sql(CREDIT_TRANSFER_SQL, [fromId, toId, amount])) as Array<{
+      charged: number;
+      payee: number;
+    }>;
     const r = rows[0] ?? { charged: 0, payee: 0 };
     if (Number(r.charged) === 0) return 'insufficient';
     await this.touchCache(fromId);
