@@ -274,7 +274,8 @@ MT管理器、Alist / OpenList、rclone、Cyberduck 都验证过，账号密码�
 | 事 | 怎么做 |
 |---|---|
 | 视频封面 | 播放时页面自己截一帧传回来，存成 `thumb:cover`，之后列表直接显示。跨域直链播放、且桶没配 CORS 的视频拿不到（canvas 被污染），走中转或节点存储的没问题 |
-| 老文件没有元数据 | `POST /api/v4/admin/media/backfill`，一次 200 个，返回里的 `remaining` 是还剩多少，调到 0 就补完 |
+| 老文件没有元数据 | `POST /api/v4/admin/media/backfill`，一次 200 个，返回里的 `remaining` 是还剩多少，调到 0 就补完。默认只扫「从没抽过」的文件 |
+| 后开的开关 | 比如先开 `media_meta_music`、过几天才开 `media_meta_exif`，那批文件早就有 metadata 行了，默认补扫轮不到。请求体带 `{"force": true}` 从头重扫，已有的行覆盖写 |
 | 关掉 | 后台设置 `thumb_video_cover_enabled=0` 不再注入截图脚本；`media_meta_ffprobe` / `media_meta_music` / `media_meta_exif` 控制上传时的解析 |
 
 ### 分享与权限

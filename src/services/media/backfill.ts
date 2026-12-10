@@ -32,13 +32,18 @@ export interface BackfillResult {
 
 export async function backfillMediaMeta(
   ctx: AppContext,
-  opts: { limit?: number; afterId?: number } = {},
+  opts: { limit?: number; afterId?: number; force?: boolean } = {},
 ): Promise<BackfillResult> {
   const limit = Math.min(Math.max(Number(opts.limit ?? 20) || 20, 1), 200);
   const afterId = Math.max(Number(opts.afterId ?? 0) || 0, 0);
+  // force：连「已经写过 metadata」的文件也重抽。
+  // 默认只扫「从没抽过」的 —— 但后来才打开某个开关（比如先开 ffprobe、
+  // 后开 exif）时，那批文件早就有 metadata 行了，默认补扫永远轮不到它们。
+  // 用 force 从头重扫一遍，probeAndStore 是覆盖写，不会产生重复行。
+  const force = opts.force === true;
 
   // 「没写过任何 metadata」= 从没被抽过。已抽过但字段不全的（比如后来才
-  // 打开 exif 开关）不在补扫范围内 —— 那会变成每次都扫全库，且无法判断
+  // 打开 exif 开关）要靠 force 才进得来 —— 否则会变成每次扫全库，且无法判断
   // 「抽过但确实没数据」和「没抽过」。
   const rows = (await ctx.sql`
     SELECT * FROM files f
@@ -47,7 +52,7 @@ export async function backfillMediaMeta(
       AND f.file_children IS NOT NULL
       AND f.id > ${afterId}
       AND lower(f.name) ~ ${MEDIA_EXT_RE}
-      AND NOT EXISTS (SELECT 1 FROM metadata m WHERE m.file_id = f.id)
+      AND (${force}::boolean OR NOT EXISTS (SELECT 1 FROM metadata m WHERE m.file_id = f.id))
     ORDER BY f.id
     LIMIT ${limit}
   `) as unknown as FileRow[];
@@ -74,7 +79,7 @@ export async function backfillMediaMeta(
       AND f.file_children IS NOT NULL
       AND f.id > ${lastId}
       AND lower(f.name) ~ ${MEDIA_EXT_RE}
-      AND NOT EXISTS (SELECT 1 FROM metadata m WHERE m.file_id = f.id)
+      AND (${force}::boolean OR NOT EXISTS (SELECT 1 FROM metadata m WHERE m.file_id = f.id))
   `) as unknown as Array<{ n: number }>;
 
   return {

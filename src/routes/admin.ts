@@ -1305,9 +1305,21 @@ adminRoutes.post('/media/backfill', async (c) => {
   if (!s.getBool('media_meta_exif', false) && !s.getBool('media_meta_music', false) && !s.getBool('media_meta_ffprobe', false)) {
     return fail(c, Err.param('All media_meta_* switches are off, nothing to extract'));
   }
-  const body = (await c.req.json().catch(() => ({}))) as { limit?: number; afterId?: number };
+  const body = (await c.req.json().catch(() => ({}))) as {
+    limit?: number;
+    afterId?: number;
+    /** true = 连已抽过的文件也重抽（后来才打开某个开关时用） */
+    force?: boolean;
+  };
   try {
-    return ok(c, await backfillMediaMeta(ctx, { limit: body.limit, afterId: body.afterId }));
+    return ok(
+      c,
+      await backfillMediaMeta(ctx, {
+        limit: body.limit,
+        afterId: body.afterId,
+        force: body.force === true,
+      }),
+    );
   } catch (e) {
     return fail(c, e);
   }
