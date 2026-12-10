@@ -62,6 +62,7 @@
     "test:replicate-tables": "node test/replicate-tables-contract.mjs",
     "test:cache-prefix": "node test/cache-prefix-contract.mjs",
     "test:shard-metadata-search": "node test/shard-metadata-search-contract.mjs",
+    "test:sync-shard-skip": "node test/sync-shard-skip-contract.mjs",
     "test:auth-epoch": "node scripts/test-auth-epoch.mjs",
     "test:security-parity": "node scripts/test-security-parity.mjs",
     "test:cache-fence": "node scripts/test-cache-fence.mjs",
