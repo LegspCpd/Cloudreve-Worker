@@ -1,44 +1,17 @@
-# 构建检查 + 三平台部署（CF / EdgeOne / ESA）
-#
-# 为什么要在 CI 里发前端包：CF 的构建机拿不到「另一条流水线的缓存」，
-# 它只能按包名去 Release 下 —— 包名 = commit + 补丁内容哈希，而改过
-# frontend-patches 的那次提交，这个包正是**本次构建**产出的。所以那条 CF
-# 构建日志里出现「预构建包尚不存在 → 改从源码构建」是设计如此，不是故障；
-# 这次发出来之后，同指纹的后续构建都能秒级命中。
-#
-# 可选 Secrets / Variables：
-#   DATABASE_URL      主库连接串（deploy.mjs 写进 Worker 运行时 secret）
-#   KV_COUNT          要创建的 KV namespace 个数，1–5，默认 1
-#   R2_BIND           填 1 启用内置 R2（默认不绑，见 wrangler.toml）
-#   DB_FAILOVER       填 1 打开主库故障切换（慎用，见 README）
-#
-# 主备同步与「迁移检查」已移除：仓库 Secret 里的 DATABASE_URL 指向的库与生产
-# 不是同一个，对着一份空库做全量同步/结构校验没有任何意义。每日备份改成
-# Worker 自己的 cron 写 R2 快照（见 src/services/backup.ts，R2 未绑则跳过）。
-# ---------------------------------------------------------------------------
 name: Build & Deploy
 
-# 各 job 干什么，看 job 名就够了：
-#   Build Check            纯构建检查（类型检查 + 离线测试 + dry-run + 产物一致性）
-#   Deploy to Cloudflare   真的把 Worker 发到 CF（配了 CF secrets 才跑）
-#   EdgeOne Build Check    构建并校验 EdgeOne 产物，上传 artifact
-#   ESA Build Check        构建并校验 ESA 产物，上传 artifact
-#   Deploy to EdgeOne      用官方 CLI 把上一步的产物发到 EdgeOne Makers
+# 一条流水线按顺序做完：前端包 → 云函数产物 → 构建 → 部署。
+# 纯功能测试在 test.yml，那边不构建、不发 Release，两条流水线并行。
 #
-# EdgeOne 的国内站与国际站**构建产物完全相同**，只是部署目标账号不同，
-# 所以只有一个构建 job、一次部署；不按站点拆配置。
+# 产物同步放在最前面，是为了不再有第二条流水线往 main 追加提交：
+#   EdgeOne 的函数路由在构建前从仓库读 cloud-functions/[[default]].js，
+#   所以改了 src/ 或 api/ 之后产物必须先落库。以前这件事由独立的
+#   sync-artifact.yml 做，push 完再补一条 [skip ci] 提交 —— Cloudflare
+#   的构建面板上就多出一条「与上一条同名、被跳过」的记录，而且它和
+#   Build Check 用的前端变体不一致，产物在 cloudflare / vanilla 之间横跳。
+#   现在同一个 run 里先生成、有变化就提交并 push，后面的 job 按新 SHA 检出。
 #
-# 凭据（都是可选的，没配就跳过对应部署）：
-#   CF：       CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID
-#   EdgeOne：  两站可独立配，ID 填腾讯云 SecretId，KEY 填 SecretKey
-#              · EO_ID + EO_KEY            中国大陆站（edgeone.cloud.tencent.com）
-#              · EO_GOL_ID + EO_GOL_KEY    国际站（pages.edgeone.ai）
-#              两组都配就各部署一次；也可用 EDGEONE_API_TOKEN 代替（只发一站，
-#              站点看 vars EDGEONE_REGION）。官方 CLI 不认 AK/SK，所以部署走
-#              scripts/deploy-edgeone.mjs（官方 @edgeone/makers-sdk 两种都认）。
-#              工作空间 ID 由 DescribeZones(zone-type=pages) 自动查，也可用
-#              vars EO_ZONE_ID / EO_GOL_ZONE_ID 指定。
-#   ESA：      部署走 ESA 控制台的 GitHub 集成（esa.jsonc），CI 不部署。
+# 需要的 Secrets / Variables 见 DEPLOY.md 第 10 节。
 
 on:
   push:
@@ -46,23 +19,19 @@ on:
   pull_request:
   workflow_dispatch:
 
-# 安全修复：PR 事件跑的是 PR 提供的代码，统一只读；
-# 需要写 Release 的 frontend job 在 job 级单独提权，且仅 push/dispatch 生效。
+# 安全：PR 事件跑的是 PR 提供的代码，统一只读；
+# 需要写仓库的 artifact job 在 job 级单独提权，且不进 PR 提交流程。
 permissions:
   contents: read
 
 jobs:
   # ---------------------------------------------------------------------------
-  # 前置：确保前端预构建包就绪
+  # 1. 前端预构建包就绪
   #
-  # 每次流水线先跑这个 job，而不是让 build-check 自己去下载（下不到就源码构建）。
-  # build-frontend 的 check job 会比对「当前补丁指纹的包在不在 Release 里」：
-  #   · 在   → 十几秒结束（只 checkout + npm ci + 查一次 Release）
+  # build-frontend 的 check job 只比对「当前补丁指纹的包在不在 Release 里」：
+  #   · 在   → 十几秒结束（checkout + npm ci + 查一次 Release）
   #   · 不在 → 真构建并上传（改动过 frontend-patches / dep-pins 的情况）
-  # 于是「没改前端就不构建」是自动成立的，不需要额外的 paths 判断。
-  #
-  # 接着 build-check `needs` 它，测试/部署一定在包发布之后才开始 ——
-  # 这解决了两条流水线并行时「测试抢在包之前跑」的竞态。
+  # 于是「没改前端就不构建」自动成立，不需要额外的 paths 判断。
   # ---------------------------------------------------------------------------
   frontend:
     permissions:
@@ -74,27 +43,33 @@ jobs:
     uses: ./.github/workflows/build-frontend.yml
     secrets: inherit
 
-  build-check:
-    name: Build Check
+  # ---------------------------------------------------------------------------
+  # 2. 云函数产物
+  #
+  # push：生成后与仓库比对，有差异就提交并推回 main，输出新 SHA 给后面用。
+  # PR  ：只比对，不一致直接失败（PR 没有写权限，也不该往 main 推）。
+  #
+  # 变体钉死 cloudflare：产物内联 dist/index.html，而 index.html 因前端变体
+  # 不同（自愈脚本、占位符填充）。不钉死就会跟 Build Check 用两把尺子，
+  # 产物每次都对不上。
+  # ---------------------------------------------------------------------------
+  artifact:
+    name: Sync EdgeOne artifact
     needs: frontend
-    # frontend 被 skip（PR）或被跳过时也要继续跑，否则 PR 什么都不验证。
     if: always() && (needs.frontend.result == 'success' || needs.frontend.result == 'skipped')
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
     env:
-      # Frontend variant selector. Read from secrets or vars.
       OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
-      # EO 云函数产物内联了 dist/index.html，而 index.html 因前端 variant
-      # （cloudflare / vanilla 的自愈脚本、占位符填充）而不同。这里**钉死
-      # cloudflare**：检查必须与提交产物用同一把尺子，否则 PR/环境变量差异
-      # 会让 --check 报「产物已过期」假失败（2026-12-10 PR #6 踩过）。
-      # 不缓存 frontend：Release 下载 30 秒，换来「每次都是同一份产物」。
       FRONTEND_VARIANT: cloudflare
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # 迁移基线对比要能 `git show` 到 base 分支 / 上一个提交，
-          # 默认的 fetch-depth: 1 拿不到，会被脚本当作「基线不可用」跳过。
-          fetch-depth: 50
+          ref: ${{ github.event_name != 'pull_request' && github.ref_name || github.sha }}
+          fetch-depth: 0
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
@@ -104,205 +79,69 @@ jobs:
       - name: 安装依赖
         run: npm ci
 
-      - name: 类型检查
-        run: npm run typecheck
-      - name: 迁移文件 / 注册清单 / 自举标记一致性
-        # 传基线：PR 比 base 分支，push 比上一个提交。只改迁移不 bump marker
-        # 会在这里红灯（脚本只认 SQLSTATE 与内容哈希，不做文本猜测）。
-        env:
-          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD~1' }}
+      - name: Fetch frontend bundle
+        run: node scripts/fetch-frontend.mjs
+
+      - name: Rebuild cloud function artifact
+        run: node scripts/build-edgeone.mjs
+
+      - name: 同步产物
+        id: commit
         run: |
-          git fetch --no-tags --depth=50 origin "${{ github.base_ref || 'HEAD' }}" || true
-          node scripts/check-migrations.mjs --base "$BASE_REF"
-
-      # 数量来源优先级：仓库 Variables 的 KV_COUNT > 仓库里的 KV_COUNT 文件 > 默认 1。
-      # 注意：这里**不能**写成 `vars.KV_COUNT || '1'` —— 那样在未配置 Variables 时
-      # 会把 KV_COUNT 强制设成 '1'，反而覆盖掉仓库里已提交的 KV_COUNT 文件
-      # （环境变量优先级高于文件）。留空即不设置，让脚本自己去读文件。
-      - name: KV 绑定装配（校验 KV_COUNT 上限）
-        run: npm run kv:setup
-        env:
-          KV_COUNT: ${{ vars.KV_COUNT }}
-
-      # 这四个是纯离线测试（esbuild 打包后在内存里跑，不连任何外部服务），
-      # 覆盖多 KV 角色路由、主备切换的路由决策、用户/用户组两级缓存
-      # （含「8 个写方法是否都自动失效」——漏一个就是「改了不生效」甚至
-      # 封禁不生效的安全问题）、以及缓存清空/刷新（含最关键的一条：
-      # **清理绝不能碰自举标记**，否则每次冷启动都会重放自举把库打限流）。
-      # COPY 真机往返需要本机 PostgreSQL，跑不了，因此不进 CI。
-      - name: 多 KV / 主备路由 / 用户缓存 / 缓存清理回归测试
-        run: |
-          npm run test:kv-router
-          npm run test:db-failover
-          npm run test:user-cache
-          npm run test:cache-purge
-
-      # 干跑清理脚本：验证「缓存清单能被解析出来、角色映射没漂移」。
-      # 不清任何东西（--dry），也不需要 Cloudflare 凭据 —— 未开通 KV 时
-      # 它会因「toml 里没有真实 id」而跳过，同样是成功路径。
-      - name: 校验 KV 清理脚本（干跑，不实际清理）
-        run: npm run kv:purge:dry
-
-      # 递归路径 SQL 的语义回归：跑在 PGlite（WASM 真 Postgres）上，不需要数据库
-      # 服务。它守的是「路径不存在时不会返回父目录」这个安全性质 —— 2026-10-26
-      # 就是靠本地跑真库才发现 SQL 返回的是「走到最深的那一级」，必须配深度校验。
-      - name: 递归路径 SQL 回归
-        run: npm run test:sql-recursive
-
-      # 文件加密原语（AES-256-CTR）回归：守「前端块对齐分片加密 == 单流」与
-      # 「后端任意块边界流式解密能还原」这两条 —— 它们是加密文件能否下载的底线。
-      - name: 文件加密原语回归（含密钥信封加密）
-        run: npm run test:enc
-
-      # OIDC id_token 的 JWKS 验签：本地生成 RSA 密钥对构造真 JWT，
-      # 验证签名 / iss / aud / exp / nonce / alg=none 全部拦得住。
-      - name: OIDC id_token 验签回归
-        run: npm run test:oidc-verify
-
-      # SQL 适配层（postgres.js）：占位符生成、惰性查询、事务顺序/回滚。
-      # 它守住「换数据库驱动不改查询」这条 —— 所有 repo 都走同一个 Sql 接口。
-      - name: SQL 驱动适配层回归
-        run: npm run test:sql-adapter
-
-      # neon 1.x 起模板函数只能当标签模板调用，普通调用 sql('...', params)
-      # 会抛错。这个测试拦驱动发出的 HTTP 请求，守住 sqlForUrl 里的兼容层。
-      - name: Neon 1.x 调用形态回归
-        run: npm run test:neon-adapter
-
-      # 每日快照只在 R2 绑定时生效；这里验证「非备份时段不跑 / 同一天不重复 /
-      # 表缺失不中断」这几条分支，避免每小时 cron 白跑或重复写。
-      - name: 每日备份行为回归
-        run: npm run test:backup
-
-      # 数据库语义回归：用 PGlite（编译成 WASM 的真 Postgres）跑一遍
-      # migrations/*.sql 与那批 JSONB 单语句写路径（mergeSettings /
-      # applyGroupPack / tryDeductCredit / createFoldersIfAbsent 等）。
-      # 这同时验证「非 Neon 的 PostgreSQL 能整体建库」。
-      - name: 数据库语义回归（PGlite）
-        run: npm run test:sql-semantics
-
-      # 纯函数回归：目前是 Content-Disposition 生成（文件名是用户可控字符串，
-      # 直接拼进 HTTP 头，写错就是头注入或下载文件名乱码）。
-      - name: 纯函数回归
-        run: npm run test:lib
-
-      # 存储后端能力与文档一致性：真跑又拍云驱动的 416 / 文件大小 / 单分片，
-      # 并校验 SUPPORTED_POLICY_TYPES ↔ 驱动工厂 ↔ DEPLOY/README 不漂。
-      - name: 存储后端回归
-        run: npm run test:storage-matrix
-
-      # 桌面客户端枚举同步根时依赖的 ListResponse 契约：根 path 不带尾斜杠、
-      # parent 必须存在、空页不能把 total_items 退化成 0。
-      - name: 文件列表契约回归（桌面客户端）
-        run: npm run test:file-contract
-
-      # 三轮安全审计的契约断言（纯源码文本检查，零外部依赖）：
-      # 未验签模式、限速 fail-closed、cron 租约、支付状态机、收尾事务等。
-      - name: 安全审计契约
-        run: npm run test:security-fixes
-
-      # 「还原 Pro 功能」那批：分享白名单、OAuth state 签名、WOPI 另存为文件名
-      # 真跑一遍，其余挂在路由里的做接线断言。
-      - name: Pro 功能还原回归
-        run: npm run test:edge-pro
-
-      # 视频封面抓取脚本（在浏览器里跑的 ES5），用假 DOM 跑一遍
-      - name: 视频封面脚本回归
-        run: npm run test:video-cover
-
-      - name: 构建 + dry-run 检查（含拉取官方前端）
-        run: npm run build
-
-      # EdgeOne 云函数产物必须与 api/ + src/ 同步：函数路由在构建前从仓库
-      # 读取，产物没入库时 /api/* 会被 SPA fallback 回成 index.html，
-      # 前端拿 HTML 当 JSON 解析 → themes undefined 白屏（生产踩过）。
-      - name: EdgeOne 云函数产物一致性
-        run: node scripts/build-edgeone.mjs --check
-
-      # 前端预构建包（三版本）统一由 build-frontend.yml 构建并发布（每次构建
-      # 新建一个 release）。这里只消费，不再自己发布 —— 两边各发一份会在
-      # Release 上互相覆盖，且本地无法构建导致产物对不上。
-
-  # 真的把 Worker 发布到 Cloudflare；没配 CF secrets 时部署步骤跳过。
-  deploy-check:
-    name: Deploy to Cloudflare
-    runs-on: ubuntu-latest
-    needs: build-check
-    if: github.event_name != 'pull_request'
-    env:
-      # Frontend variant selector. Read from secrets or vars.
-      OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      DATABASE_URL: ${{ secrets.DATABASE_URL }}
-      DATABASE_URL_2: ${{ secrets.DATABASE_URL_2 }}
-      DATABASE_URL_3: ${{ secrets.DATABASE_URL_3 }}
-      DATABASE_URL_4: ${{ secrets.DATABASE_URL_4 }}
-      DATABASE_URL_5: ${{ secrets.DATABASE_URL_5 }}
-      DB_FAILOVER: ${{ vars.DB_FAILOVER }}
-      # 留空即不设置，让 setup-kv.mjs 去读仓库里的 KV_COUNT 文件。
-      KV_COUNT: ${{ vars.KV_COUNT }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: '24.24.0'
-          cache: npm
-
-      # 缓存官方前端产物：键里带上 fetch-frontend.mjs（内含固定的上游
-      # COMMIT）与 frontend-patches/ 的内容哈希 —— 前端内容只因这两者变化，
-      # 所以命中即可直接复用，省掉 Release 包下载或整段源码构建。
-      # build 与 deploy 两个 job 共用同一键，后者复用前者刚存好的。
-      - name: 缓存前端产物
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: frontend
-          key: frontend-${{ hashFiles('scripts/fetch-frontend.mjs', 'frontend-patches/**') }}-${{ env.OPEN_VIP == '1' && 'b' || 'a' }}
-
-      - name: 安装依赖
-        run: npm ci
-
-      - name: 检查是否已配置部署凭据
-        id: creds
-        run: |
-          if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ]; then
-            echo "ok=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ok=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not configured - skipping deploy; production stays on the previous build"
-            {
-              echo '## ⚠ Cloudflare not deployed'
-              echo ''
-              echo 'No credentials. This run only validated the build; the live Worker was NOT updated.'
-            } >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          if git diff --quiet -- 'cloud-functions/[[default]].js'; then
+            echo "artifact unchanged"
+            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "::error::cloud-functions/[[default]].js is stale - rebuild it and commit the result"
+            git --no-pager diff --stat -- 'cloud-functions/[[default]].js'
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add 'cloud-functions/[[default]].js'
+          git commit -m "chore: sync EdgeOne artifact [skip ci]"
+          for i in 1 2 3; do
+            if git push; then
+              echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "push rejected (attempt $i) - rebasing and retrying"
+            git fetch origin main
+            git rebase -X ours origin/main || { git rebase --abort; git reset --hard origin/main; exit 1; }
+            sleep 5
+          done
+          echo "::error::artifact sync failed after 3 attempts"
+          exit 1
 
-      - name: 真实部署（自动复用/创建 KV、R2）
-        if: steps.creds.outputs.ok == 'true'
-        run: node scripts/deploy.mjs
-
-  # -------------------------------------------------------------------------
-  # EdgeOne Makers：构建校验 + 一次部署。
-  # 国内站与国际站的构建产物完全相同，只是目标账号不同，所以不按站点拆配置。
-  # 项目名用 vars.EDGEONE_PROJECT 指定（默认 cloudreve-worker-edgeone）。
-  # ⚠️ 项目必须是「直接上传」类型；若仍绑着 Git 集成，push 会部署两遍。
-  # ⚠️ 项目名要填已有项目，CLI 找不到同名会自动新建（不带自定义域名和环境变量）。
-  # -------------------------------------------------------------------------
-  edgeone-build:
-    name: EdgeOne Build Check
+  # ---------------------------------------------------------------------------
+  # 3. 构建
+  #
+  # 检出 artifact job 输出的 SHA（含刚提交的产物），重新生成 dist/ 与产物、
+  # 组装成 EdgeOne 自包含部署目录，供后面的 EO 部署用。
+  # ---------------------------------------------------------------------------
+  build:
+    name: Build
+    needs: artifact
+    if: always() && needs.artifact.result == 'success'
     runs-on: ubuntu-latest
     env:
-      # Frontend variant selector. Read from secrets or vars.
       OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.artifact.outputs.sha }}
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24.24.0'
           cache: npm
 
+      # 键里带 fetch-frontend.mjs（内含固定的上游 COMMIT）与 frontend-patches/
+      # 的内容哈希：前端内容只因这两者变化，命中就直接复用，省掉下载或源码构建。
+      # deploy 两个 job 共用同一键，复用这里刚存好的。
       - name: 缓存前端产物
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -332,18 +171,79 @@ jobs:
           path: edgeone-publish/
           retention-days: 7
 
-  edgeone-deploy:
-    name: Deploy to EdgeOne
+  # ---------------------------------------------------------------------------
+  # 4. 部署：Cloudflare
+  # ---------------------------------------------------------------------------
+  deploy-cloudflare:
+    name: Deploy to Cloudflare
     runs-on: ubuntu-latest
-    needs: [build-check, edgeone-build]
+    needs: build
     if: github.event_name != 'pull_request'
     env:
-      # Frontend variant selector. Read from secrets or vars.
       OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
-      # EdgeOne 凭据。ID = 腾讯云 SecretId，KEY = SecretKey。
-      #   不带 GOL → 中国大陆站（edgeone.cloud.tencent.com）
-      #   带 GOL   → 国际站（pages.edgeone.ai）
-      # 两组独立：都配就各部署一次，只配一组就只发那个站。
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      DATABASE_URL_2: ${{ secrets.DATABASE_URL_2 }}
+      DATABASE_URL_3: ${{ secrets.DATABASE_URL_3 }}
+      DATABASE_URL_4: ${{ secrets.DATABASE_URL_4 }}
+      DATABASE_URL_5: ${{ secrets.DATABASE_URL_5 }}
+      DB_FAILOVER: ${{ vars.DB_FAILOVER }}
+      # 留空即不设置，让 setup-kv.mjs 去读仓库里的 KV_COUNT 文件。
+      KV_COUNT: ${{ vars.KV_COUNT }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.artifact.outputs.sha }}
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24.24.0'
+          cache: npm
+
+      - name: 缓存前端产物
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: frontend
+          key: frontend-${{ hashFiles('scripts/fetch-frontend.mjs', 'frontend-patches/**') }}-${{ env.OPEN_VIP == '1' && 'b' || 'a' }}
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 检查是否已配置部署凭据
+        id: creds
+        run: |
+          if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not configured - skipping deploy; production stays on the previous build"
+            {
+              echo '## ⚠ Cloudflare not deployed'
+              echo ''
+              echo 'No credentials. This run only validated the build; the live Worker was NOT updated.'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: 真实部署（自动复用/创建 KV、R2）
+        if: steps.creds.outputs.ok == 'true'
+        run: node scripts/deploy.mjs
+
+  # ---------------------------------------------------------------------------
+  # 5. 部署：EdgeOne
+  #
+  # 国内站与国际站的产物完全相同，只是账号不同。凭据见 DEPLOY.md 第 10 节：
+  #   EO_ID / EO_KEY            国内站      （ID = SecretId，KEY = SecretKey）
+  #   EO_GOL_ID / EO_GOL_KEY    国际站 pages.edgeone.ai
+  # 两组都配就各发一次，只配一组就只发那个站。
+  # ---------------------------------------------------------------------------
+  deploy-edgeone:
+    name: Deploy to EdgeOne
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.event_name != 'pull_request'
+    env:
+      OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
       EO_ID: ${{ secrets.EO_ID }}
       EO_KEY: ${{ secrets.EO_KEY }}
       EO_GOL_ID: ${{ secrets.EO_GOL_ID }}
@@ -356,10 +256,12 @@ jobs:
       EDGEONE_ENV: ${{ vars.EDGEONE_ENV }}
       EDGEONE_REGION: ${{ vars.EDGEONE_REGION }}
     steps:
-      # 必须 checkout：下面的 npm ci 要读 package.json / package-lock.json，
+      # 必须 checkout：npm ci 要读 package.json / package-lock.json，
       # deploy-edgeone.mjs 还要用 @edgeone/makers-sdk。这个 job 以前只要凭据
       # 缺失就整段跳过，缺 checkout 的问题一直没暴露。
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.artifact.outputs.sha }}
 
       - name: 检查部署凭据
         id: creds
