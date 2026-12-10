@@ -356,6 +356,11 @@ jobs:
       EDGEONE_ENV: ${{ vars.EDGEONE_ENV }}
       EDGEONE_REGION: ${{ vars.EDGEONE_REGION }}
     steps:
+      # 必须 checkout：下面的 npm ci 要读 package.json / package-lock.json，
+      # deploy-edgeone.mjs 还要用 @edgeone/makers-sdk。这个 job 以前只要凭据
+      # 缺失就整段跳过，缺 checkout 的问题一直没暴露。
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
       - name: 检查部署凭据
         id: creds
         run: |
