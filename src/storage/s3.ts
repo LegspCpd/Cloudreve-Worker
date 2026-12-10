@@ -162,8 +162,9 @@ export class S3CompatibleDriver implements StorageDriver {
 
   capabilities(): DriverCapabilities {
     return {
-      // 预签名 URL 直出，不需要 Worker 代理
-      proxyRequired: false,
+      // 默认预签名 URL 直出；策略开了 internal_proxy 时走 Worker 中转
+      // （对齐上游 entitysource：InternalProxy → 签名的 file/content 地址）
+      proxyRequired: this.settings.internal_proxy === true,
       uploadSentinelRequired: true,
       maxSourceExpire: 604800,
       thumbSupportedExts: this.settings.thumb_exts ?? [],
@@ -687,6 +688,9 @@ export class S3CompatibleDriver implements StorageDriver {
       const size = Number(pick(block, 'Size') || 0);
       const lastModified = new Date(pick(block, 'LastModified') || 0);
       if (!key) continue;
+      // 跳过 0 字节 "/" 结尾的占位对象：S3 控制台 / rclone 等工具建"目录"时
+      // 会生成这种对象，导入时会变成 0 字节的假目录行（对齐上游 50017060）
+      if (key.endsWith('/') && size === 0) continue;
       if (options.afterKey && key <= options.afterKey) continue;
       keys.push({ key, size, lastModified });
     }
@@ -743,7 +747,35 @@ export class S3CompatibleDriver implements StorageDriver {
           'response-content-disposition': attachmentDisposition(args.displayName),
         }
       : {};
+
+    // 下载限速：OSS / COS / 七牛支持在预签名 URL 上带限速参数（对齐上游
+    // 21cdafb2 / 3b8110b6）。上游约定：入参是字节/秒，转成 bit/秒后钳制到
+    // 各厂商支持的区间 [819200, 838860800]（1024 KB/s ~ 1 Gbps）。
+    const speedParam = this.trafficLimitParam();
+    if (args.speed > 0 && speedParam) {
+      let bits = args.speed * 8;
+      if (bits < 819200) bits = 819200;
+      if (bits > 838860800) bits = 838860800;
+      extraParams[speedParam] = String(bits);
+    }
     return this.presign('GET', this.objectUrl(source), expires, new Date(), extraParams);
+  }
+
+  /**
+   * 当前策略类型对应的下载限速 query 参数名；不支持的类型返回 null。
+   * OSS / COS / 七牛有官方限速参数；S3 通用 / KS3 / OBS / OneDrive 没有。
+   */
+  private trafficLimitParam(): string | null {
+    switch (this.type) {
+      case 'oss':
+        return 'x-oss-traffic-limit';
+      case 'cos':
+        return 'x-cos-traffic-limit';
+      case 'qiniu':
+        return 'X-Qiniu-Traffic-Limit';
+      default:
+        return null;
+    }
   }
 
   async thumb(): Promise<string | null> {
