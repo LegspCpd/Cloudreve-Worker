@@ -10,9 +10,10 @@
  *   tar           ✅     ✅    512 字节头，Range 随机读
  *   tar.gz/tgz    ✅     ✅    边解压边解析，不整包进内存
  *   gz            ✅     ✅    单文件
- *   tar.bz2/tbz2  ❌     ❌    bzip2 解码器未实现
- *   tar.xz/txz    ❌     ❌    xz 容器 + 多过滤器，未实现
- *   bz2 / xz      ❌     ❌    同上
+ *   tar.bz2/tbz2  ✅     ✅    内置 bzip2 解码器（Huffman → MTF → BWT → RLE1）
+ *   bz2           ✅     ✅    同上
+ *   tar.xz/txz    ✅     ✅    内置 LZMA2 解码器（复用 sevenzip.ts 那份）
+ *   xz            ✅     ✅    同上
  *
  * 「不支持」必须抛 `ZipError`（→ 40056），不能是裸 Error —— 否则会被
  * `fail()` 判成数据库错误，前端显示「数据库操作失败 (xxx)」。
@@ -24,6 +25,7 @@ import { readSevenZipDirectory } from './sevenzip';
 import { readRarDirectory } from './rar';
 import { parseTar, rangeByteSource, streamByteSource } from './tar';
 import { extractXz, MAX_XZ_EXTRACT_BYTES } from './xz';
+import { extractBzip2, MAX_BZ2_EXTRACT_BYTES } from './bzip2';
 
 export type { ArchiveEntry } from './zipread';
 export {
@@ -67,16 +69,21 @@ export function detectArchiveFormat(name: string): ArchiveFormat {
 
 /** 能随机读条目内容（解压）的格式。 */
 export function canExtractFormat(fmt: ArchiveFormat): boolean {
-  return (
-    fmt === 'zip' ||
-    fmt === '7z' ||
-    fmt === 'tar' ||
-    fmt === 'tar.gz' ||
-    fmt === 'gz' ||
-    // xz 必须整段进内存（格式不支持随机访问），但仍能解 —— 上限更严。
-    fmt === 'tar.xz' ||
-    fmt === 'xz'
-  );
+  switch (fmt) {
+    case 'zip':
+    case '7z':
+    case 'tar':
+    case 'tar.gz':
+    case 'gz':
+    // bz2 / xz 必须整段进内存（格式不支持随机访问），但仍能解 —— 上限更严。
+    case 'tar.bz2':
+    case 'bz2':
+    case 'tar.xz':
+    case 'xz':
+      return true;
+    default:
+      return false;
+  }
 }
 
 /** 浏览 / 解压都做不到时用这个文案，明确告诉用户下一步怎么做。 */
@@ -90,7 +97,7 @@ export function unsupportedMessage(fmt: ArchiveFormat): string {
       return 'Browsing RAR is supported, but extracting it is not (RAR uses a proprietary codec)';
     case 'tar.bz2':
     case 'bz2':
-      return 'bzip2 compression is not supported on the edge runtime; download the file and extract locally';
+      return 'This bzip2 archive exceeds the in-memory limit of the edge runtime or uses the legacy randomised format; download the file and extract locally';
     case 'tar.xz':
     case 'xz':
       return 'This xz file uses a filter chain (BCJ / Delta) or exceeds the in-memory limit of the edge runtime; download the file and extract locally';
@@ -169,12 +176,12 @@ export function gunzip(stream: ReadableStream<Uint8Array>): ReadableStream<Uint8
 }
 
 /**
- * 把整段流读成字节（xz 用：格式不支持随机访问，必须整包进内存）。
+ * 把整段流读成字节（bz2 / xz 用：格式不支持随机访问，必须整包进内存）。
  *
- * 上限按 `MAX_XZ_EXTRACT_BYTES` 的 4 倍卡「压缩包本身」的大小：压缩比再高也
- * 不该把几百 MB 的归档拖进 Worker。
+ * 上限按解压上限的 4 倍卡「压缩包本身」的大小：压缩比再高也不该把几百 MB
+ * 的归档拖进 Worker。
  */
-async function readAllBytes(src: ArchiveSource): Promise<Uint8Array> {
+async function readAllBytes(src: ArchiveSource, limit: number): Promise<Uint8Array> {
   const reader = (await src.openFull()).getReader();
   const parts: Uint8Array[] = [];
   let total = 0;
@@ -183,8 +190,8 @@ async function readAllBytes(src: ArchiveSource): Promise<Uint8Array> {
     if (done) break;
     parts.push(value);
     total += value.length;
-    if (total > MAX_XZ_EXTRACT_BYTES * 4) {
-      throw new ZipError('xz archive is too large to read into memory');
+    if (total > limit * 4) {
+      throw new ZipError('Archive is too large to read into memory');
     }
   }
   const out = new Uint8Array(total);
@@ -223,14 +230,29 @@ export async function listArchive(
     case 'gz':
       return [await readGzipEntry(src, opts.displayName ?? 'archive.gz')];
     case 'tar.xz': {
-      const tarBytes = extractXz(await readAllBytes(src));
+      const tarBytes = extractXz(await readAllBytes(src, MAX_XZ_EXTRACT_BYTES));
       return parseTar(rangeByteSource(memoryReader(tarBytes), tarBytes.length));
     }
     case 'xz': {
-      const bytes = extractXz(await readAllBytes(src));
+      const bytes = extractXz(await readAllBytes(src, MAX_XZ_EXTRACT_BYTES));
       return [
         {
           name: stripSuffix(opts.displayName ?? 'archive.xz', '.xz'),
+          size: bytes.length,
+          isDir: false,
+          mtime: new Date(0),
+        },
+      ];
+    }
+    case 'tar.bz2': {
+      const tarBytes = extractBzip2(await readAllBytes(src, MAX_BZ2_EXTRACT_BYTES));
+      return parseTar(rangeByteSource(memoryReader(tarBytes), tarBytes.length));
+    }
+    case 'bz2': {
+      const bytes = extractBzip2(await readAllBytes(src, MAX_BZ2_EXTRACT_BYTES));
+      return [
+        {
+          name: stripSuffix(opts.displayName ?? 'archive.bz2', '.bz2'),
           size: bytes.length,
           isDir: false,
           mtime: new Date(0),

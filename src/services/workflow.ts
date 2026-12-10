@@ -56,6 +56,7 @@ import {
 } from '../lib/tar';
 import { openSevenZip } from '../lib/sevenzip';
 import { extractXz } from '../lib/xz';
+import { extractBzip2 } from '../lib/bzip2';
 import { joinUnder, URI, validateName } from './uri';
 import { dispatchRemoteDownload, markDispatched } from './nodeTasks';
 import { assertSafeRemoteUrl, safeFetch, UnsafeRemoteUrlError, type SsrfOptions } from '../lib/ssrf';
@@ -606,16 +607,20 @@ export class WorkflowService {
       } else if (fmt === 'tar') {
         const entries = await parseTar(rangeByteSource(read, entity.size));
         await extractEntries(entries, (e) => readTarEntry(read, e as Parameters<typeof readTarEntry>[1]));
-      } else if (fmt === 'tar.xz' || fmt === 'xz') {
-        // xz 不支持随机访问：整包读进来解一层。解出来的 tar / 文件都在内存，
-        // 上限由 extractXz 的 MAX_XZ_EXTRACT_BYTES 卡住（64 MiB）。
+      } else if (fmt === 'tar.xz' || fmt === 'xz' || fmt === 'tar.bz2' || fmt === 'bz2') {
+        // xz / bz2 不支持随机访问：整包读进来解一层。解出来的 tar / 文件都在
+        // 内存，上限由各自的 MAX_*_EXTRACT_BYTES 卡住（64 MiB）。
         const compressed = await drain(await source.openFull());
-        const plain = extractXz(compressed);
+        const plain =
+          fmt === 'tar.xz' || fmt === 'xz'
+            ? extractXz(compressed)
+            : extractBzip2(compressed);
         const memRead = async (s: number, e: number) => plain.slice(s, e + 1);
 
-        if (fmt === 'xz') {
+        if (fmt === 'xz' || fmt === 'bz2') {
+          const suffix = fmt === 'xz' ? /\.xz$/i : /\.bz2$/i;
           const segs =
-            safeEntryPath(file.name.replace(/\.xz$/i, ''), true) ??
+            safeEntryPath(file.name.replace(suffix, ''), true) ??
             safeEntryPath(`${file.name}.out`, true);
           if (!segs) throw Err.param('Archive entry has an unsafe path');
           const target = joinUnder(dstUri, segs);
