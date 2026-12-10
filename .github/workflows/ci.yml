@@ -359,6 +359,28 @@ jobs:
       - name: 检查部署凭据
         id: creds
         run: |
+          # ID 填 SecretId、KEY 填 SecretKey。填错最常见的是把 Key 那栏写成 ID，
+          # 签名失败只会回一句 auth failure，看不出是填错了 —— 这里当场拦。
+          bad=0
+          if [ -n "$EO_ID" ] || [ -n "$EO_KEY" ]; then
+            if [ -z "$EO_ID" ] || [ -z "$EO_KEY" ]; then
+              echo "::error::国内站 EO_ID / EO_KEY 只配了一个，两个都要填"
+              bad=1
+            elif [ "$EO_ID" = "$EO_KEY" ]; then
+              echo "::error::国内站 EO_KEY 和 EO_ID 是同一个值 —— KEY 要填 SecretKey，不是 SecretId"
+              bad=1
+            fi
+          fi
+          if [ -n "$EO_GOL_ID" ] || [ -n "$EO_GOL_KEY" ]; then
+            if [ -z "$EO_GOL_ID" ] || [ -z "$EO_GOL_KEY" ]; then
+              echo "::error::国际站 EO_GOL_ID / EO_GOL_KEY 只配了一个，两个都要填"
+              bad=1
+            elif [ "$EO_GOL_ID" = "$EO_GOL_KEY" ]; then
+              echo "::error::国际站 EO_GOL_KEY 和 EO_GOL_ID 是同一个值 —— KEY 要填 SecretKey，不是 SecretId"
+              bad=1
+            fi
+          fi
+          if [ "$bad" = "1" ]; then exit 1; fi
           cn=false; intl=false
           if [ -n "$EO_ID" ] && [ -n "$EO_KEY" ]; then cn=true; fi
           if [ -n "$EO_GOL_ID" ] && [ -n "$EO_GOL_KEY" ]; then intl=true; fi

@@ -341,7 +341,7 @@ CI 会把同一份产物发到两个站，各发一次。GitHub → Settings →
 | `EO_ID` / `EO_KEY` | 腾讯云 SecretId / SecretKey | 国内站 edgeone.cloud.tencent.com |
 | `EO_GOL_ID` / `EO_GOL_KEY` | 腾讯云 SecretId / SecretKey | 国际站 pages.edgeone.ai |
 
-只配一组就只发那个站。
+只配一组就只发那个站。SecretId 以 `AKID` 开头，SecretKey 是 32 位随机串；填反了 CI 会直接报错（两边填成同一个值会被拦下）。
 
 Variables（不是 Secret）里可选：
 
