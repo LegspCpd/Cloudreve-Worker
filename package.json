@@ -69,6 +69,7 @@
     "test:group-policies": "node test/group-policies-contract.mjs",
     "test:hashid": "node test/hashid-contract.mjs",
     "test:2fa-flow": "node test/twofa-flow-contract.mjs",
+    "test:oidc-status": "node test/oidc-status-contract.mjs",
     "test:auth-epoch": "node scripts/test-auth-epoch.mjs",
     "test:security-parity": "node scripts/test-security-parity.mjs",
     "test:cache-fence": "node scripts/test-cache-fence.mjs",
