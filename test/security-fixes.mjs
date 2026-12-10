@@ -11,6 +11,11 @@ import * as esbuild from 'esbuild';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.dirname(HERE);
 const read = (p) => readFileSync(path.join(ROOT, p), 'utf8');
+// 迁移检查挪到 test.yml（构建/部署在 ci.yml，纯测试在 test.yml）。断言不钉
+// 具体文件名，两个工作流里出现即可 —— 以后调整分工不会再误报。
+const workflowYml = ['ci.yml', 'test.yml']
+  .map((f) => read(`.github/workflows/${f}`))
+  .join('\n');
 let pass = 0, fail = 0;
 const check = (name, ok, detail) => {
   if (ok) { pass += 1; console.log('ok   ' + name); }
@@ -53,7 +58,7 @@ check('7 部署后才清缓存', read('scripts/deploy.mjs').includes('KV_PURGE_A
 check('7 分页不再重复第一页', read('scripts/kv-purge-refill.mjs').includes('refusing to repeat page 1'));
 check('8 DNS 解析后校验', read('src/lib/ssrf.ts').includes('resolveAndCheckHost'));
 check('8 allowedHosts 标注高风险', read('src/lib/ssrf.ts').includes('高风险管理员配置'));
-check('11 迁移账本与 CI 校验', read('src/db/provision.ts').includes('schema_migrations') && read('.github/workflows/ci.yml').includes('check-migrations.mjs'));
+check('11 迁移账本与 CI 校验', read('src/db/provision.ts').includes('schema_migrations') && workflowYml.includes('check-migrations.mjs'));
 check('12 文档说明备份范围与支付恢复', read('DEPLOY.md').includes('完整数据库备份') && read('DEPLOY.md').includes('已付未履行'));
 
 // 动态：localhost 解析后必须被拒（Node 运行时）
@@ -135,7 +140,7 @@ check('R12 租约表存在', read('migrations/0025_cron_lease.sql').includes('CR
 const provisionSrc = read('src/db/provision.ts');
 check('R13 幂等判定只认 SQLSTATE', provisionSrc.includes('BENIGN_SQLSTATES') && !/return \/already exists\|duplicate\/i\.test\(msg\)/.test(provisionSrc));
 check('R13 账本只记成功项', provisionSrc.includes('applied.push(name)'));
-check('R13 CI 传基线', read('.github/workflows/ci.yml').includes('--base "$BASE_REF"'));
+check('R13 CI 传基线', workflowYml.includes('--base "$BASE_REF"'));
 check('R13 脚本支持 --base', read('scripts/check-migrations.mjs').includes("indexOf('--base')"));
 
 // 14 缓存探测端点要管理员

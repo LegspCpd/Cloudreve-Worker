@@ -334,12 +334,28 @@ jobs:
 
       - name: 部署到 EdgeOne（国际站）
         if: steps.creds.outputs.intl == 'true'
+        # 国际站失败不拖垮整条流水线：凭据能查到工作空间、但调部署接口被 CAM
+        # 拒的情况很常见（密钥属于子账号却没授 Makers 权限）。这里降级成警告 +
+        # summary，免得一次权限没配好让每次 push 都红。
+        continue-on-error: true
         env:
           EDGEONE_REGION: global
           EO_ID: ${{ secrets.EO_GOL_ID }}
           EO_KEY: ${{ secrets.EO_GOL_KEY }}
           EO_ZONE_ID: ${{ vars.EO_GOL_ZONE_ID }}
-        run: node scripts/deploy-edgeone.mjs
+        run: |
+          code=0
+          node scripts/deploy-edgeone.mjs || code=$?
+          if [ "$code" -eq 0 ]; then exit 0; fi
+          echo "::warning::EdgeOne 国际站部署失败（exit $code）：多半是这组密钥缺 EdgeOne Makers 的 CAM 授权，或工作空间不属于该账号。"
+          {
+            echo '## ⚠ EdgeOne 国际站未部署'
+            echo ''
+            echo '凭据能查到工作空间，但调部署接口被拒。检查腾讯云 CAM 策略或工作空间归属。'
+            echo ''
+            echo '国内站与 Cloudflare 不受影响。'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$code"
 
       - name: 部署到 EdgeOne（API Token）
         if: steps.creds.outputs.cn == 'false' && steps.creds.outputs.intl == 'false' && env.EDGEONE_API_TOKEN != ''
