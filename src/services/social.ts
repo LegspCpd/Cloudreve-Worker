@@ -255,6 +255,17 @@ export async function handleQqCallback(
     // 建出来了，邮箱唯一约束会在这里炸。此时不该 500，直接复用已有账号。
     const again = await ctx.users.byEmailWithGroup(syntheticEmail).catch(() => null);
     if (!again) throw e;
+    // ⚠️ 复用前必须查状态。`byEmailWithGroup` 只按邮箱 + deleted_at 过滤，
+    // 不看 status —— 不判的话，被封禁（manual_banned / sys_banned / inactive）
+    // 的账号只要重新走一次社交授权，就会在注册撞唯一约束时被当成「已存在的
+    // 账号」直接登录，等于绕过封禁。OIDC 那条同款路径也有这个问题（已修）。
+    if (again.status !== 'active') {
+      logAudit(ctx, 'user_login_failed', again.id, {
+        reason: 'social_register_conflict_inactive',
+        provider: 'qq',
+      });
+      throw new AppError(CodeUserBaned, 'Account is not active');
+    }
     user = again;
   }
   if (avatar) {
