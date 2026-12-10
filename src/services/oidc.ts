@@ -337,6 +337,19 @@ export async function handleCallback(
     // 只有 IdP 验过这个邮箱才允许复用（否则等于凭未验证邮箱接管账号）。
     const again = emailVerified ? await ctx.users.byEmail(email).catch(() => null) : null;
     if (!again) throw e;
+    // ⚠️ 复用前必须查状态。`byEmail` 只按 email + deleted_at 过滤，**不看
+    // status** —— 不判的话，一个被封禁（manual_banned / sys_banned / inactive）
+    // 的账号只要走 OIDC 自动注册撞上唯一约束，就会被当成「已存在的账号」
+    // 直接登录并签发 token，等于绕过封禁。本函数其它复用路径（已绑定账号、
+    // 按邮箱自动关联）都判了 status，这里不能漏。
+    if (again.status !== 'active') {
+      logAudit(ctx, 'user_login_failed', again.id, {
+        reason: 'oidc_register_conflict_inactive',
+        issuer,
+        subject,
+      });
+      throw new AppError(CodeUserBaned, 'Account is not active');
+    }
     user = again;
   }
   await ctx.files.ensureRoot(user.id);
