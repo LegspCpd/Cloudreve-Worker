@@ -102,21 +102,29 @@ interface PaxAttrs {
   mtime?: number;
 }
 
-/** pax 记录格式：`<总长> <key>=<value>\n`，总长含自身。 */
+/** pax 记录格式：`<总长> <key>=<value>\n`，总长是**字节数**、含自身。
+ *
+ *  记录长度按字节计，所以必须直接在字节数组上切分。早期版本先把整块 decode 成
+ *  UTF-16 字符串再用字符下标 `slice(sp + 1, pos + len - 1)`，中文/emoji 这类
+ *  多字节字符会让下标错位：截短的值带尾部 `\n` 或半截字符，路径对不上原文件。
+ */
 function parsePax(data: Uint8Array): PaxAttrs {
   const out: PaxAttrs = {};
-  const text = decodeUtf8(data);
   let pos = 0;
-  while (pos < text.length) {
-    const sp = text.indexOf(' ', pos);
-    if (sp < 0) break;
-    const len = Number.parseInt(text.slice(pos, sp), 10);
-    if (!Number.isFinite(len) || len <= 0) break;
-    const record = text.slice(sp + 1, pos + len - 1); // 去掉结尾 \n
-    const eq = record.indexOf('=');
+  while (pos < data.length) {
+    // 读十进制长度，直到空格
+    let sp = pos;
+    while (sp < data.length && data[sp] !== 0x20) sp += 1;
+    if (sp >= data.length) break;
+    const len = Number.parseInt(decodeUtf8(data.subarray(pos, sp)), 10);
+    if (!Number.isFinite(len) || len <= 0 || pos + len > data.length) break;
+    // 去掉结尾的 \n（按字节切）
+    const record = data.subarray(sp + 1, pos + len - 1);
+    let eq = 0;
+    while (eq < record.length && record[eq] !== 0x3d) eq += 1;
     if (eq > 0) {
-      const key = record.slice(0, eq);
-      const value = record.slice(eq + 1);
+      const key = decodeUtf8(record.subarray(0, eq));
+      const value = decodeUtf8(record.subarray(eq + 1));
       if (key === 'path') out.path = value;
       else if (key === 'linkpath') out.linkpath = value;
       else if (key === 'size') {
