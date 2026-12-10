@@ -11,7 +11,7 @@
 import { AppContext } from './context';
 import { logAudit } from './audit';
 import { warmUserCache } from './userCache';
-import type { GroupRow, UserRow, UserWithGroup } from '../db/types';
+import type { GroupRow, StoragePolicyRow, UserRow, UserWithGroup } from '../db/types';
 import { BooleanSet, GroupPermission } from '../lib/boolset';
 import {
   AppError,
@@ -40,6 +40,25 @@ import { randomString } from '../lib/crypto';
 import { generateTotpSecret, validateTotp } from '../lib/totp';
 import { MailService } from './mail';
 import { kvFor } from '../lib/kvRouter';
+
+/** 头像对象键前缀：所有本地头像都落在 `avatar/<uid>/<时间戳>.<ext>`。 */
+const AVATAR_R2_PREFIX = 'r2://';
+const AVATAR_POLICY_PREFIX = 'policy://';
+
+/**
+ * 头像是否由本站存储托管。`r2://` 是旧格式（内置 R2），`policy://` 是
+ * 任意存储策略上的对象。外链（QQ / OIDC 头像）不算。
+ */
+function isLocalAvatarRef(avatar: string): boolean {
+  return avatar.startsWith(AVATAR_R2_PREFIX) || avatar.startsWith(AVATAR_POLICY_PREFIX);
+}
+
+/** 头像引用 → 8 位十六进制版本号（只用于给 URL 打角标，不是安全用途）。 */
+function avatarVersion(ref: string): string {
+  let h = 5381;
+  for (let i = 0; i < ref.length; i++) h = ((h << 5) + h + ref.charCodeAt(i)) >>> 0;
+  return h.toString(16).padStart(8, '0');
+}
 
 /**
  * 两步验证会话的有效期（秒）。
@@ -168,8 +187,12 @@ export class UserService {
       res.email = user.email;
     }
 
-    if (user.avatar) {
-      res.avatar = user.avatar;
+    // 头像统一输出**可直接加载的地址**，不要吐内部引用（r2:// 或 policy://）。
+    // 官方前端拿到非 http 开头的值只会拼站内兜底路径，遇到 policy:// 这种新格式
+    // 就会拼出坏 URL；这里直接给出站内地址或外链，两端都省事。
+    const avatarUrl = user.avatar ? this.buildAvatarUrl(user) : '';
+    if (avatarUrl) {
+      res.avatar = avatarUrl;
     }
 
     if (g) {
@@ -958,12 +981,34 @@ export class UserService {
     await this.ctx.users.mergeSettings(user.id, { pined: list });
   }
 
-  /** 头像地址。原版支持 gravatar 与本地头像两种。 */
+  /**
+   * 头像地址。四种来源必须分开处理，混在一起会死循环：
+   *   - `r2://...` 内置 R2 → 站内 `/user/avatar/:id`
+   *   - `policy://<id>/<key>` 任意存储策略 → 站内 `/user/avatar/:id`
+   *   - `https://...` 第三方登录带来的外链（QQ / OIDC）→ **原样返回**
+   *   - 其它/空 → gravatar 默认图
+   *
+   * 原来的实现只要 `avatar` 非空就返回站内地址。而 `/user/avatar/:id` 只认
+   * 本地引用，读不到又会回调本函数重新拼出同一个站内地址 —— 302 指向自己，
+   * 浏览器跟到底也只能显示默认头像。QQ 登录写入的外链头像正好踩中这条。
+   */
   buildAvatarUrl(user: UserRow): string {
-    if (user.avatar) {
+    const avatar = user.avatar ?? '';
+    if (isLocalAvatarRef(avatar)) {
       const base = this.ctx.settings.siteUrl.replace(/\/+$/, '');
-      return `${base}/api/v4/user/avatar/${this.ctx.codec.encodeUserID(user.id)}`;
+      // 带版本参数：头像接口的地址固定是 /user/avatar/:id，换头像后 URL 不变，
+      // 浏览器/CND 会继续用旧图。版本取自 avatar 引用（新上传的 key 带时间戳），
+      // 换一次就换一个 URL，缓存问题自然消失。
+      return `${base}/api/v4/user/avatar/${this.ctx.codec.encodeUserID(user.id)}?v=${avatarVersion(avatar)}`;
     }
+    // 只接受 https 外链：http 头像在 https 页面上会被浏览器当混合内容拦掉，
+    // 不如直接退默认图，至少不会白屏。
+    if (/^https:\/\//i.test(avatar)) return avatar;
+    return this.buildGravatarUrl(user);
+  }
+
+  /** gravatar 默认头像（读不到本地头像时的唯一兜底）。 */
+  buildGravatarUrl(user: UserRow): string {
     const server = this.ctx.settings.get('gravatar_server', 'https://www.gravatar.com/');
     // 必须用邮箱的 MD5（gravatar 标准就是这么算的）。原来直接把邮箱拼进 URL，
     // 而 /user/info/:id 是公开接口 —— 匿名就能批量拿到全站（含管理员）邮箱。
@@ -971,40 +1016,123 @@ export class UserService {
     return `${server.replace(/\/+$/, '')}/avatar/${digest}?d=mp`;
   }
 
-  /** 上传头像到 R2。 */
+  /**
+   * 上传头像。
+   *
+   * 落盘位置**不写死 R2**：有可用存储策略（用户选的那条，否则组的第一条）就
+   * 存进策略，没策略时才回落内置 R2。只绑了 COS/OBS/S3 的部署原来根本传不了
+   * 头像（直接 400xx），这条是用户明确提的。
+   */
   async uploadAvatar(body: ArrayBuffer, contentType: string): Promise<void> {
     const user = this.ctx.requireUser();
-    // R2 是可选绑定（R2 去强制化）：没绑时明确报错而不是 undefined 引用炸 500。
-    if (!this.ctx.env.R2) {
-      throw new AppError(
-        CodeFeatureNotEnabled,
-        'Avatar storage requires an R2 binding (wrangler.toml [[r2_buckets]]); ' +
-          'deploy without one and avatar upload stays disabled',
-      );
-    }
     const maxSize = this.ctx.settings.getInt('avatar_size', 4194304);
     if (body.byteLength > maxSize) {
       throw new AppError(40049, `Avatar size exceeds ${maxSize} bytes`);
     }
-    const key = `avatar/${user.id}`;
-    await this.ctx.env.R2.put(key, body, { httpMetadata: { contentType } });
-    await this.ctx.users.updateProfile(user.id, { avatar: `r2://${key}` });
+    if (!contentType.startsWith('image/')) {
+      throw new AppError(40049, 'Avatar must be an image');
+    }
+
+    // 版本化 key：老实现固定写 `avatar/<id>` 且响应带 `max-age=86400`，
+    // 换头像后浏览器/CDN 还会拿旧图好几天，用户看到的就是「上传了但还是默认头像」。
+    // key 带时间戳之后 URL 变了，长缓存不再是问题，旧对象顺手删掉。
+    const ext = contentType.includes('png')
+      ? '.png'
+      : contentType.includes('webp')
+        ? '.webp'
+        : contentType.includes('gif')
+          ? '.gif'
+          : '.jpg';
+    const key = `avatar/${user.id}/${Date.now()}${ext}`;
+
+    let policy: StoragePolicyRow | null = null;
+    try {
+      policy = await this.ctx.preferredPolicy(user);
+    } catch {
+      // 组没绑任何存储策略：退回内置 R2（如果绑了）
+      policy = null;
+    }
+
+    let ref: string;
+    if (policy) {
+      const driver = this.ctx.driverFor(policy);
+      await driver.put(
+        {
+          savePath: key,
+          fileName: key.slice(key.lastIndexOf('/') + 1),
+          size: body.byteLength,
+          mimeType: contentType,
+          overwrite: false,
+        },
+        new Response(body).body!,
+        body.byteLength,
+      );
+      ref = `${AVATAR_POLICY_PREFIX}${policy.id}/${key}`;
+    } else if (this.ctx.env.R2) {
+      await this.ctx.env.R2.put(key, body, { httpMetadata: { contentType } });
+      ref = `${AVATAR_R2_PREFIX}${key}`;
+    } else {
+      throw new AppError(
+        CodeFeatureNotEnabled,
+        'No storage policy is available for this account; bind R2 or add an S3-compatible policy first',
+      );
+    }
+
+    const previous = user.avatar;
+    await this.ctx.users.updateProfile(user.id, { avatar: ref });
+    if (previous && previous !== ref) {
+      await this.deleteAvatarObject(previous).catch(() => undefined);
+    }
     logAudit(this.ctx, 'change_avatar', user.id);
   }
 
+  /** 删除一份本地头像对象（换头像后清旧的；外链头像不动）。 */
+  private async deleteAvatarObject(ref: string): Promise<void> {
+    if (ref.startsWith(AVATAR_R2_PREFIX)) {
+      if (this.ctx.env.R2) await this.ctx.env.R2.delete(ref.slice(AVATAR_R2_PREFIX.length));
+      return;
+    }
+    if (!ref.startsWith(AVATAR_POLICY_PREFIX)) return;
+    const rest = ref.slice(AVATAR_POLICY_PREFIX.length);
+    const slash = rest.indexOf('/');
+    if (slash <= 0) return;
+    const policy = await this.ctx.policies.byId(Number(rest.slice(0, slash))).catch(() => null);
+    if (!policy) return;
+    await this.ctx.driverFor(policy).delete([rest.slice(slash + 1)]);
+  }
+
+  /**
+   * 读头像对象。本地引用两种：内置 R2 与存储策略上的对象。
+   * 取不到（策略被删、对象丢了、R2 没绑）返回 null，由路由回退到 gravatar。
+   */
   async getAvatar(userHashId: string): Promise<{ body: ReadableStream; contentType: string } | null> {
     const uid = this.ctx.codec.decodeUserID(userHashId);
     if (uid === null) return null;
-    if (!this.ctx.env.R2) return null; // 未绑 R2 的部署没有头像
     const user = await this.ctx.users.byId(uid);
-    if (!user?.avatar?.startsWith('r2://')) return null;
-    const key = user.avatar.slice('r2://'.length);
-    const obj = await this.ctx.env.R2.get(key);
-    if (!obj) return null;
-    return {
-      body: obj.body,
-      contentType: obj.httpMetadata?.contentType ?? 'application/octet-stream',
-    };
+    if (!user?.avatar) return null;
+
+    if (user.avatar.startsWith(AVATAR_R2_PREFIX)) {
+      if (!this.ctx.env.R2) return null;
+      const obj = await this.ctx.env.R2.get(user.avatar.slice(AVATAR_R2_PREFIX.length));
+      if (!obj) return null;
+      return { body: obj.body, contentType: obj.httpMetadata?.contentType ?? 'image/jpeg' };
+    }
+
+    if (user.avatar.startsWith(AVATAR_POLICY_PREFIX)) {
+      const rest = user.avatar.slice(AVATAR_POLICY_PREFIX.length);
+      const slash = rest.indexOf('/');
+      if (slash <= 0) return null;
+      const policyId = Number(rest.slice(0, slash));
+      const key = rest.slice(slash + 1);
+      if (!Number.isFinite(policyId) || !key) return null;
+      const policy = await this.ctx.policies.byId(policyId).catch(() => null);
+      if (!policy) return null;
+      const obj = await this.ctx.driverFor(policy).get(key, null).catch(() => null);
+      if (!obj) return null;
+      return { body: obj.body, contentType: obj.contentType ?? 'image/jpeg' };
+    }
+
+    return null;
   }
 
   // -------------------------------------------------------------------------

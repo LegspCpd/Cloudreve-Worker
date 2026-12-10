@@ -51,7 +51,7 @@ import { resolveDb, type DbHandle } from './shard';
 // 都必须 bump 这里的版本号。ensureSettings 只在「flag 不存在」时跑一次，
 // 不 bump 的话老部署永远补不上新增的设置行 —— 管理端读 values.xxx 得到
 // undefined 就会在渲染阶段崩（v20 → v21 就是因为 siteURL 缺失导致整页白屏）。
-export const BOOTSTRAP_FLAG = 'bootstrap:done:v27';
+export const BOOTSTRAP_FLAG = 'bootstrap:done:v28';
 
 const MIGRATIONS: ReadonlyArray<readonly [name: string, sqlText: string]> = [
   ['0001_init.sql', m0001],
@@ -397,15 +397,20 @@ async function patchModel3DViewer(db: DbHandle): Promise<void> {
         let hex = '';
         for (const b of bytes) hex += b.toString(16).padStart(2, '0');
 
+        // ⚠️ 只能 DO NOTHING，不能 DO UPDATE。
+        //
+        // 这三个组（尤其 User 组）的容量、权限位、回收站保留天数都是管理员在
+        // 后台改过的**用户数据**。原实现用 DO UPDATE 无条件覆盖，于是每次
+        // BOOTSTRAP_FLAG 变更（每次发版）都把 User 组容量打回 1GB、把自定义
+        // 权限与 settings 全部重置 —— 用户明明上传了几十 G，部署一次就变成
+        // 「空间已满、什么都传不上去」。
+        //
+        // 缺新权限位时由管理员在后台勾选，或用一次性迁移补，不再靠每次自举覆盖。
         return sql`
           INSERT INTO groups (id, name, max_storage, speed_limit, permissions, settings, storage_policy_id)
           VALUES (${group.id}, ${group.name}, ${group.maxStorage}, NULL, ${`\\x${hex}`}::bytea,
                   ${JSON.stringify(group.settings)}::jsonb, NULL)
-          ON CONFLICT (id) DO UPDATE SET
-            name = EXCLUDED.name,
-            max_storage = EXCLUDED.max_storage,
-            permissions = EXCLUDED.permissions,
-            settings = EXCLUDED.settings
+          ON CONFLICT (id) DO NOTHING
         `;
       }),
       // 让自增序列跟在手工指定的 id 之后，避免后续插入主键冲突
@@ -488,6 +493,18 @@ async function patchModel3DViewer(db: DbHandle): Promise<void> {
       ON CONFLICT (guid) DO NOTHING
     `;
   }
+
+  // 数据修复：存量的 http:// 头像一律升级成 https://。
+  //
+  // QQ 互联的 `figureurl_qq_1` 等字段返回的是 http 地址，早先登录流程原样写进了
+  // users.avatar。https 站点上这类图片会被浏览器按混合内容拦掉 —— 表现为
+  // 「明明有头像，界面却永远是默认图」。qlogo.cn 同时支持 https，直接换协议即可。
+  // 幂等：升级后不再命中 http:// 前缀。
+  await sql`
+    UPDATE users
+    SET avatar = 'https://' || substr(avatar, 8), updated_at = now()
+    WHERE avatar LIKE 'http://%'
+  `;
 
   // 数据修复：早期 PATCH /admin/settings 没解包 `settings` 键，前端「确认站点
   // URL」弹窗提交的 `{settings: {siteURL: ...}}` 被当成名为 "settings" 的单条

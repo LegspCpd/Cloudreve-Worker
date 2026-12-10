@@ -139,16 +139,20 @@ userRoutes.get('/avatar/:id', async (c) => {
   const ctx = ctxOf(c);
   const avatar = await new UserService(ctx).getAvatar(c.req.param('id'));
   if (!avatar) {
-    // 没有上传过头像时重定向到 gravatar（原版行为）
+    // 没有上传过头像 / 头像对象取不到时重定向到 gravatar（原版行为）。
+    // ⚠️ 这里**不能**再调 buildAvatarUrl：本地引用（r2://、policy://）会拼回
+    // 本站同一个 /user/avatar/:id 地址，形成 302 指自己的死循环。
     const uid = ctx.codec.decodeUserID(c.req.param('id'));
     const user = uid !== null ? await ctx.users.byId(uid) : null;
     if (!user) return fail(c, Err.userNotFound());
-    return c.redirect(new UserService(ctx).buildAvatarUrl(user), 302);
+    return c.redirect(new UserService(ctx).buildGravatarUrl(user), 302);
   }
   return new Response(avatar.body, {
     headers: {
       'Content-Type': avatar.contentType,
-      'Cache-Control': 'public, max-age=86400',
+      // 头像是固定地址（/user/avatar/:id），换头像时 URL 不变 —— 长缓存会让
+      // 用户上传完仍看到旧图。5 分钟是「能缓存」与「换完基本立刻可见」的折中。
+      'Cache-Control': 'private, max-age=300',
     },
   });
 });

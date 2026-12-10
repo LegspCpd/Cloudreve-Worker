@@ -258,10 +258,16 @@ export async function handleQqCallback(
     user = again;
   }
   if (avatar) {
-    try {
-      await ctx.users.updateProfile(user.id, { avatar });
-    } catch {
-      /* 头像写入失败不致命 */
+    // QQ 老接口回的是 `http://thirdqq.qlogo.cn/...`。https 站点上 http 图片
+    // 会被当混合内容拦掉（用户看到的就是「没有头像」），统一升级到 https；
+    // 非 http(s) 的地址直接丢弃，绝不把不可加载的 URL 写进用户资料。
+    const normalized = normalizeSocialAvatar(avatar);
+    if (normalized) {
+      try {
+        await ctx.users.updateProfile(user.id, { avatar: normalized });
+      } catch {
+        /* 头像写入失败不致命 */
+      }
     }
   }
   await ctx.files.ensureRoot(user.id);
@@ -277,8 +283,23 @@ export async function handleQqCallback(
   return { user, returnTo: loginState.return_to, isNew: true };
 }
 
-/** 从站点 URL 解析主机名，作为合成邮箱的域名。 */
-function hostOf(ctx: AppContext): string {
+/**
+ * 社交平台头像地址归一化。
+ *
+ * QQ 的 `figureurl_qq_1` 等字段是 `http://` 地址；写进用户资料后前端拿到的
+ * 就是不可加载的混合内容。这里统一升级到 https（qlogo.cn 支持），非 http(s)
+ * 的返回值一律丢弃。
+ */
+function normalizeSocialAvatar(raw: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^https:\/\//i.test(trimmed)) return trimmed;
+  if (/^http:\/\//i.test(trimmed)) return `https://${trimmed.slice('http://'.length)}`;
+  return null;
+}
+
+/** 从站点 URL 解析主机名，作为合成邮箱的域名。 */function hostOf(ctx: AppContext): string {
   const raw = ctx.settings.siteUrl.replace(/\/+$/, '');
   if (!raw) return 'cloudreve.local';
   try {

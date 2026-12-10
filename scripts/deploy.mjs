@@ -227,14 +227,12 @@ console.log('▶ 2/6 checking R2 (optional, unbound by default)…');
       if (created.code !== 0 && !/already exists|10041/i.test(created.all)) {
         // 创建失败不挡部署：摘掉绑定继续发，代价只是内置 R2 不可用
         // （头像功能受影响，存储请走 S3 兼容策略）。
-        console.error(`  ⚠ failed to create R2 bucket (exit ${created.code}) - deploying without R2 binding.`);
+        console.error(`  ⚠ failed to create R2 bucket (exit ${created.code}) - keeping the binding instead.`);
         console.error(`    details: ${created.all.trim().split('\n').filter((l) => l.trim()).slice(-2).join(' | ')}`);
-        const stripped = toml.replace(/\n\[\[r2_buckets\]\][^\[]*(?=\n\[|$)/g, '\n');
-        if (stripped !== toml) {
-          writeFileSync(TOML_PATH, stripped);
-          console.log('  removed [[r2_buckets]] - this deploy has no R2.');
-        }
-        console.log('  Configure an S3-compatible policy in the admin panel (COS/OBS/MinIO all work).');
+        console.error('    If this deployment does not use R2 at all, set R2_BIND=0 to remove it explicitly.');
+        // 绑定保留：桶通常早就存在，只是当前 token 没有 R2 的 list/create 权限。
+        // 以前这里会把 [[r2_buckets]] 从 toml 删掉再部署，`wrangler deploy` 随即
+        // 把线上绑定一起移除，头像和 R2 策略上的文件就全部读不出来了。
       } else {
         console.log(`  ${R2_BUCKET} ready.`);
       }
