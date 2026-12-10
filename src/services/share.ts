@@ -417,26 +417,23 @@ export class ShareService {
       return;
     }
 
-    const buyer = await this.ctx.users.byId(user.id);
-    if (!buyer) throw Err.userNotFound();
-    const buyerCredit = Number(buyer.settings?.credit ?? 0);
-    if (buyerCredit < score) {
+    // 扣款 + 记购买 + 给卖方入账是**一条 SQL**（deductForSharePurchase）。
+    // 原来分三步（记购买 → 转账 → 失败撤销），中间有个真实的窗口：购买记录
+    // 已落库但钱还没转，并发的 /share/save 看到 hasPurchased()=true 就放行，
+    // 用户先把文件拿走；随后转账失败记录被撤，等于免费拿到。三步还可能被
+    // 切断在任意一步。
+    const result = await this.ctx.shares.deductForSharePurchase(
+      shareId,
+      user.id,
+      share.user_shares,
+      score,
+    );
+    if (result === 'already') return; // 幂等：已经买过
+    if (result === 'insufficient') {
       throw new AppError(CodeInsufficientCredit, 'Insufficient credit to purchase this share');
     }
-
-    // 顺序：先占坑记购买（唯一约束挡并发重放），再转账。
-    // 转账是**一条语句**同时扣买方、加卖方，不存在「扣了但没给」的中间态；
-    // 没成的话把购买记录撤掉，让用户能重试 —— 记录留着会变成「已购买但从没付钱」。
-    const recorded = await this.ctx.shares.addPurchase(shareId, user.id, score);
-    if (!recorded) return; // 并发重复请求，幂等成功
-
-    const moved = await this.ctx.users.transferCredit(user.id, share.user_shares, score);
-    if (moved !== 'ok') {
-      await this.ctx.shares.removePurchase(shareId, user.id).catch(() => undefined);
-      if (moved === 'insufficient') {
-        throw new AppError(CodeInsufficientCredit, 'Insufficient credit to purchase this share');
-      }
-      // payee_missing：属主在查询之后被删了，转账已自动回滚
+    if (result === 'payee_missing') {
+      // 属主在查询之后被删了；语句整体未生效，什么都没扣
       throw Err.param('Share owner no longer exists');
     }
 
