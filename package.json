@@ -62,6 +62,7 @@
     "test:repo-pagination": "node test/repo-pagination-contract.mjs",
     "test:share-purchase": "node scripts/build-share-purchase-sql.mjs && node test/share-purchase-atomic.mjs",
     "test:share-quota": "node test/share-quota-contract.mjs",
+    "test:currency-unit": "node test/currency-unit-contract.mjs",
     "test:auth-epoch": "node scripts/test-auth-epoch.mjs",
     "test:security-parity": "node scripts/test-security-parity.mjs",
     "test:cache-fence": "node scripts/test-cache-fence.mjs",

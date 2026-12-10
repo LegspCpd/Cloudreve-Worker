@@ -68,11 +68,22 @@ export interface CreditProduct {
   credit: number;
 }
 
-/** 元 → 分（字符串金额容错解析）。 */
-function yuanToFen(price: unknown): number {
+/**
+ * 主币金额 → 最小货币单位（"分"）。
+ *
+ * `unit` 来自设置 `currency_unit`，语义是「1 个主币 = 多少个最小单位」
+ * （前端 i18n `currencyUnitDes`：「最小货币单位 (如美元 → 美分为 100)」）。
+ * 默认 100（人民币分 / 美元分）。
+ *
+ * 原实现恒用 `* 100`，于是管理员把 currency_unit 改成 1000（例如某些小额货币）
+ * 之后，面板上显示 1、实际只按 100 个最小单位下单 —— 网关收的钱差 10 倍，
+ * 回调校验金额时又对不上，订单永远停在未支付。
+ */
+function yuanToMinor(price: unknown, unit = 100): number {
   const n = Number(price ?? 0);
   if (!Number.isFinite(n) || n < 0) return 0;
-  return Math.round(n * 100);
+  const scale = Number.isFinite(unit) && unit > 0 ? Math.floor(unit) : 100;
+  return Math.round(n * scale);
 }
 
 export interface ShopConfig {
@@ -156,6 +167,10 @@ export class PaymentService {
     const provider = cfg.providers.find((p) => p.id === args.providerId);
     if (!provider) throw Err.param('Payment provider not found or not enabled');
 
+    // 1 主币 = unit 个最小单位（设置 currency_unit，默认 100）。下单金额与
+    // 回跳给网关的 money 必须用同一个 unit，否则两边差倍数、订单永远不成立。
+    const unit = cfg.currency.unit;
+
     // 找商品并做快照
     let snapshot: Record<string, unknown>;
     let name: string;
@@ -164,21 +179,21 @@ export class PaymentService {
       const p = cfg.storage.find((x) => x.id === args.productId);
       if (!p) throw Err.param('Storage product not found');
       name = `容量包 - ${p.name}`;
-      priceFen = yuanToFen(p.price);
-      snapshot = { product_id: p.id, name: p.name, size: Number(p.size), duration: Number(p.duration) };
+      priceFen = yuanToMinor(p.price, unit);
+      snapshot = { product_id: p.id, name: p.name, size: Number(p.size), duration: Number(p.duration), currency_unit: unit };
     } else if (args.productType === 'group') {
       const p = cfg.group.find((x) => x.id === args.productId);
       if (!p) throw Err.param('Group product not found');
       name = `用户组 - ${p.name}`;
-      priceFen = yuanToFen(p.price);
-      snapshot = { product_id: p.id, name: p.name, group_id: Number(p.group_id), duration: Number(p.duration) };
+      priceFen = yuanToMinor(p.price, unit);
+      snapshot = { product_id: p.id, name: p.name, group_id: Number(p.group_id), duration: Number(p.duration), currency_unit: unit };
     } else {
       if (!cfg.creditEnabled) throw Err.param('Credit system is not enabled');
       const p = cfg.credit.find((x) => x.id === args.productId);
       if (!p) throw Err.param('Credit product not found');
       name = `积分 - ${p.name}`;
-      priceFen = yuanToFen(p.price);
-      snapshot = { product_id: p.id, name: p.name, credit: Number(p.credit) };
+      priceFen = yuanToMinor(p.price, unit);
+      snapshot = { product_id: p.id, name: p.name, credit: Number(p.credit), currency_unit: unit };
     }
 
     if (priceFen <= 0) throw Err.param('Invalid product price');
@@ -203,7 +218,8 @@ export class PaymentService {
       notify_url: `${siteUrl}/api/v4/payment/notify/epay`,
       return_url: `${siteUrl}/shop?order_no=${orderNo}`,
       name,
-      money: (priceFen / 100).toFixed(2),
+      // 易支付协议要求的是**主币**金额（两位小数），由最小单位按同一个 unit 折回
+      money: (priceFen / unit).toFixed(2),
     };
     const sign = epaySign(params, provider.key);
     const query = new URLSearchParams({ ...params, sign, sign_type: 'MD5' });
@@ -260,11 +276,22 @@ export class PaymentService {
     const money = params.money ?? '';
     if (!tradeNo || tradeNo.length > 128) throw Err.param('Missing trade_no');
     if (!/^\d{1,10}(\.\d{1,2})?$/.test(money)) throw Err.param('Invalid money format');
-    const paidFen = Math.round(Number(money) * 100);
-    if (!Number.isFinite(paidFen) || paidFen <= 0) throw Err.param('Invalid money amount');
+    if (!Number.isFinite(Number(money)) || Number(money) <= 0) {
+      throw Err.param('Invalid money amount');
+    }
 
     const order = await this.orders.byOrderNo(orderNo);
     if (!order) throw Err.userNotFound();
+    // 换算比必须取**下单时**的 currency_unit（存在订单快照里）：管理员事后再
+    // 改设置不能让在途订单失效。历史订单没有该字段就按 100 兜底（当时的实现
+    // 恒用 100，与快照语义一致）。
+    const orderUnit = Number(
+      (order.product_snapshot as Record<string, unknown> | null)?.currency_unit ?? 100,
+    );
+    const paidFen = Math.round(
+      Number(money) * (Number.isFinite(orderUnit) && orderUnit > 0 ? orderUnit : 100),
+    );
+    if (!Number.isFinite(paidFen) || paidFen <= 0) throw Err.param('Invalid money amount');
     // 商户必须一致：签名只能证明「这个网关发的」，不能证明属于这笔订单
     if (order.provider !== provider.id) {
       logAudit(this.ctx, 'payment_fulfill_failed', order.user_id, {
@@ -419,6 +446,9 @@ export class PaymentService {
         productName: String(order.product_snapshot?.name ?? order.product_type),
         productType: order.product_type,
         amountFen: Number(order.amount ?? 0),
+        currencyUnit: Number(
+          (order.product_snapshot as Record<string, unknown> | null)?.currency_unit ?? 100,
+        ),
         tradeNo: order.provider_trade_no,
         paidAt: order.paid_at,
       });
