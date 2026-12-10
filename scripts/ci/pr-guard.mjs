@@ -31,8 +31,18 @@ const DRY = process.argv.includes('--dry');
 // --emit <dir>：pull_request 事件下的产物模式。那个事件上 token 只读，评论和
 // 打 label 都做不了 —— 判定结果写成本地文件，由 upload-artifact 带走，
 // 报告 workflow（workflow_run 事件，有写 token）再贴回 PR。见 pr-guard.yml。
+// 参数必须成对出现：workflow 和脚本不是同一次部署生效时（base.sha 落后一次
+// 推送），旧脚本会忽略它不认识的参数、静默走进写路径然后在只读 token 上
+// 403 崩掉 —— 这里 fail fast，让版本错位在日志第一行就露出来。
 const EMIT_IDX = process.argv.indexOf('--emit');
-const EMIT_DIR = EMIT_IDX >= 0 ? (process.argv[EMIT_IDX + 1] ?? '.tmp-pr-guard') : null;
+let EMIT_DIR = null;
+if (EMIT_IDX >= 0) {
+  EMIT_DIR = process.argv[EMIT_IDX + 1];
+  if (!EMIT_DIR || EMIT_DIR.startsWith('--')) {
+    console.error('--emit 需要一个输出目录参数');
+    process.exit(2);
+  }
+}
 const MARKER = '<!-- pr-guard -->';
 
 // 标题：conventional commits，冒号后要有内容。允许中文（`fix: 修复分页 total 退化`）。
