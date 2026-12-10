@@ -60,6 +60,56 @@ function avatarVersion(ref: string): string {
   return h.toString(16).padStart(8, '0');
 }
 
+/** 默认可信的头像外链域名（QQ 互联）。设置项 avatar_external_hosts 可覆盖。 */
+const DEFAULT_AVATAR_HOSTS = 'qlogo.cn,qq.com,gtimg.cn';
+
+/**
+ * 外链头像是否来自可信域名。
+ *
+ * 只认 https + 域名白名单：数据库里的 avatar 可以被写库途径改成任意地址，
+ * 原样回给前端等于开放一个「人人可见的任意 URL」入口。子域名按后缀匹配
+ * （`thirdqq.qlogo.cn` 命中 `qlogo.cn`），但不能匹配 `evilqlogo.cn`。
+ */
+function isTrustedExternalAvatar(url: string, hostsSpec: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+  const host = parsed.hostname.toLowerCase();
+  return hostsSpec
+    .split(',')
+    .map((s) => s.trim().toLowerCase().replace(/^\.+/, ''))
+    .filter(Boolean)
+    .some((domain) => host === domain || host.endsWith(`.${domain}`));
+}
+
+/** 解析 `policy://<id>/<key>`；id 非正整数、key 含 `..`/空段/反斜杠都算非法。 */
+function parseAvatarRef(ref: string): { policyId: number; key: string } | null {
+  const rest = ref.slice(AVATAR_POLICY_PREFIX.length);
+  const slash = rest.indexOf('/');
+  if (slash <= 0) return null;
+  const policyId = Number(rest.slice(0, slash));
+  const key = rest.slice(slash + 1);
+  if (!Number.isSafeInteger(policyId) || policyId <= 0) return null;
+  if (!key || key.includes('\\') || key.includes('..')) return null;
+  if (key.split('/').some((seg) => !seg || seg === '.')) return null;
+  return { policyId, key };
+}
+
+/** 头像对象键必须属于该用户：`avatar/<uid>/<...>`。 */
+function isAvatarKeyForUser(key: string, uid: number): boolean {
+  const prefix = `avatar/${uid}/`;
+  return key.startsWith(prefix) && key.length > prefix.length;
+}
+
+/** 只放行 image/*，其余统一按 jpeg（绝不能把 text/html 当图片回给浏览器）。 */
+function imageContentType(ct: string | null | undefined): string {
+  return ct && ct.toLowerCase().startsWith('image/') ? ct : 'image/jpeg';
+}
+
 /**
  * 两步验证会话的有效期（秒）。
  *
@@ -1001,9 +1051,12 @@ export class UserService {
       // 换一次就换一个 URL，缓存问题自然消失。
       return `${base}/api/v4/user/avatar/${this.ctx.codec.encodeUserID(user.id)}?v=${avatarVersion(avatar)}`;
     }
-    // 只接受 https 外链：http 头像在 https 页面上会被浏览器当混合内容拦掉，
-    // 不如直接退默认图，至少不会白屏。
-    if (/^https:\/\//i.test(avatar)) return avatar;
+    // 第三方外链只认可信头像域名。数据库里的 avatar 可以被写库途径改成任意
+    // 地址，直接原样回给前端等于给了一个「人人可见的任意 URL 跳板」（追踪像素、
+    // 或者一个返回慢/坏响应的页面）。不在白名单的一律退默认图。
+    if (isTrustedExternalAvatar(avatar, this.ctx.settings.get('avatar_external_hosts', DEFAULT_AVATAR_HOSTS))) {
+      return avatar;
+    }
     return this.buildGravatarUrl(user);
   }
 
@@ -1023,7 +1076,7 @@ export class UserService {
    * 存进策略，没策略时才回落内置 R2。只绑了 COS/OBS/S3 的部署原来根本传不了
    * 头像（直接 400xx），这条是用户明确提的。
    */
-  async uploadAvatar(body: ArrayBuffer, contentType: string): Promise<void> {
+  async uploadAvatar(body: ArrayBuffer, contentType: string): Promise<string> {
     const user = this.ctx.requireUser();
     const maxSize = this.ctx.settings.getInt('avatar_size', 4194304);
     if (body.byteLength > maxSize) {
@@ -1047,9 +1100,13 @@ export class UserService {
 
     let policy: StoragePolicyRow | null = null;
     try {
-      policy = await this.ctx.preferredPolicy(user);
+      const preferred = await this.ctx.preferredPolicy(user);
+      // 偏好来自组策略缓存（300s）或用户 settings 里的 upload_policy_id，
+      // 两者都可能比「当前组实际可用的策略集」旧。写头像前按当前集合再校验
+      // 一次，避免把对象丢进用户已经无权使用的策略里（那种对象之后谁都取不到）。
+      policy = await this.ctx.assertPolicyAllowed(preferred.id);
     } catch {
-      // 组没绑任何存储策略：退回内置 R2（如果绑了）
+      // 没有可用策略：退回内置 R2（如果绑了）
       policy = null;
     }
 
@@ -1081,24 +1138,29 @@ export class UserService {
     const previous = user.avatar;
     await this.ctx.users.updateProfile(user.id, { avatar: ref });
     if (previous && previous !== ref) {
-      await this.deleteAvatarObject(previous).catch(() => undefined);
+      await this.deleteAvatarObject(previous, user.id).catch(() => undefined);
     }
     logAudit(this.ctx, 'change_avatar', user.id);
+    // 把新地址直接回给前端：不返回的话前端只能等下一次 /user/me，中间那几秒
+    // 看到的还是旧图（旧地址的缓存还没过期）。
+    return this.buildAvatarUrl({ ...user, avatar: ref });
   }
 
   /** 删除一份本地头像对象（换头像后清旧的；外链头像不动）。 */
-  private async deleteAvatarObject(ref: string): Promise<void> {
+  private async deleteAvatarObject(ref: string, uid: number): Promise<void> {
     if (ref.startsWith(AVATAR_R2_PREFIX)) {
-      if (this.ctx.env.R2) await this.ctx.env.R2.delete(ref.slice(AVATAR_R2_PREFIX.length));
+      const key = ref.slice(AVATAR_R2_PREFIX.length);
+      // 只删当前用户头像目录下的键：脏数据里的 `../` 或别人的键绝不能删。
+      if (!isAvatarKeyForUser(key, uid)) return;
+      if (this.ctx.env.R2) await this.ctx.env.R2.delete(key);
       return;
     }
     if (!ref.startsWith(AVATAR_POLICY_PREFIX)) return;
-    const rest = ref.slice(AVATAR_POLICY_PREFIX.length);
-    const slash = rest.indexOf('/');
-    if (slash <= 0) return;
-    const policy = await this.ctx.policies.byId(Number(rest.slice(0, slash))).catch(() => null);
+    const parsed = parseAvatarRef(ref);
+    if (!parsed || !isAvatarKeyForUser(parsed.key, uid)) return;
+    const policy = await this.ctx.policies.byId(parsed.policyId).catch(() => null);
     if (!policy) return;
-    await this.ctx.driverFor(policy).delete([rest.slice(slash + 1)]);
+    await this.ctx.driverFor(policy).delete([parsed.key]);
   }
 
   /**
@@ -1112,24 +1174,24 @@ export class UserService {
     if (!user?.avatar) return null;
 
     if (user.avatar.startsWith(AVATAR_R2_PREFIX)) {
-      if (!this.ctx.env.R2) return null;
-      const obj = await this.ctx.env.R2.get(user.avatar.slice(AVATAR_R2_PREFIX.length));
+      const key = user.avatar.slice(AVATAR_R2_PREFIX.length);
+      if (!this.ctx.env.R2 || !isAvatarKeyForUser(key, uid)) return null;
+      const obj = await this.ctx.env.R2.get(key);
       if (!obj) return null;
-      return { body: obj.body, contentType: obj.httpMetadata?.contentType ?? 'image/jpeg' };
+      return { body: obj.body, contentType: imageContentType(obj.httpMetadata?.contentType) };
     }
 
     if (user.avatar.startsWith(AVATAR_POLICY_PREFIX)) {
-      const rest = user.avatar.slice(AVATAR_POLICY_PREFIX.length);
-      const slash = rest.indexOf('/');
-      if (slash <= 0) return null;
-      const policyId = Number(rest.slice(0, slash));
-      const key = rest.slice(slash + 1);
-      if (!Number.isFinite(policyId) || !key) return null;
-      const policy = await this.ctx.policies.byId(policyId).catch(() => null);
+      // 引用形如 `policy://<id>/avatar/<uid>/<ts>.<ext>`。key 必须落在
+      // **该用户自己的头像目录**下：avatar 字段可被写库途径改动，只按前缀取
+      // 对象等于「拿到同策略上任意对象的读权限」。同时也挡住 `..` / 空段。
+      const parsed = parseAvatarRef(user.avatar);
+      if (!parsed || !isAvatarKeyForUser(parsed.key, uid)) return null;
+      const policy = await this.ctx.policies.byId(parsed.policyId).catch(() => null);
       if (!policy) return null;
-      const obj = await this.ctx.driverFor(policy).get(key, null).catch(() => null);
+      const obj = await this.ctx.driverFor(policy).get(parsed.key, null).catch(() => null);
       if (!obj) return null;
-      return { body: obj.body, contentType: obj.contentType ?? 'image/jpeg' };
+      return { body: obj.body, contentType: imageContentType(obj.contentType) };
     }
 
     return null;

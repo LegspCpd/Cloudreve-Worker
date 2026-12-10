@@ -87,6 +87,10 @@ export const AUDIT_LOG_TYPES = {
   oauth_token_exchange: 60,
   oauth_grant_revoke: 61,
   file_transfer: 62,
+  /** 同步回跳只确认收款、不发货（发货交给异步通知或 cron） */
+  payment_notify_deferred: 70,
+  /** WebDAV 账号活动锁数量达到上限，拒绝新建 */
+  dav_lock_limit: 71,
 } as const;
 
 export type AuditLogTypeName = keyof typeof AUDIT_LOG_TYPES;

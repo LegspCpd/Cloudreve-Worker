@@ -216,7 +216,15 @@ export class PaymentService {
    *                                  └→ fulfillment_failed（可重试）
    * 幂等键 = provider:trade_no；重复通知 / 双通道回跳不会重复发货。
    */
-  async handleEpayCallback(params: Record<string, string>): Promise<OrderRowPublic | null> {
+  /**
+   * 处理易支付回调。
+   *
+   * `opts.deferFulfillment` 给同步回跳用：只确认收款，发货交给异步通知或 cron。
+   */
+  async handleEpayCallback(
+    params: Record<string, string>,
+    opts: { deferFulfillment?: boolean } = {},
+  ): Promise<OrderRowPublic | null> {
     const cfg = this.shopConfig();
     // pid 未命中就拒绝：绝不回退到第一个提供商（跨商户订单/串号风险）
     const pid = params.pid ?? '';
@@ -289,6 +297,14 @@ export class PaymentService {
     // 确认收款（原子 pending → paid）
     if (order.status === 'pending') {
       await this.orders.markPaid(orderNo, tradeNo);
+    }
+
+    // 同步回跳（浏览器 302 兜底路径）只确认收款，不在这里发货：请求可能被
+    // 用户关页面/断网中断，发货做一半会留下 fulfilling 卡单。异步通知会立刻发，
+    // 没等到通知的由 cron 的 retryDue 在 2 分钟内补上。
+    if (opts.deferFulfillment) {
+      logAudit(this.ctx, 'payment_notify_deferred', order.user_id, { order_no: orderNo });
+      return orderPublic(order);
     }
 
     const key = `${provider.id}:${tradeNo}`;

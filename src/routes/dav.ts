@@ -83,6 +83,15 @@ davRoutes.use('*', async (c, next) => {
 /** 锁的默认时长（秒），客户端没给 Timeout 时用。 */
 const LOCK_DEFAULT_TTL = 600;
 
+/**
+ * 每个 DAV 账号的活动锁上限。
+ *
+ * LOCK 不需要 body、也不读写文件内容，是最便宜的一类请求；不设上限时
+ * 「同一账号对 N 个不同路径各锁一把」就能把 key_values 撑大，并让之后每次
+ * 写操作的锁校验变慢。500 把远高于正常客户端（Office/系统挂载通常个位数）。
+ */
+const DAV_LOCK_MAX_PER_PRINCIPAL = 500;
+
 /** PROPFIND 单目录最多枚举的子项数，超出则截断（防超大目录把响应体撑爆 Worker 内存）。 */
 const PROPFIND_MAX = 5000;
 
@@ -691,7 +700,9 @@ function parseTimeout(header: string | undefined): number {
     const n = Number(m[1]);
     if (Number.isFinite(n) && n > 0) return Math.min(n, LOCK_MAX_TTL);
   }
-  if (/Infinite/i.test(header ?? '')) return LOCK_MAX_TTL;
+  // `Infinite` 以前直接给 7 天上限。客户端本来就会续期，给这么长唯一的
+  // 效果是「不续期的锁在库里躺一周」，缩到默认 10 分钟。
+  if (/Infinite/i.test(header ?? '')) return LOCK_DEFAULT_TTL;
   return LOCK_DEFAULT_TTL;
 }
 
@@ -896,8 +907,7 @@ davRoutes.on('LOCK', '*', async (c) => {
 
   return withLockQueue(principal, async () => {
     // —— 续期：无实体，token 在 If 头里 ——
-    if (!info) {
-      const lists = parseIfHeader(c.req.header('If'));
+    if (!info) {      const lists = parseIfHeader(c.req.header('If'));
       const tokens = new Set<string>();
       for (const list of lists) {
         for (const cond of list.conditions) if (!cond.not && cond.token) tokens.add(cond.token);
@@ -914,6 +924,12 @@ davRoutes.on('LOCK', '*', async (c) => {
     }
 
     // —— 新建锁 ——
+    // 活动锁上限：见 DAV_LOCK_MAX_PER_PRINCIPAL。withLockQueue 已按账号串行，
+    // 这里的「读数量再插」不会因为同一账号并发而绕过。
+    if ((await loadDavLocks(ctx.sql, principal)).length >= DAV_LOCK_MAX_PER_PRINCIPAL) {
+      logAudit(ctx, 'dav_lock_limit', ctx.user?.id ?? principal, { limit: DAV_LOCK_MAX_PER_PRINCIPAL });
+      return c.body(null, 429);
+    }
     const depth: LockDepth = (c.req.header('Depth') ?? 'infinity').trim() === '0' ? '0' : 'infinity';
 
     let file = await fs.resolve(uri);

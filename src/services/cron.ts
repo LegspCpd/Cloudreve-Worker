@@ -52,8 +52,11 @@ export async function runCronTasks(env: Env): Promise<void> {
     // 跨 isolate 互斥：isolate 内的标志管不到别的 isolate，EdgeOne 的
     // /cron/tick 又是公开端点，必须靠数据库租约。抢不到说明别人正在跑。
     lease = await acquireCronLease(env, 'cron:tick').catch((e) => {
-      // 数据库不可用时不阻断定时任务（它自己会记日志），但也不能假装抢到了
-      console.warn('cron: lease acquire failed, running without cross-isolate lock', describeError(e));
+      // 租约表不可用 = 无法证明「只有我在跑」。这里必须 fail-closed：
+      // CF 与 EdgeOne 各有一套 isolate，EdgeOne 的 /cron/tick 还是公开端点，
+      // 放开就会并行跑回收站清理、节点同步和备份。定时任务本身幂等，
+      // 跳过一轮没有任何副作用，下一轮（或租约恢复后）接着跑。
+      console.warn('cron: lease acquire failed, skipping this tick (fail-closed)', describeError(e));
       return null;
     });
     if (lease === null) {

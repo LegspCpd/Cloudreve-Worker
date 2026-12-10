@@ -265,9 +265,11 @@ slaveRoutes.post('/statelessUpload/complete', async (c) => {
     // 会话绑定：只认本节点发起的会话。节点密钥泄漏也不能替别的节点收尾，
     // 影响面被限制在「它自己能 prepare 的范围」内。
     const node = c.get('slaveNode');
-    if (session.nodeId && session.nodeId !== node?.id) {
+    // 必须是本节点发起的会话。`!session.nodeId` 也要拒绝：那是浏览器直接发起的
+    // 上传会话，允许节点替它收尾等于把「任何拿到 session id 的节点」变成通用写入端。
+    if (!session.nodeId || session.nodeId !== node?.id) {
       logAudit(ctx, 'slave_scope_denied', userId, {
-        node_id: node?.id ?? 0, session_id: sessionId, session_node: session.nodeId,
+        node_id: node?.id ?? 0, session_id: sessionId, session_node: session.nodeId ?? 0,
       });
       throw new AppError(CodeNoPermissionErr, 'Upload session belongs to another node');
     }
@@ -297,7 +299,10 @@ slaveRoutes.post('/statelessUpload/failed', async (c) => {
     if (!session) return ok(c);
     if (session.uid !== userId) throw Err.noPermission();
     const node = c.get('slaveNode');
-    if (session.nodeId && session.nodeId !== node?.id) {
+    if (!session.nodeId || session.nodeId !== node?.id) {
+      logAudit(ctx, 'slave_scope_denied', userId, {
+        node_id: node?.id ?? 0, session_id: sessionId, session_node: session.nodeId ?? 0,
+      });
       throw new AppError(CodeNoPermissionErr, 'Upload session belongs to another node');
     }
     await upload.discardSession(session);

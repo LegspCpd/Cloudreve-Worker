@@ -269,7 +269,7 @@ export async function handleCallback(
   // 被冒用、把攻击者的 OIDC 身份绑定到任意已存在（含管理员）账号。
   // email_verified 只认已验签的 id_token。且默认**禁止**凭邮箱自动关联
   // 已有账号（含管理员）：管理员要显式打开 oidc_auto_link_by_email。
-  // 全新用户自动注册不受影响。
+  // 全新用户自动注册走第 6 步，未验签模式下会被直接拒绝。
   const emailVerified =
     !!email && !!signedClaims && !unsignedMode && signedClaims.email_verified === true;
   const autoLinkByEmail = ctx.settings.getBool('oidc_auto_link_by_email', false);
@@ -286,6 +286,15 @@ export async function handleCallback(
   }
 
   // --- 6. 全新用户 ---
+  // 未验签模式连自动注册一起关掉：跳过验签等于「谁都能声称自己是这个 sub」，
+  // 允许它建号就是一个不需要任何验证的注册通道（还绕过了邮箱可信校验）。
+  // 这个开关只应该是「迁移期临时打开、给已有绑定用」。
+  if (unsignedMode) {
+    throw new AppError(
+      CodeParamErr,
+      'OIDC unverified id_token (oidc_allow_unsigned_id_token) cannot create accounts. Turn the switch off.',
+    );
+  }
   if (!cfg.autoRegister) {
     throw new AppError(CodeOpenIDNotLinked, 'No local account is linked to this OIDC identity');
   }

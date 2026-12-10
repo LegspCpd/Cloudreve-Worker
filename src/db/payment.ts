@@ -265,9 +265,19 @@ export class OrderRepo {
     productType: VasProductType,
     entitlement: ReturnType<Sql>,
   ): Promise<'applied' | 'already'> {
-    // 结果按语句顺序返回：0 是 INSERT 账本行（无 RETURNING，永远空），
-    // 1 才是权益语句 —— 只有它返回行才说明「本次真的发放了」。
-    const [, appliedRows] = await this.sql.transaction([
+    // 结果按语句顺序返回：0 是「发放前账本是否还没标记」的探测，
+    // 2 才是权益语句 —— 只有它返回行才说明「本次真的发放了」。
+    //
+    // 探测这一条是为了区分两种「权益语句 0 行」：
+    //   - 账本已 applied → 重复回调，正常 already
+    //   - 账本未 applied 但权益没改到任何行 → 目标用户不存在（或被删），
+    //     这时不能把账本记成已发放（等于永久吞掉这笔权益），也抛错让订单
+    //     落到 fulfillment_failed，管理端能看见并人工处理。
+    const [stateRows, , appliedRows] = (await this.sql.transaction([
+      this.sql`
+        SELECT applied_at IS NULL AS pending FROM payment_grants
+         WHERE order_no = ${orderNo} LIMIT 1
+      `,
       this.sql`
         INSERT INTO payment_grants (order_no, user_id, product_type)
         VALUES (${orderNo}, ${userId}, ${productType})
@@ -277,9 +287,18 @@ export class OrderRepo {
       this.sql`
         UPDATE payment_grants SET applied_at = now()
          WHERE order_no = ${orderNo} AND applied_at IS NULL
+           AND EXISTS (SELECT 1 FROM users WHERE id = ${userId} AND deleted_at IS NULL)
       `,
-    ] as never) as unknown as [unknown[], unknown[]];
-    return Array.isArray(appliedRows) && appliedRows.length > 0 ? 'applied' : 'already';
+    ] as never)) as unknown as [Array<{ pending: boolean }>, unknown[], unknown[]];
+
+    const applied = Array.isArray(appliedRows) && appliedRows.length > 0;
+    const wasPending = Array.isArray(stateRows) && stateRows[0]?.pending === true;
+    if (wasPending && !applied) {
+      throw new Error(
+        `payment entitlement could not be applied: user ${userId} for order ${orderNo} does not exist`,
+      );
+    }
+    return applied ? 'applied' : 'already';
   }
 
   /** 容量包：账本 + JSONB 追加同事务。 */

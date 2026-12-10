@@ -194,12 +194,12 @@ const notifyHandler = async (c: import('hono').Context<AppBindings>) => {
 paymentRoutes.get('/notify/epay', notifyHandler as never);
 paymentRoutes.post('/notify/epay', notifyHandler as never);
 
-/** 同步回跳：验签并尝试履行（notify 不可达时兜底），然后 302 回商店页。 */
+/** 同步回跳：只验签 + 确认收款，发货交给异步通知（没等到就由 cron 补）。 */
 paymentRoutes.get('/return/epay', async (c) => {
   const ctx = ctxOf(c);
   const params = await collectParams(c);
   try {
-    await new PaymentService(ctx).handleEpayCallback(params);
+    await new PaymentService(ctx).handleEpayCallback(params, { deferFulfillment: true });
   } catch {
     // 验签失败也照常回商店页，商店页会按订单号轮询真实状态
   }

@@ -631,12 +631,21 @@ export class UploadService {
         `,
       ] as never);
     } catch (e) {
-      // 事务整体已回滚。把认领还回去，让「配额不足」是可重试的（用户清理空间
-      // 后重传同一会话仍能落地），而不是让会话带着已清零的 upload_session_id。
-      await this.ctx.entities
-        .releaseUploadSession(session.entityId, session.id)
-        .catch(() => undefined);
-      if (isQuotaGuardError(e)) this.ctx.throwCapacity();
+      // 配额不足是不可重试的终态：本次写进存储的对象、以及这个还没挂到任何
+      // 文件上的占位实体，都不会再有入口能用到。事务已经回滚，留着它们等于
+      // 在桶里堆一份没人引用、也查不到来源的垃圾，所以直接清掉。
+      const quota = isQuotaGuardError(e);
+      if (quota) {
+        await this.ctx.driverFor(session.policy).delete([session.savePath]).catch(() => undefined);
+        await this.ctx.entities.hardDelete([session.entityId]).catch(() => undefined);
+      } else {
+        // 数据库抖动之类的失败保留会话可重试：把认领还回去，让同一个会话
+        // 还能再走一次收尾（用户清理空间后重传也是这条路径）。
+        await this.ctx.entities
+          .releaseUploadSession(session.entityId, session.id)
+          .catch(() => undefined);
+      }
+      if (quota) this.ctx.throwCapacity();
       throw e;
     }
 

@@ -321,8 +321,10 @@ userRoutes.put('/setting/avatar', async (c) => {
   }
   const body = await readBytesLimited(c.req.raw, AVATAR_BODY_LIMIT);
   try {
-    await new UserService(ctx).uploadAvatar(body.buffer as ArrayBuffer, contentType);
-    return ok(c);
+    const avatar = await new UserService(ctx).uploadAvatar(body.buffer as ArrayBuffer, contentType);
+    // 回传新地址（带版本参数）：前端可以立即替换 <img>，不用等 /user/me 或旧缓存过期。
+    // 老客户端忽略 data 也不受影响。
+    return ok(c, { avatar });
   } catch (e) {
     return fail(c, e);
   }
