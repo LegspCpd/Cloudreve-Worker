@@ -4,14 +4,28 @@
 // 跑法：node test/share-purchase-atomic.mjs
 import assert from 'node:assert/strict';
 import { PGlite } from '@electric-sql/pglite';
-import { readFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { build } from 'esbuild';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const { SHARE_PURCHASE_SQL } = await import(
-  pathToFileURL(path.join(ROOT, 'node_modules/.cache/sharepurchase/sharePurchase.mjs')).href
-);
+
+// 自己把 SQL 常量打出来，不依赖外部预构建 —— CI 是直接 `node test/*.mjs`
+// 逐个跑的，没有 package.json 里的前置步骤。
+const cacheDir = path.join(ROOT, 'node_modules', '.cache', 'sharepurchase');
+mkdirSync(cacheDir, { recursive: true });
+const bundled = path.join(cacheDir, 'sharePurchase.mjs');
+await build({
+  entryPoints: [path.join(ROOT, 'src/db/sharePurchase.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  target: 'node20',
+  outfile: bundled,
+  logLevel: 'silent',
+});
+const { SHARE_PURCHASE_SQL } = await import(pathToFileURL(bundled).href);
 
 const db = new PGlite();
 await db.exec(`
