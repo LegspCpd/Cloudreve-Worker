@@ -5,7 +5,7 @@
  * `fetch(url)`：没有超时、没有体积上限、带 client_secret / access_token 的
  * 请求会跟随任意重定向，issuer 不一致的发现文档也会被接受。这里统一：
  *   - 仅 https（本地开发 localhost 例外）
- *   - 10 秒超时、256KiB 响应上限
+ *   - 10 秒超时、256KiB 响应上限（流式计数，超限立刻中断读取）
  *   - 敏感请求（token / userinfo）禁止重定向
  */
 const MAX_BYTES = 256 * 1024;
@@ -29,10 +29,32 @@ export async function oidcFetchJson<T>(
     throw new Error('OIDC endpoint redirected with credentials; refusing to follow');
   }
   if (!res.ok) throw new Error(`OIDC endpoint returned HTTP ${res.status}`);
-  const text = await res.text();
-  if (text.length > MAX_BYTES) throw new Error('OIDC response exceeds 256 KiB');
+
+  // 必须**边读边数**：`res.text()` 会先把整个响应体拉进内存，之后再看长度，
+  // 那这个上限一点约束力都没有（一个恶意/异常的 IdP 可以把 Worker 内存打满）。
+  if (!res.body) throw new Error('OIDC endpoint returned an empty response');
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+    total += chunk.byteLength;
+    if (total > MAX_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error('OIDC response exceeds 256 KiB');
+    }
+    chunks.push(chunk);
+  }
+  const buf = new Uint8Array(total);
+  let at = 0;
+  for (const c of chunks) {
+    buf.set(c, at);
+    at += c.byteLength;
+  }
   try {
-    return JSON.parse(text) as T;
+    return JSON.parse(new TextDecoder().decode(buf)) as T;
   } catch {
     throw new Error('OIDC endpoint returned invalid JSON');
   }

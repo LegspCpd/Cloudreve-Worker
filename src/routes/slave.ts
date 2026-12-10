@@ -5,9 +5,19 @@
  * 那一组。方向与 `lib/nodeRpc.ts` 相反：**从节点打进来**，主站验签后以
  * `user_id`（节点声明的用户）的身份执行文件操作。
  *
- * 信任模型：能签对的只有持有该节点 `slave_key` 的一方，所以验签通过就等于
- * 「这台被管理员登记过的机器」——它声明的 user_id 也就被采信。这与上游一致
- * （上游同样用 HMAC 而不是用户 token 来认证从机）。
+ * 信任模型：能签对的只有持有该节点 `slave_key` 的一方。上游把「验签通过」
+ * 直接等价于「这台机器可以代表任意 user_id 操作」，这给了节点密钥过大的权限：
+ * 密钥一旦泄漏（进日志、进备份、被读走），攻击者就能以任意用户身份建文件、
+ * 收尾上传。这里在保持协议兼容的前提下收紧三层：
+ *
+ *   1. **会话绑定**：`complete` / `failed` 只接受本节点发起的会话
+ *      （会话里记了 nodeId），不能替别的节点收尾；user_id 仍要求与会话属主一致。
+ *   2. **用户范围**：节点可配 `allowed_users`（JSON 数组）。配了之后，
+ *      `prepare` / `create` 只能操作集合内的用户，越界直接拒绝。
+ *   3. **审计**：每次从机操作都记 audit（节点 id + 目标用户 + 端点），
+ *      密钥泄漏后至少能查出被用来做了什么。
+ *
+ * 轮换：管理员改节点的 slave_key 后旧密钥立即失效（验签按库里当前值算）。
  *
  * 实现了四个无状态上传端点（`service/node/rpc.go`）：
  *   PUT  statelessUpload/prepare   建上传会话（建文件行 + 实体行）
@@ -27,7 +37,8 @@ import { Hono } from 'hono';
 import type { Context } from 'hono';
 import type { AppBindings } from '../middleware/app';
 import { fail, ok } from '../lib/response';
-import { AppError, Err } from '../lib/errors';
+import { AppError, CodeNoPermissionErr, Err } from '../lib/errors';
+import { logAudit } from '../services/audit';
 import { verifyNodeSignature } from '../lib/nodeRpc';
 import { readBodyLimited } from '../lib/bodyLimit';
 import { loadNodeById } from '../db/nodes';
@@ -93,7 +104,36 @@ function bodyOf<T = Record<string, unknown>>(c: Context<AppBindings>): T {
  * 用户不存在 / 被软删时抛参数错误 —— 节点拿一个不存在的 user_id 来建文件，
  * 只会造出孤儿行。
  */
+/**
+ * 节点可操作的用户范围。
+ *
+ * 空 / 未配置 = 不限（与上游一致，保证已有部署不被打断）；配了数组则只允许
+ * 这些用户 —— 想让节点密钥泄漏的影响面可控，这是最直接的一刀。
+ */
+function assertUserInNodeScope(c: Context<AppBindings>, userId: number): void {
+  const node = c.get('slaveNode');
+  const raw = (node?.capabilities ?? '') as string;
+  let allowed: unknown = null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    allowed = parsed?.allowed_users ?? null;
+  } catch {
+    // capabilities 不是 JSON（上游某些版本是别的格式）：视为未配置
+    return;
+  }
+  if (!Array.isArray(allowed) || allowed.length === 0) return;
+  const ids = allowed.map((v) => Number(v)).filter((v) => Number.isInteger(v) && v > 0);
+  if (ids.length === 0) return;
+  if (!ids.includes(userId)) {
+    throw new AppError(
+      CodeNoPermissionErr,
+      `Node is not allowed to operate on user ${userId} (node.allowed_users)`,
+    );
+  }
+}
+
 async function ctxForNode(c: Context<AppBindings>, userId: number): Promise<AppContext> {
+  assertUserInNodeScope(c, userId);
   const settings = await loadSettings(c.env);
   const base = new AppContext(
     c.env,
@@ -167,12 +207,18 @@ slaveRoutes.put('/statelessUpload/prepare', async (c) => {
 
     const ctx = await ctxForNode(c, userId);
     const upload = new UploadService(ctx, new FileSystemService(ctx));
+    const node = c.get('slaveNode');
     const session = await upload.prepareStatelessUpload({
       uri,
       size,
+      ...(node?.id ? { nodeId: node.id } : {}),
       ...(props.mime_type !== undefined ? { mimeType: String(props.mime_type) } : {}),
       ...(props.last_modified !== undefined ? { lastModified: Number(props.last_modified) } : {}),
       ...(props.policy_id !== undefined ? { policyId: String(props.policy_id) } : {}),
+    });
+
+    logAudit(ctx, 'slave_upload_prepare', userId, {
+      node_id: node?.id ?? 0, uri, size, session_id: session.id,
     });
 
     // 回给节点的形状与我们从主站发给从节点的一致（Go 字段名），节点照抄回传即可。
@@ -216,8 +262,20 @@ slaveRoutes.post('/statelessUpload/complete', async (c) => {
     const session = await upload.loadSession(sessionId);
     if (!session) throw Err.param('Upload session not found or expired');
     if (session.uid !== userId) throw Err.noPermission();
+    // 会话绑定：只认本节点发起的会话。节点密钥泄漏也不能替别的节点收尾，
+    // 影响面被限制在「它自己能 prepare 的范围」内。
+    const node = c.get('slaveNode');
+    if (session.nodeId && session.nodeId !== node?.id) {
+      logAudit(ctx, 'slave_scope_denied', userId, {
+        node_id: node?.id ?? 0, session_id: sessionId, session_node: session.nodeId,
+      });
+      throw new AppError(CodeNoPermissionErr, 'Upload session belongs to another node');
+    }
 
     await upload.completeStatelessSession(session);
+    logAudit(ctx, 'slave_upload_complete', userId, {
+      node_id: node?.id ?? 0, session_id: sessionId, file_id: session.fileId,
+    });
     return ok(c, { id: session.fileId });
   } catch (e) {
     return fail(c, e);
@@ -238,7 +296,14 @@ slaveRoutes.post('/statelessUpload/failed', async (c) => {
     const session = await upload.loadSession(sessionId);
     if (!session) return ok(c);
     if (session.uid !== userId) throw Err.noPermission();
+    const node = c.get('slaveNode');
+    if (session.nodeId && session.nodeId !== node?.id) {
+      throw new AppError(CodeNoPermissionErr, 'Upload session belongs to another node');
+    }
     await upload.discardSession(session);
+    logAudit(ctx, 'slave_upload_failed', userId, {
+      node_id: node?.id ?? 0, session_id: sessionId,
+    });
     return ok(c);
   } catch (e) {
     return fail(c, e);
@@ -256,6 +321,9 @@ slaveRoutes.post('/statelessUpload/create', async (c) => {
     const ctx = await ctxForNode(c, userId);
     const fs = new FileSystemService(ctx);
     await fs.create(URI.parse(path), body.type === 1 ? 'folder' : 'file');
+    logAudit(ctx, 'slave_file_create', userId, {
+      node_id: c.get('slaveNode')?.id ?? 0, path, type: body.type === 1 ? 'folder' : 'file',
+    });
     return ok(c);
   } catch (e) {
     return fail(c, e);

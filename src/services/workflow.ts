@@ -318,6 +318,9 @@ export class WorkflowService {
     // pin，DNS rebinding 能把它引到内网。默认只把 IP 字面量 URL 分派出去；
     // 域名一律回落到 Worker 内的 safeFetch（CF 出口本身禁止私网）。
     // 确实需要大文件走从节点的部署，显式配 REMOTE_DOWNLOAD_ALLOW_SLAVE_DOMAIN=1。
+    // ⚠️ 打开后 Worker 侧这道防线对域名 URL 失效：节点在自己的网络里重新解析，
+    //    它能访问的内网资源就都能被下载进来。打开前必须确认节点侧的防护
+    //    （出网策略、DNS、容器网络隔离）至少与 Worker 侧相当。
     const dispatchHost = new URL(safeUrl).hostname;
     const isIpLiteral =
       /^\d{1,3}(?:\.\d{1,3}){3}$/.test(dispatchHost) || dispatchHost.includes(':');
@@ -1028,6 +1031,25 @@ export class WorkflowService {
           }
         }
         carryLen -= want;
+
+        // 最后一片之前确认源流**真的**到此为止。
+        //
+        // 只按声明大小切片、切完就收尾的话，一个错误的 Content-Length 会让
+        // 多余字节被静默丢掉 —— 结果「下载成功」但内容与源站不一致，而且
+        // 没有任何报错。宁可整体失败并清掉占位实体。
+        if (index === totalChunks - 1) {
+          let extra = carryLen;
+          if (extra === 0) {
+            const probe = await reader.read();
+            if (!probe.done) extra += (probe.value as Uint8Array).length;
+          }
+          if (extra > 0) {
+            throw new AppError(
+              CodeFeatureNotEnabled,
+              `Source stream has more bytes than declared (declared ${size}, got at least ${size + extra})`,
+            );
+          }
+        }
 
         await upload.uploadChunk(
           session.session_id,

@@ -56,6 +56,13 @@ export interface UploadSession {
    * `session.uid === 当前用户` 校验对它不成立，改成认会话 ID + 回调密钥。
    */
   viaShare?: boolean;
+  /**
+   * 由哪个从节点发起（`/slave/statelessUpload/prepare` 写入）。
+   *
+   * 收尾/放弃时校验必须与调用节点一致：节点密钥泄漏的影响面至少要限制在
+   * 「它自己发起的会话」内，而不是任意会话。
+   */
+  nodeId?: number;
 }
 
 /** 返回给客户端的上传凭证。字段名与原版 `fs.UploadCredential` 一致。 */

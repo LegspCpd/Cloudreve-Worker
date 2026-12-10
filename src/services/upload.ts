@@ -60,6 +60,17 @@ const SESSION_PREFIX = 'upload_session:';
 /** 原版 uploadSentinelCheckMargin = 5 分钟 */
 const SENTINEL_MARGIN_MS = 5 * 60 * 1000;
 
+/** 只有从节点发起时才带 nodeId，普通上传不写这个字段。 */
+function nodeOpts(params: CreateUploadSessionParams): { nodeId?: number } {
+  return params.nodeId ? { nodeId: params.nodeId } : {};
+}
+
+/** 预占守卫的除零错误（容量不足时由 SQL 主动触发，用来回滚整个事务）。 */
+function isQuotaGuardError(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e);
+  return /division by zero/i.test(msg);
+}
+
 export interface CreateUploadSessionParams {  uri: string;
   size: number;
   lastModified?: number;
@@ -69,6 +80,8 @@ export interface CreateUploadSessionParams {  uri: string;
   entityType?: string;
   /** 前端声明的可用加密算法（对应上游 UploadSessionRequest.encryption_supported）。 */
   encryptionSupported?: string[];
+  /** 由从节点发起时记录节点 id（收尾时校验，限制节点密钥泄漏的影响面）。 */
+  nodeId?: number;
 }
 
 export interface UploadSessionResponse {
@@ -128,10 +141,10 @@ export class UploadService {
       const policyId = this.ctx.codec.decodePolicyID(params.policyId);
       if (policyId === null) throw new AppError(40035, 'Storage policy not found');
       const policy = await this.ctx.assertPolicyAllowed(policyId);
-      return this.startSession(policy, uri, name, params, user);
+      return this.startSession(policy, uri, name, params, user, nodeOpts(params));
     }
     const policy = await this.ctx.preferredPolicy();
-    return this.startSession(policy, uri, name, params, user);
+    return this.startSession(policy, uri, name, params, user, nodeOpts(params));
   }
 
   /**
@@ -195,7 +208,7 @@ export class UploadService {
     name: string,
     params: CreateUploadSessionParams,
     user: UserWithGroup,
-    opts: { parent?: FileRow | null; viaShare?: boolean } = {},
+    opts: { parent?: FileRow | null; viaShare?: boolean; nodeId?: number } = {},
   ): Promise<UploadSessionResponse> {
 
     this.assertPolicyConstraints(policy, name, params.size);
@@ -320,6 +333,7 @@ export class UploadService {
       newFileCreated,
       mimeType: params.mimeType ?? '',
       viaShare: opts.viaShare === true,
+      ...(opts.nodeId ? { nodeId: opts.nodeId } : {}),
     };
 
     const driver = this.ctx.driverFor(policy);
@@ -566,26 +580,6 @@ export class UploadService {
       // 校验本身失败（网络问题等）不阻断上传
     }
 
-    // 实体转正：补全大小并挂到文件上。
-    // 注意别在这里提前调用 clearUploadSession —— 它会无条件把 upload_session_id
-    // 清零，导致下面「记账前的原子抢占」永远抢不到（条件就是它仍等于本会话），
-    // 结果是容量永远不记账。清零由 claimUploadSession 一并完成。
-    await this.ctx.entities.updateSize(session.entityId, session.size);
-    await this.ctx.entities.linkFile(session.fileId, session.entityId);
-    await this.ctx.files.updatePrimaryEntity(session.fileId, session.entityId);
-    await this.ctx.files.updateSize(session.fileId, session.size);
-
-    // 容量记账必须且只能记一次 —— 重复记账等于白扣用户空间，是最危险的一步。
-    // KV 标记是弱一致 + check-then-set，并发下两者都会通过检查；这里用 DB 行锁做
-    // 原子抢占：只有第一个请求能把 entities.upload_session_id 清零并继续记账。
-    // 放在记账前而不是函数开头，是为了保留「收尾中途失败后可重试」的能力。
-    const claimed = await this.ctx.entities.claimUploadSession(session.entityId, session.id);
-    if (!claimed) return; // 已被并发/重试的另一次收尾记账（其上的转正操作都是幂等的）
-
-    // 容量记账：走数据库原子预占，而不是「读快照 → 判断 → 自增」。
-    // 先查后记在并发下会让多个上传同时通过检查、最后一起超配额；预占把判定和
-    // 自增压进同一条 UPDATE，由行锁串行化（对应上游 UsersRepo.ReserveStorage）。
-    // 预占失败必须把上面三步「转正」回滚：容量没记上，内容就不能留在文件上。
     // 配额上限按**文件归属人**算。普通上传时就是当前用户（零额外查询）；
     // 分享上传时属主 != 上传者，甚至可能没有登录态（直传回调），必须回查属主。
     const storageOwner =
@@ -593,16 +587,57 @@ export class UploadService {
         ? this.ctx.user
         : await this.ctx.users.byIdWithGroup(session.uid).catch(() => null);
     const maxStorage = storageOwner ? this.ctx.maxStorageFor(storageOwner) : null;
-    const reserved = await this.ctx.users.reserveStorage(
-      session.uid,
+
+    // ── 收尾的数据库部分必须是**一个事务** ─────────────────────────────────
+    //
+    // 旧实现的顺序是「先改主版本指针/文件大小 → 再认领会话 → 再记账」，认领
+    // 失败就直接 return：两次并发收尾里失败的那一次已经把指针改了却没记账，
+    // 于是主版本可能指向一个未计费实体。反过来，若在记账成功后崩溃，指针也
+    // 停在旧值上。
+    //
+    // 现在：认领会话（含补全实体大小）→ 一个事务里做「容量预占 + 关联 + 指针」。
+    // 事务内任何一步失败都整体回滚，容量与指针不会出现半成品状态。
+    //
+    // 预占用一条 CTE + 除零守卫：抢不到配额时让语句直接报错，从而把整个事务
+    // 连同后面两步一起回滚（`RETURNING` 返回 0 行是不会回滚的）。
+    const claimed = await this.ctx.entities.claimUploadSession(
+      session.entityId,
+      session.id,
       session.size,
-      maxStorage,
     );
-    if (!reserved) {
-      await this.ctx.entities.unlinkFile(session.fileId, session.entityId);
-      await this.ctx.files.updatePrimaryEntity(session.fileId, prev?.primary_entity ?? null);
-      await this.ctx.files.updateSize(session.fileId, prev?.size ?? 0);
-      this.ctx.throwCapacity();
+    if (!claimed) return; // 已被并发/重试的另一次收尾记账（其上的转正操作都是幂等的）
+
+    const sql = this.ctx.sql;
+    try {
+      await sql.transaction([
+        sql`
+          WITH reserved AS (
+            UPDATE users SET storage = storage + ${session.size}, updated_at = now()
+             WHERE id = ${session.uid}
+               AND (${maxStorage}::bigint IS NULL OR storage <= ${maxStorage}::bigint - ${session.size})
+            RETURNING id
+          )
+          SELECT 1 / (CASE WHEN (SELECT count(*) FROM reserved) = 1 THEN 1 ELSE 0 END) AS ok
+        `,
+        sql`
+          INSERT INTO file_entities (file_id, entity_id)
+          VALUES (${session.fileId}, ${session.entityId})
+          ON CONFLICT DO NOTHING
+        `,
+        sql`
+          UPDATE files SET primary_entity = ${session.entityId}, size = ${session.size},
+              updated_at = now()
+           WHERE id = ${session.fileId}
+        `,
+      ] as never);
+    } catch (e) {
+      // 事务整体已回滚。把认领还回去，让「配额不足」是可重试的（用户清理空间
+      // 后重传同一会话仍能落地），而不是让会话带着已清零的 upload_session_id。
+      await this.ctx.entities
+        .releaseUploadSession(session.entityId, session.id)
+        .catch(() => undefined);
+      if (isQuotaGuardError(e)) this.ctx.throwCapacity();
+      throw e;
     }
 
     // 清理同一文件下其它未完成会话遗留的占位实体

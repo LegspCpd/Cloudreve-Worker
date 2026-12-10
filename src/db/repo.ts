@@ -2017,13 +2017,27 @@ export class EntityRepo {
    * 否则（已被并发/重试的另一次收尾清零）返回 false。这是收尾防重入的权威锁，
    * 比 KV 完成标记可靠（KV 写是弱一致、存在竞态窗口，check-then-set 会漏）。
    */
-  async claimUploadSession(id: number, sessionId: string): Promise<boolean> {
+  async claimUploadSession(id: number, sessionId: string, size?: number): Promise<boolean> {
     const rows = (await this.sql`
-      UPDATE entities SET upload_session_id = NULL, updated_at = now()
+      UPDATE entities SET upload_session_id = NULL,
+          size = COALESCE(${size ?? null}::bigint, size), updated_at = now()
       WHERE id = ${id} AND upload_session_id = ${sessionId}::uuid
       RETURNING id
     `) as { id: number }[];
     return rows.length > 0;
+  }
+
+  /**
+   * 把认领还回去（容量预占失败 / 事务回滚时用）。
+   *
+   * 只在 `upload_session_id` 仍是空（本会话刚认领过）时才写回，避免把别人的
+   * 新会话覆盖掉。写回后同一个会话可以重试收尾。
+   */
+  async releaseUploadSession(id: number, sessionId: string): Promise<void> {
+    await this.sql`
+      UPDATE entities SET upload_session_id = ${sessionId}::uuid, updated_at = now()
+      WHERE id = ${id} AND upload_session_id IS NULL
+    `;
   }
 
   /** 增加引用计数（多个文件共用同一份内容时）。 */

@@ -139,6 +139,12 @@ siteRoutes.get('/kv-status', (c) => {
  */
 siteRoutes.get('/edge-cache-status', async (c) => {
   c.header('Cache-Control', 'no-cache');
+  // 只给管理员：roundtrip 模式会真的往 Cache API 写并删一个探针对象，
+  // 匿名可反复调用等于给任何人对边缘缓存做写入/驱逐的免费入口。
+  const adminCtx = ctxOf(c);
+  if (!adminCtx.user || !adminCtx.isAdmin) {
+    return fail(c, Err.loginRequired());
+  }
   const cache = (globalThis as unknown as { caches?: { default?: Cache } }).caches?.default;
   if (!cache) return ok(c, { available: false, hint: '运行时没有 caches.default（本地 Node 环境正常）' });
 

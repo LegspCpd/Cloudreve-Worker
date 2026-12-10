@@ -81,6 +81,7 @@ Workers & Pages → Create → 选你 fork 的仓库，只填两格：
 | `DB_SYNC_SKIP` | 否 | 全量同步时要跳过的表，逗号分隔。一般不用配 |
 | `ENCRYPTION_MASTER_KEY` | 否 | 文件密钥信封的独立主密钥。不配时用站点 `secret_key` 派生；配了就不要随意更换（`ENCRYPTION_MASTER_KEY_PREVIOUS` 用于过渡） |
 | `BACKUP_ENCRYPTION_KEY` | **备份必填** | 备份快照独立加密密钥，不配就不生成备份（拒绝把 settings 里的密钥/密码明文写进 R2） |
+| `REMOTE_DOWNLOAD_ALLOW_SLAVE_DOMAIN` | 否 | 未设 | 设 `1` 才允许把**域名** URL 的离线下载分派给从节点。默认只分派 IP 字面量（域名可能在节点侧解析到内网，Worker 侧拦不住）。开启前确认节点自身出网隔离到位 |
 | `KV_PURGE_AFTER_DEPLOY` | 否 | `scripts/deploy.mjs` 默认在**部署成功后**清缓存；设 `0` 则完全跳过。绝不在部署前清（部署失败会留下空缓存 + 旧代码） |
 
 `KV_COUNT` 那个坑再说一遍：填在「设置 → 变量和机密」是运行时变量，而绑定数量构建时就得定下来，构建读不到它，结果静默变回 1，站点还不报错。正确位置是 Workers Builds 的环境变量，或者仓库根目录放个 `KV_COUNT` 文件。
@@ -248,7 +249,14 @@ MT管理器、Alist / OpenList、rclone、Cyberduck 都验证过，账号密码�
 
 网页端上传由浏览器加密，WebDAV 上传由服务端加密，两条都会落成密文。服务端自己生成的写入——压缩到网盘、离线下载落盘、从节点存储——目前不加密。
 
-**两种格式**：存量 `aes-256-ctr`（上游前端生成）是**只读兼容**，密文被篡改无法检测；新格式 `aes-256-gcm-chunked`（设置 `encryption_aead_v2=1`，默认开）把每 64KiB 一块用 AES-GCM 加密，块序号与文件 ID 进认证数据，Range 只解密覆盖的块，篡改立即报错。官方前端目前仍按旧格式上传，所以新格式主要用于服务端生成的加密元数据，旧文件不会被自动改写。
+**两种格式，说清楚各自覆盖谁：**
+
+| 格式 | 谁在用 | 有完整性校验吗 |
+|---|---|---|
+| `aes-256-ctr`（v1） | **浏览器上传**（官方前端在客户端加密）、所有存量文件 | **没有**。密文被改，解密端无法察觉 |
+| `aes-256-gcm-chunked`（v2） | 服务端自己产生的加密写入（压缩到网盘、离线下载落盘、从节点转存） | 有。每 64KiB 一块 AES-GCM，块序号 + 文件 ID 进 AAD，Range 只解密覆盖块，篡改立即报错 |
+
+也就是说：**普通文件上传目前拿到的仍是 v1（CTR），没有 AEAD 保护**。要改这一点必须端到端改造官方前端的客户端加密（上传侧生成 v2 帧、下载侧按帧解密），不是服务端单方面能开的开关。`encryption_aead_v2` 只控制服务端生成的那部分写入，别把它当成「上传已全程 AEAD」。
 
 ### 视频封面和媒体信息
 
@@ -351,8 +359,12 @@ Workers Builds 会在仓库有新提交时自动重新部署。你是 fork 的�
 
 ## 备份的真实范围
 
-每日快照写到 R2 的 `backups/<日期>/snapshot.cbe1`，用 `BACKUP_ENCRYPTION_KEY` 做应用层 AES-GCM 加密（没配就不备份）。只包含 settings / groups / storage_policies / users / passkeys / oauth_* / nodes / site_state 等账号与配置表，**不含** files / entities / file_entities / audit_logs / rate_limits：文件索引可通过重新扫描存储恢复，审计日志与限速计数是易失数据。每张表最多 20000 行，超限会在快照与日志里明确标 `truncated`。这不是完整的数据库备份，不要拿它做全量灾备。恢复前先用独立脚本验证快照可解密，再导入空库演练。
+每日快照写到 R2 的 `backups/<日期>/snapshot.cbe1`，用 `BACKUP_ENCRYPTION_KEY` 做应用层 AES-GCM 加密（没配就不备份）。只包含 settings / groups / storage_policies / users / passkeys / oauth_* / nodes / site_state 等账号与配置表，**不含** files / entities / file_entities / audit_logs / rate_limits：文件索引可通过重新扫描存储恢复，审计日志与限速计数是易失数据。每张表最多 20000 行，逐表**分别读取**，没有一致性快照事务 —— 所以跨表的外键关系可能对不上（比如快照里 user 已删、绑定的 passkey 还在）。
+
+这是「能恢复账号与配置」的快照，**不是**完整数据库备份，别拿它做灾备基线。真要全量灾备请用 `pg_dump`。恢复流程：`node scripts/verify-backup.mjs <快照> <密钥> <日期>` 先确认可解密，再导入空库演练一次（没演练过的备份等于没有）。备份密钥单独保管，轮换时旧快照要能继续用旧密钥解。
 
 ## 支付履行失败怎么处理
 
 订单状态：`pending → paid → fulfilling → fulfilled / fulfillment_failed`。回调确认收款后领取履行权（幂等键 = 网关交易号），失败进入可重试状态；每 2 分钟的定时任务自动重试（最多 8 次）。管理端「已付未履行」查询与手动重试入口在 `/api/v4/payment/admin/order/unfulfilled`、`POST /api/v4/payment/admin/order/:id/retry`。WAL 只记录问题，恢复靠这条重试链路。
+
+履行改成**两段式**：领取时立一份租约（`fulfill_token` + `fulfill_lease_until`），执行者被切断时租约过期即可回收，不会再永久卡在 `fulfilling`；权益发放有独立账本（`payment_grants`，`order_no` 唯一），和权益写入同事务，重复重试不会把积分/容量包发两遍。

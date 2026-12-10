@@ -25,7 +25,7 @@ check('1 订单商户与回调一致', paySvc.includes('order.provider !== provi
 check('1 成功通知必需字段', ['trade_status', 'out_trade_no', 'money', 'trade_no'].every((f) => paySvc.includes(f)));
 check('1 金额严格格式', paySvc.includes('^\\d{1,10}(\\.\\d{1,2})?$'));
 check('1 状态机含 fulfilling / fulfillment_failed', paySvc.includes("'fulfilling'") && paySvc.includes("'fulfillment_failed'"));
-check('1 markFailed 不再只匹配 pending', payDb.includes("status IN ('paid', 'fulfilling')"));
+check('1 markFailed 只对已领取（fulfilling）生效', payDb.includes("status = 'fulfilling' AND fulfill_token"));
 check('1 幂等键领取履行权', payDb.includes('claimFulfillment'));
 check('1 管理端已付未履行入口', read('src/routes/payment.ts').includes('/order/unfulfilled'));
 check('1 定时任务自动重试', read('src/services/cron.ts').includes('retryPaymentFulfillments'));
@@ -53,8 +53,8 @@ check('7 部署后才清缓存', read('scripts/deploy.mjs').includes('KV_PURGE_A
 check('7 分页不再重复第一页', read('scripts/kv-purge-refill.mjs').includes('refusing to repeat page 1'));
 check('8 DNS 解析后校验', read('src/lib/ssrf.ts').includes('resolveAndCheckHost'));
 check('8 allowedHosts 标注高风险', read('src/lib/ssrf.ts').includes('高风险管理员配置'));
-check('11 迁移账本与 CI 校验', read('src/db/provision.ts').includes('schema_migrations') && read('.github/workflows/ci.yml').includes('test:migrations'));
-check('12 文档说明备份范围与支付恢复', read('DEPLOY.md').includes('不是完整的数据库备份') && read('DEPLOY.md').includes('已付未履行'));
+check('11 迁移账本与 CI 校验', read('src/db/provision.ts').includes('schema_migrations') && read('.github/workflows/ci.yml').includes('check-migrations.mjs'));
+check('12 文档说明备份范围与支付恢复', read('DEPLOY.md').includes('完整数据库备份') && read('DEPLOY.md').includes('已付未履行'));
 
 // 动态：localhost 解析后必须被拒（Node 运行时）
 const tmp = path.join(ROOT, 'node_modules', '.cache', 'security');
@@ -67,6 +67,86 @@ const { resolveAndCheckHost } = await import(`file://${out}`);
 let blocked = false;
 try { await resolveAndCheckHost('localhost'); } catch { blocked = true; }
 check('8 实测：localhost 解析到 127.0.0.1 被拦', blocked);
+
+// ---------------------------------------------------------------------------
+// 第二轮审计（16 项）的契约：钉住每条修复的"形状"，防止以后被改回去
+// ---------------------------------------------------------------------------
+
+// 1/2 履行：权益账本 + 租约
+check('R1 权益发放有独立账本（order_no 唯一）', payDb.includes('payment_grants') && read('migrations/0024_fulfillment_lease.sql').includes('order_no      TEXT PRIMARY KEY'));
+check('R1 权益写入与账本同事务', payDb.includes('this.sql.transaction(['));
+check('R1 发放前先查账本是否已发', payDb.includes('applied_at IS NULL'));
+check('R2 领取立租约', payDb.includes('fulfill_lease_until') && payDb.includes('make_interval'));
+check('R2 回收过期租约', payDb.includes('reclaimExpiredLeases'));
+check('R2 完成/失败必须持令牌', payDb.includes('AND fulfill_token = ${token}'));
+check('R2 重试前先回收租约', paySvc.includes('reclaimExpiredLeases'));
+
+// 3 上传收尾：认领 → 单事务（记账 + 关联 + 指针）
+const uploadSrc = read('src/services/upload.ts');
+check('R3 收尾用事务', uploadSrc.includes('sql.transaction(['));
+check('R3 预占失败靠守回滚整个事务', uploadSrc.includes('isQuotaGuardError'));
+check('R3 认领失败要还回去', uploadSrc.includes('releaseUploadSession'));
+check(
+  'R3 指针更新在认领之后（不再先改后认领）',
+  uploadSrc.indexOf('claimUploadSession(') < uploadSrc.indexOf('primary_entity = ${session.entityId}'),
+);
+
+// 4 从节点：会话绑定 + 用户范围 + 审计
+const slaveSrc = read('src/routes/slave.ts');
+check('R4 会话绑定发起节点', slaveSrc.includes('session.nodeId') && slaveSrc.includes('belongs to another node'));
+check('R4 节点用户范围', slaveSrc.includes('allowed_users') && slaveSrc.includes('assertUserInNodeScope'));
+check('R4 从机操作审计', slaveSrc.includes('slave_upload_prepare') && slaveSrc.includes('slave_scope_denied'));
+
+// 5 SSRF：DNS 结果也走 effectiveIp；残留风险写明
+const ssrfSrc = read('src/lib/ssrf.ts');
+check('R5 DNS 结果拆 IPv4-in-IPv6', ssrfSrc.includes('const inner = effectiveIp(address)'));
+check('R5 明确写了 TOCTOU 是残留风险', ssrfSrc.includes('TOCTOU'));
+check('R5 从节点域名开关有风险标注', read('src/services/workflow.ts').includes('REMOTE_DOWNLOAD_ALLOW_SLAVE_DOMAIN === \'1\'') && read('src/services/workflow.ts').includes('这道防线对域名 URL 失效'));
+
+// 6 AEAD 覆盖范围要如实说明（普通上传仍是 CTR）
+const deployDoc = read('DEPLOY.md');
+check('R6 文档说明普通上传仍是 CTR', deployDoc.includes('普通文件上传目前拿到的仍是 v1（CTR）'));
+
+// 7 AEAD Range：帧偏移而非明文偏移
+check('R7 帧偏移函数存在', aead.includes('aeadFrameOffset'));
+check('R7 下载侧用帧偏移算 Range', read('src/services/download.ts').includes('aeadFrameOffset(firstBlock)'));
+check('R7 解密窗口显式带 firstBlock', aead.includes('firstBlock'));
+
+// 8/9 OIDC
+const oidcSrc = read('src/services/oidc.ts');
+check('R8 未验签模式不能登录已有绑定', oidcSrc.includes('cannot be used to sign in to an existing linked account'));
+check('R8 未验签模式不能抢首管理员', oidcSrc.includes('!unsignedMode && (await ctx.users.claimFirstAdmin'));
+check('R9 响应体流式限长', read('src/lib/oidcHttp.ts').includes('getReader()'));
+
+// 10 限速：可信 IP 分桶 + 失败保守拒绝
+const rlSrc = read('src/lib/rateLimit.ts');
+check('R10 可信 IP 才分桶', rlSrc.includes('ipTrusted') && rlSrc.includes('clientIpTrusted'));
+check('R10 数据库异常时保守拒绝', rlSrc.includes('failing closed'));
+check('R10 路由传入可信标记', read('src/routes/session.ts').includes('clientIpTrusted(c)'));
+
+// 11 交易号一致
+check('R11 状态判断前比对 trade_no', paySvc.indexOf('trade_no does not match the order') < paySvc.indexOf("order.status === 'fulfilled'"));
+
+// 12 cron 跨 isolate 租约
+check('R12 cron 用数据库租约', read('src/services/cron.ts').includes('acquireCronLease'));
+check('R12 租约表存在', read('migrations/0025_cron_lease.sql').includes('CREATE TABLE IF NOT EXISTS cron_leases'));
+
+// 13 迁移：SQLSTATE + 基线对比
+const provisionSrc = read('src/db/provision.ts');
+check('R13 幂等判定只认 SQLSTATE', provisionSrc.includes('BENIGN_SQLSTATES') && !/return \/already exists\|duplicate\/i\.test\(msg\)/.test(provisionSrc));
+check('R13 账本只记成功项', provisionSrc.includes('applied.push(name)'));
+check('R13 CI 传基线', read('.github/workflows/ci.yml').includes('--base "$BASE_REF"'));
+check('R13 脚本支持 --base', read('scripts/check-migrations.mjs').includes("indexOf('--base')"));
+
+// 14 缓存探测端点要管理员
+check('R14 /edge-cache-status 需管理员', /edge-cache-status[\s\S]{0,400}?isAdmin/.test(read('src/routes/site.ts')));
+
+// 15 备份范围如实说明
+check('R15 文档说明不是完整数据库备份', deployDoc.includes('不是**完整数据库备份') || deployDoc.includes('不是完整数据库备份'));
+check('R15 文档说明无一致性快照', deployDoc.includes('没有一致性快照事务'));
+
+// 16 下载落盘校验多余字节
+check('R16 writeToUri 拒绝多余字节', read('src/services/workflow.ts').includes('more bytes than declared'));
 
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);

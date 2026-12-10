@@ -305,6 +305,13 @@ const MAX_REDIRECTS = 5;
  * 解析后校验（连接侧）。Workers 没有 DNS/socket 原语，只能靠 URL 级检查和
  * 平台出口兜底；Node / 从节点运行时则在真正连接前解析 A/AAAA 并逐条校验，
  * 防止「域名解析到 127.0.0.1 / 169.254.169.254」这类 DNS rebinding。
+ *
+ * ⚠️ 这仍然只是**检查**，不是**固定**：校验和真正的连接各做一次解析，中间
+ * 存在 TOCTOU 窗口（TTL=0 的域名可以第一次答公网、第二次答内网）。要彻底
+ * 消除，只能在 Node 侧用解析出的 IP 建连并单独带 Host/SNI（自定义
+ * dispatcher / socket 层），本仓库的运行时是 Workers，做不到 —— 所以这条
+ * 防线只能算纵深中的一层，不能单独依赖。
+ *
  * allowedHosts 是管理员显式跳过项，按其高风险配置语义处理。
  */
 export async function resolveAndCheckHost(hostname: string, options: SsrfOptions = {}): Promise<void> {
@@ -331,14 +338,18 @@ export async function resolveAndCheckHost(hostname: string, options: SsrfOptions
   }
   if (addresses.length === 0) throw new UnsafeRemoteUrlError('Remote hostname has no DNS records');
   for (const { address } of addresses) {
-    const v4 = parseIpv4(address);
-    if (v4) {
-      if (!inAllowedCidr(address, options.allowedCidrs) && isBlockedIpv4(address)) {
+    // 统一先拆封装：::ffff:127.0.0.1、64:ff9b::169.254.169.254、2002:7f00:1:: 这些
+    // 「IPv4 藏在 IPv6 里」的形态，直接喂给 isBlockedIpv6 会被当成公网 IPv6。
+    // 上游 CVE-2026-79913 的修法就是先 effectiveIp() 再分类，这里必须同样处理
+    // DNS 返回的每一条记录，而不是只管 URL 字面量。
+    const inner = effectiveIp(address);
+    if (parseIpv4(inner)) {
+      if (!inAllowedCidr(inner, options.allowedCidrs) && isBlockedIpv4(inner)) {
         throw new UnsafeRemoteUrlError('Remote hostname resolves to a private address');
       }
       continue;
     }
-    if (isBlockedIpv6(address) && !inAllowedCidr(effectiveIp(address), options.allowedCidrs)) {
+    if (isBlockedIpv6(address) && !inAllowedCidr(address, options.allowedCidrs)) {
       throw new UnsafeRemoteUrlError('Remote hostname resolves to a private IPv6 address');
     }
   }

@@ -26,6 +26,7 @@ import { FileSystemService } from './fs';
 import { syncNodeTasks } from './nodeTasks';
 import { runDailyBackup } from './backup';
 import { BOOTSTRAP_FLAG } from '../db/provision';
+import { acquireCronLease } from '../lib/cronLease';
 
 /** EdgeOne HTTP cron 的节流窗口：这个端点是公开的，别让它被当 DoS 放大器。 */
 export const CRON_TICK_THROTTLE_MS = 10 * 60 * 1000;
@@ -46,10 +47,23 @@ export async function runCronTasks(env: Env): Promise<void> {
     return;
   }
   cronRunning = true;
+  let lease: { release: () => Promise<void> } | null = null;
   try {
+    // 跨 isolate 互斥：isolate 内的标志管不到别的 isolate，EdgeOne 的
+    // /cron/tick 又是公开端点，必须靠数据库租约。抢不到说明别人正在跑。
+    lease = await acquireCronLease(env, 'cron:tick').catch((e) => {
+      // 数据库不可用时不阻断定时任务（它自己会记日志），但也不能假装抢到了
+      console.warn('cron: lease acquire failed, running without cross-isolate lock', describeError(e));
+      return null;
+    });
+    if (lease === null) {
+      console.log('cron: another run holds the lease, skipping overlap');
+      return;
+    }
     await runCronTasksInner(env);
   } finally {
     cronRunning = false;
+    if (lease) await lease.release().catch(() => undefined);
   }
 }
 

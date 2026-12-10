@@ -22,7 +22,7 @@ import { buildAuthorizeUrl, handleCallback, publicOidcInfo } from '../services/o
 import { buildQqAuthorizeUrl, handleQqCallback } from '../services/social';
 import { AppError, CodeNotFullySuccess, CodeNotFound, CodeRateLimited, Err } from '../lib/errors';
 import { verifyCaptcha } from './site';
-import { RATE_LIMITS, clearRateLimit, clientIp, hitRateLimit } from '../lib/rateLimit';
+import { RATE_LIMITS, clearRateLimit, clientIp, clientIpTrusted, hitRateLimit } from '../lib/rateLimit';
 import { readFormLimited, readJsonLimited } from '../lib/bodyLimit';
 
 export const sessionRoutes = new Hono<AppBindings>();
@@ -55,7 +55,7 @@ const handleLogin = async (c: AppRequest) => {
   // 这两个桶原来根本不存在 —— 密码最短 4 位 + 无锁定 + 无限速 = 在线爆破无门槛。
   const ip = clientIp(c);
   const byEmail = { ...RATE_LIMITS.loginByEmail, id: body.email.trim().toLowerCase() };
-  const byIp = { ...RATE_LIMITS.loginByIp, id: ip };
+  const byIp = { ...RATE_LIMITS.loginByIp, id: ip, ipTrusted: clientIpTrusted(c) };
   for (const bucket of [byEmail, byIp]) {
     const gate = await hitRateLimit(c.env, bucket);
     if (!gate.ok) {
@@ -172,6 +172,7 @@ async function socialCallbackGate(c: AppRequest): Promise<Response | null> {
   const gate = await hitRateLimit(c.env, {
     ...RATE_LIMITS.socialCallbackByIp,
     id: clientIp(c),
+    ipTrusted: clientIpTrusted(c),
   });
   if (gate.ok) return null;
   c.header('Retry-After', String(gate.retryAfter));

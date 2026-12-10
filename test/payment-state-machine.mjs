@@ -75,20 +75,29 @@ check('T1 新订单 pending', order.status === 'pending');
 const paid = await repo.markPaid('TESTORDER1', 'TRADE-1');
 check('T2 pending → paid', paid?.status === 'paid', String(paid?.status));
 
-await repo.markFailed(order.id, 'boom');
+// T3 旧的失败更新条件是 status='pending'，但此刻已是 paid，因此永远 0 行。
+// 现在的规则是：只有「已领取履行权（fulfilling）」才能被标记失败 —— 没领过权
+// 的 paid 订单直接标失败是错的（那等于跳过发货）。两条都要钉住。
+const paidMarkFailed = await repo.markFailed(order.id, 'TOK-OLD', 'boom');
 let current = await repo.byId(order.id);
-check('T3 paid 状态下 markFailed 生效（旧实现 0 行）', current?.status === 'fulfillment_failed', String(current?.status));
-check('T3 失败原因入库', current?.error === 'boom');
+check('T3 未领取的 paid 订单不能被标记失败', paidMarkFailed === false && current?.status === 'paid', String(current?.status));
 
-const claimed = await repo.claimFulfillment('TESTORDER1', 'p1:TRADE-1');
+const firstClaim = await repo.claimFulfillment('TESTORDER1', 'p1:TRADE-1', 'TOK-OLD', 600);
+check('T3b paid → fulfilling 领取成功', firstClaim?.status === 'fulfilling', String(firstClaim?.status));
+await repo.markFailed(order.id, 'TOK-OLD', 'boom');
+current = await repo.byId(order.id);
+check('T3c fulfilling 状态下 markFailed 生效（旧实现 0 行）', current?.status === 'fulfillment_failed', String(current?.status));
+check('T3d 失败原因入库', current?.error === 'boom');
+
+const claimed = await repo.claimFulfillment('TESTORDER1', 'p1:TRADE-1', 'TOK-NEW', 600);
 check('T4 失败态可重新领取 → fulfilling', claimed?.status === 'fulfilling', String(claimed?.status));
-check('T4 幂等键与尝试次数落库', claimed?.fulfillment_key === 'p1:TRADE-1' && claimed.fulfill_attempts === 1, JSON.stringify(claimed));
-check('T4 同一键重复领取被拒绝（防重复发货）', (await repo.claimFulfillment('TESTORDER1', 'p1:TRADE-1')) === null);
+check('T4 幂等键与尝试次数落库', claimed?.fulfillment_key === 'p1:TRADE-1' && claimed.fulfill_attempts === 2, JSON.stringify(claimed));
+check('T4 租约有效期内重复领取被拒绝（防重复发货）', (await repo.claimFulfillment('TESTORDER1', 'p1:TRADE-1', 'TOK-OTHER')) === null);
 
-await repo.markFulfilled(order.id, 'wrong-key');
+await repo.markFulfilled(order.id, 'wrong-token');
 current = await repo.byId(order.id);
 check('T5 错误幂等键不能标记完成', current?.status === 'fulfilling');
-await repo.markFulfilled(order.id, 'p1:TRADE-1');
+await repo.markFulfilled(order.id, 'TOK-NEW');
 current = await repo.byId(order.id);
 check('T5 正确键标记 fulfilled', current?.status === 'fulfilled', String(current?.status));
 
@@ -98,7 +107,8 @@ const stuck = await repo.create({
   product_snapshot: { name: 'credit' }, amount: 100, provider: 'p1',
 });
 await repo.markPaid('STUCK1', 'TRADE-2');
-await repo.markFailed(stuck.id, 'network');
+await repo.claimFulfillment('STUCK1', 'p1:TRADE-2', 'TOK-STUCK', 600);
+await repo.markFailed(stuck.id, 'TOK-STUCK', 'network');
 await db.exec(`UPDATE orders SET next_retry_at = now() - interval '1 minute' WHERE order_no = 'STUCK1'`);
 check('T6 到期失败订单进入重试队列', (await repo.listDueRetries(10)).some((o) => o.order_no === 'STUCK1'));
 check('T6 已付未履行列表包含 stuck 订单', (await repo.listUnfulfilled(10)).some((o) => o.order_no === 'STUCK1'));
@@ -116,8 +126,14 @@ const stubFiles = {
   constructor(){}
   async byOrderNo(){ return globalThis.__PAY_ORDER; }
   async markPaid(){ return this.order; }
-  async claimFulfillment(){ globalThis.__PAY_CLAIMED = (globalThis.__PAY_CLAIMED||0)+1; return {...globalThis.__PAY_ORDER, status:'fulfilling'}; }
-  async markFulfilled(){} async markFailed(){} async byId(){return this.order;} async listUnfulfilled(){return [];} async listDueRetries(){return [];}
+  async grantStorageOnce(){ globalThis.__PAY_GRANTS = (globalThis.__PAY_GRANTS||0)+1; return globalThis.__PAY_GRANT_RESULT || 'applied'; }
+  async grantCreditOnce(){ globalThis.__PAY_GRANTS = (globalThis.__PAY_GRANTS||0)+1; return globalThis.__PAY_GRANT_RESULT || 'applied'; }
+  async grantGroupOnce(){ globalThis.__PAY_GRANTS = (globalThis.__PAY_GRANTS||0)+1; return globalThis.__PAY_GRANT_RESULT || 'applied'; }
+  async claimFulfillment(_no, _key, token){ globalThis.__PAY_CLAIMED = (globalThis.__PAY_CLAIMED||0)+1; globalThis.__PAY_TOKEN = token; return {...globalThis.__PAY_ORDER, status:'fulfilling', fulfill_token: token}; }
+  async markFulfilled(_id, token){ return token === globalThis.__PAY_TOKEN; }
+  async markFailed(_id, token){ return token === globalThis.__PAY_TOKEN; }
+  async byId(){return globalThis.__PAY_ORDER;} async listUnfulfilled(){return [];} async listDueRetries(){return [];}
+  async reclaimExpiredLeases(){return 0;} async resetForRetry(){return true;}
 }
 export class GiftCodeRepo {}`,
   'payment-wal-stub.mjs': `export const walStart = async()=>({}); export const walDone = async()=>{}; export const walFail = async()=>{};`,
@@ -186,6 +202,29 @@ check('T10 重复通知不再发货', globalThis.__PAY_CLAIMED === 0);
 setOrder(goodOrder());
 await svc.handleEpayCallback(base());
 check('T11 合法通知正常领取履行', globalThis.__PAY_CLAIMED === 1);
+
+// T13 已付款订单换一个交易号再回调：签名字面上有效，但不是同一笔交易。
+// 状态机在早返回之前必须先比交易号，否则订单的审计记录会与真实交易脱节。
+setOrder({ ...goodOrder(), status: 'fulfilled', provider_trade_no: 'TRADE-REAL' });
+globalThis.__PAY_CLAIMED = 0;
+check('T13 已履行订单 + 不同 trade_no 被拒绝', await rejects(base({ trade_no: 'TRADE-OTHER' }), 'trade_no'));
+setOrder({ ...goodOrder(), status: 'fulfilled', provider_trade_no: 'TRADE-9' });
+await svc.handleEpayCallback(base());
+check('T13b 同一 trade_no 重复通知仍幂等放行', globalThis.__PAY_CLAIMED === 0);
+
+// T14 非 TRADE_SUCCESS（退款/关闭）只留痕、不履行、不抛错
+setOrder(goodOrder());
+globalThis.__PAY_CLAIMED = 0;
+const refund = await svc.handleEpayCallback(base({ trade_status: 'TRADE_CLOSED' }));
+check('T14 退款/关闭通知不触发履行', refund === null && globalThis.__PAY_CLAIMED === 0);
+
+// T15 账本命中（权益已发过）时不重复发放、也不报错
+setOrder(goodOrder());
+globalThis.__PAY_CLAIMED = 0;
+globalThis.__PAY_GRANTS = 0;
+globalThis.__PAY_GRANT_RESULT = 'already';
+await svc.handleEpayCallback(base());
+check('T15 账本已发放时权益不重复写', globalThis.__PAY_GRANTS === 1);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);

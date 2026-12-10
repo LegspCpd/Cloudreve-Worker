@@ -28,6 +28,14 @@ export interface RateLimitOptions {
   limit: number;
   /** 窗口长度（秒） */
   windowSec: number;
+  /**
+   * 这个 `id` 是不是可信平台上报的客户端 IP。
+   *
+   * 只有真从 `CF-Connecting-IP` 拿到（非 CF 平台的入口层会把这个头剥掉）才置真；
+   * 置真才按客户端分桶，否则退回站点级共享桶 —— 因为不可信的 IP 会让攻击者
+   * 每次换一个值就重置计数，等于没有限速。
+   */
+  ipTrusted?: boolean;
 }
 
 export interface RateLimitResult {
@@ -54,12 +62,20 @@ export function windowStartOf(windowSec: number): number {
 
 /** 键：bucket + id + 窗口长度。id 里可能有冒号/邮箱，直接拼但带上长度更稳。 */
 export function rateKeyOf(opts: RateLimitOptions): string {
-  // 按 IP 的桶收敛成站点级共享键。边缘平台（线上实测 ESA）每次请求的出口
-  // IP 会在多个 /24 与 IPv6 /32 间轮换，连按网段归一都会被拆成 hits<20 的
-  // 多个桶；客户端还能伪造 IP 头。既然 IP 不可信也不稳定，就别让它决定
-  // 限速 key —— 目标维度的桶（loginByEmail、sharePassword 按分享 id）才是
-  // 真正防爆破的那一层。共享桶阈值按站点规模放宽，见 RATE_LIMITS。
-  const id = opts.bucket.endsWith(':ip') ? 'shared' : normalizeRateLimitId(opts.id);
+  // 按 IP 的桶：**只有可信 IP 才分桶**。
+  //
+  // 历史原因：线上实测 EdgeOne / ESA 不注入 CF-Connecting-IP，出口 IP 还会在
+  // 多个 /24 与 IPv6 /32 间轮换，客户端也能伪造 XFF，所以早先把所有 IP 桶收敛
+  // 成一个站点级 `shared` 键。那解决了伪造问题，却制造了新的：一个攻击者打满
+  // 共享桶，站点上所有人这段时间都登录不了。
+  //
+  // 现在按来路区分：`ipTrusted`（入口层确认是 CF 上报的真实 IP）→ 按客户端
+  // 分桶；其余仍走共享桶。目标维度的桶（loginByEmail、sharePassword 按分享 id）
+  // 始终独立，是防爆破的主防线。
+  const isIpBucket = opts.bucket.endsWith(':ip');
+  // 可信 IP → 按客户端分桶（先按 /24 或 /32 归一，避免同一出口的正常用户互伤）；
+  // 不可信 → 共享桶。绝不能拿不可信的 IP 直接当 key。
+  const id = !isIpBucket ? normalizeRateLimitId(opts.id) : opts.ipTrusted ? normalizeRateLimitId(opts.id) : 'shared';
   return `${opts.bucket}|${opts.windowSec}|${id}`;
 }
 
@@ -106,11 +122,45 @@ export async function hitRateLimit(
     }
     return { ok: true, retryAfter: 0, count };
   } catch (e) {
-    // 计数失败**放行**：宁可在数据库出问题时让人登录，也不要因为计数表挂了
-    // 把所有人锁在门外。留日志便于定位驱动/数据库异常（别静默吞掉）。
-    console.warn('[rate-limit] bump failed, allowing request', describeError(e));
-    return { ok: true, retryAfter: 0, count: 0 };
+    // 计数不可用时的策略：**保守拒绝**，但留一个 isolate 内的兜底计数，
+    // 免得一次数据库抖动把所有人锁死。
+    //
+    // 原实现是无条件放行 —— 那等于「打挂计数表就能无限次猜密码」，把限速
+    // 变成了可关闭的开关。而这里的调用方（登录、2FA、找回密码、分享密码）
+    // 本来就要连数据库查用户，数据库真挂了这些操作也做不成，所以拒绝不会
+    // 误伤正常请求。
+    console.warn('[rate-limit] bump failed, failing closed (isolate fallback)', describeError(e));
+    const fallback = bumpLocalFallback(rateKeyOf(opts), opts.windowSec);
+    if (fallback > opts.limit) {
+      return { ok: false, retryAfter: opts.windowSec, count: fallback };
+    }
+    return { ok: true, retryAfter: 0, count: fallback };
   }
+}
+
+/**
+ * 数据库计数不可用时的 isolate 内兜底计数。
+ *
+ * 只在单 isolate 内有效（各 isolate 各算各的），所以阈值放得比较松：它的作用
+ * 不是精确限速，而是「数据库挂了也不能让人无限次重试」。TTL 到窗口结束即清。
+ */
+const localFallback = new Map<string, { windowStart: number; hits: number }>();
+
+function bumpLocalFallback(key: string, windowSec: number): number {
+  const windowStart = windowStartOf(windowSec);
+  const cur = localFallback.get(key);
+  if (!cur || cur.windowStart !== windowStart) {
+    localFallback.set(key, { windowStart, hits: 1 });
+    // 顺手清过期项，避免长时间运行攒满内存
+    if (localFallback.size > 2048) {
+      for (const [k, v] of localFallback) {
+        if (v.windowStart !== windowStart) localFallback.delete(k);
+      }
+    }
+    return 1;
+  }
+  cur.hits += 1;
+  return cur.hits;
 }
 
 /** 成功之后清掉计数（例如登录成功就别再拦这个人了）。 */
@@ -125,6 +175,19 @@ export async function clearRateLimit(
     /* 尽力而为 */
     console.warn('[rate-limit] reset failed', describeError(e));
   }
+}
+
+/**
+ * 这个请求的客户端 IP 是否可信到可以拿来分桶。
+ *
+ * 判据只有一条：`CF-Connecting-IP` 存在。CF 会把它覆盖成真实值；非 CF 平台的
+ * 入口层（api/makers.ts、api/esa.ts）会主动剥掉这个头，所以在这些平台上这里
+ * 恒为 false，自然退回共享桶。
+ */
+export function clientIpTrusted(c: {
+  req: { header: (name: string) => string | undefined };
+}): boolean {
+  return !!c.req.header('CF-Connecting-IP');
 }
 
 /** 取客户端 IP。Workers 上 `CF-Connecting-IP` 一定有；本地/测试回落到 XFF。 */

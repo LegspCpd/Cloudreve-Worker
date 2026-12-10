@@ -34,7 +34,7 @@ import type { FileRow } from '../db/types';
 import type { DavAccountRow } from '../db/repo';
 import { BooleanSet, GroupPermission, FileType } from '../lib/boolset';
 import { parseBasicAuth } from '../lib/basicAuth';
-import { RATE_LIMITS, clientIp, hitRateLimit } from '../lib/rateLimit';
+import { RATE_LIMITS, clientIp, clientIpTrusted, hitRateLimit } from '../lib/rateLimit';
 import {
   CodeFileNotFound,
   CodeInsufficientCapacity,
@@ -149,7 +149,7 @@ davRoutes.use('*', async (c, next) => {
     // WebDAV 的 Basic Auth 是**每个请求**都带凭据的，攻击者可以拿它当登录接口
     // 无限试密码 —— 登录接口有邮箱/IP 限速，这条路径原来一条都没有。
     // 只对**失败**计数：正常客户端的大量 PROPFIND 不该被算进去。
-    const gate = await hitRateLimit(ctx.env, { ...RATE_LIMITS.davAuthByIp, id: clientIp(c) });
+    const gate = await hitRateLimit(ctx.env, { ...RATE_LIMITS.davAuthByIp, id: clientIp(c), ipTrusted: clientIpTrusted(c) });
     logAudit(ctx, 'webdav_login_failed', null, { name: auth.name });
     // Windows WebClient 收到没有 WWW-Authenticate 的 401 不会重试凭据
     c.header('WWW-Authenticate', DAV_CHALLENGE);

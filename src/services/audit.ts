@@ -51,6 +51,17 @@ export const AUDIT_LOG_TYPES = {
   points_change: 35,
   payment_paid: 36,
   payment_fulfilled: 37,
+  /** 重试时账本已标记发放，权益跳过（幂等命中，不是错误） */
+  payment_grant_skipped: 63,
+  /** 收到非 TRADE_SUCCESS 的回调（退款/关闭），仅留痕不自动回退 */
+  payment_notify_ignored: 64,
+  /** 从机（slave）操作：密钥泄漏后靠这些记录回答「被用来做了什么」 */
+  slave_upload_prepare: 65,
+  slave_upload_complete: 66,
+  slave_upload_failed: 67,
+  slave_file_create: 68,
+  /** 从机试图操作超出自身范围的会话/用户 */
+  slave_scope_denied: 69,
   payment_fulfill_failed: 38,
   storage_added: 39,
   group_changed: 40,

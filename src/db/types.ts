@@ -426,6 +426,10 @@ export interface OrderRow {
   fulfillment_key: string | null;
   fulfill_attempts: number;
   next_retry_at: Date | null;
+  /** 本次履行权的令牌：只有持有者能标记完成/失败（防止被回收后旧执行者覆盖结果） */
+  fulfill_token: string | null;
+  /** 租约到期时间：过期且仍是 fulfilling，说明执行者已死，可安全回收 */
+  fulfill_lease_until: Date | null;
 }
 
 export interface GiftCodeRow {

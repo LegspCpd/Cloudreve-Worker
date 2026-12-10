@@ -29,7 +29,7 @@ import { OAuthService } from '../services/oauth';
 import { ShareService } from '../services/share';
 import { FileSystemService } from '../services/fs';
 import { AppError, CodeEmailSent, CodeNotFullySuccess, CodeRateLimited, Err } from '../lib/errors';
-import { RATE_LIMITS, clientIp, hitRateLimit } from '../lib/rateLimit';
+import { RATE_LIMITS, clientIp, clientIpTrusted, hitRateLimit } from '../lib/rateLimit';
 import { readBytesLimited, readJsonLimited } from '../lib/bodyLimit';
 
 // 注册/找回密码这些匿名端点的限速排在读 body 之后，必须先在受限字节上解析；
@@ -75,7 +75,7 @@ userRoutes.post('/', async (c) => {
   }
 
   // 批量注册防护（注册一成功还能顺手抢「首个管理员」名额，必须拦住刷号）
-  const regGate = await hitRateLimit(c.env, { ...RATE_LIMITS.registerByIp, id: clientIp(c) });
+  const regGate = await hitRateLimit(c.env, { ...RATE_LIMITS.registerByIp, id: clientIp(c), ipTrusted: clientIpTrusted(c) });
   if (!regGate.ok) {
     c.header('Retry-After', String(regGate.retryAfter));
     return fail(c, new AppError(CodeRateLimited, `Too many sign-ups, retry in ${regGate.retryAfter}s`));
@@ -409,7 +409,7 @@ userRoutes.post('/reset', async (c) => {
     return fail(c, Err.param('Email is required'));
   }
 
-  const resetGate = await hitRateLimit(c.env, { ...RATE_LIMITS.resetByIp, id: clientIp(c) });
+  const resetGate = await hitRateLimit(c.env, { ...RATE_LIMITS.resetByIp, id: clientIp(c), ipTrusted: clientIpTrusted(c) });
   if (!resetGate.ok) {
     c.header('Retry-After', String(resetGate.retryAfter));
     return fail(c, new AppError(CodeRateLimited, `Too many requests, retry in ${resetGate.retryAfter}s`));

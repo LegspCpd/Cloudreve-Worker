@@ -173,8 +173,12 @@ export async function handleCallback(
   // 原来只解 payload 看 nonce，userinfo 里一个 email_verified:true 就能
   // 接管任意本地账号（含管理员）。信任锚必须是 IdP 私钥签过的 id_token。
   const allowUnsigned = ctx.settings.getBool('oidc_allow_unsigned_id_token', false);
-  if (!tokenJson.id_token && !allowUnsigned) {
-    throw new AppError(CodeParamErr, 'OIDC token response missing id_token');
+  // 未验签模式：只在「本地开发 / 自签 IdP」有用，绝不能用来登录既有账号。
+  // 一旦进入这个模式，下面会硬性禁止绑定登录、管理员账号与邮箱自动关联。
+  let unsignedMode = false;
+  if (!tokenJson.id_token) {
+    if (!allowUnsigned) throw new AppError(CodeParamErr, 'OIDC token response missing id_token');
+    unsignedMode = true;
   }
   let signedClaims: Record<string, unknown> | null = null;
   if (tokenJson.id_token) {
@@ -195,6 +199,10 @@ export async function handleCallback(
         );
       }
       // 显式降级：仍校验 nonce，但不再把 userinfo 的任何字段当成已验证事实。
+      unsignedMode = true;
+      console.warn(
+        `[oidc] id_token signature verification skipped (oidc_allow_unsigned_id_token=1): ${(e as Error).message}`,
+      );
       const claims = decodeJwtPayload(tokenJson.id_token);
       if (claims && typeof claims.nonce === 'string' &&
           !timingSafeEqual(claims.nonce, loginState.nonce)) {
@@ -233,6 +241,18 @@ export async function handleCallback(
     `oidc_${subject.slice(0, 8)}`;
 
   // --- 4. 查绑定 ---
+  if (unsignedMode) {
+    // 这条是硬约束，不是提示：跳过验签就等于「谁都能声称自己是这个 sub」，
+    // 拿它登录既有绑定 = 把账号交给任何能伪造 token 的人（含管理员）。
+    const boundProbe = await findBinding(ctx, issuer, subject);
+    if (boundProbe) {
+      throw new AppError(
+        CodeParamErr,
+        'OIDC unverified id_token (oidc_allow_unsigned_id_token) cannot be used to sign in to an existing linked account. Turn the switch off.',
+      );
+    }
+  }
+
   const bound = await findBinding(ctx, issuer, subject);
   if (bound) {
     const user = await ctx.users.byId(bound.user_id);
@@ -250,7 +270,8 @@ export async function handleCallback(
   // email_verified 只认已验签的 id_token。且默认**禁止**凭邮箱自动关联
   // 已有账号（含管理员）：管理员要显式打开 oidc_auto_link_by_email。
   // 全新用户自动注册不受影响。
-  const emailVerified = !!email && !!signedClaims && signedClaims.email_verified === true;
+  const emailVerified =
+    !!email && !!signedClaims && !unsignedMode && signedClaims.email_verified === true;
   const autoLinkByEmail = ctx.settings.getBool('oidc_auto_link_by_email', false);
   if (email && emailVerified && autoLinkByEmail) {
     const existing = await ctx.users.byEmail(email);
@@ -278,7 +299,7 @@ export async function handleCallback(
 
   // 首管理员名额必须走原子栅栏；只判 isEmpty() 时并发回调会同时看到空站点，
   // 结果多个第三方账号直接进 Admin 组（密码注册路径早就修过，这里漏了）。
-  const groupId = (await ctx.users.claimFirstAdmin(email).catch(() => false))
+  const groupId = (!unsignedMode && (await ctx.users.claimFirstAdmin(email).catch(() => false)))
     ? 1
     : ctx.settings.defaultGroupId;
   let user: UserRow;

@@ -24,7 +24,7 @@ import {
   deriveFileMasterKeys,
   resolveFileKey,
 } from '../lib/encCrypto';
-import { decryptAeadStream, AEAD_CHUNK_SIZE } from '../lib/encAead';
+import { decryptAeadStream, aeadFrameOffset, aeadCipherLength, AEAD_CHUNK_SIZE } from '../lib/encAead';
 import {
   AppError,
   CodeFileNotFound,
@@ -407,13 +407,21 @@ export class DownloadService {
       if (!win) throw new RangeNotSatisfiable(totalSize);
 
       if (fileKey.kind === 'aead') {
-        // 分块 AEAD：按 64KiB 块边界读取覆盖区间，逐块验签后再裁剪首尾。
-        const blockStart = win.start - (win.start % AEAD_CHUNK_SIZE);
-        const part = await driver.get(entity.source, `bytes=${blockStart}-${win.end}`);
+        // 分块 AEAD：密文帧每块多 20 字节，**存 Range 必须用帧偏移算**，
+        // 不能用明文偏移（否则第二块起就错位、必然验签失败）。
+        const firstBlock = Math.floor(win.start / AEAD_CHUNK_SIZE);
+        const lastBlock = Math.floor(win.end / AEAD_CHUNK_SIZE);
+        const from = aeadFrameOffset(firstBlock);
+        const to = Math.min(
+          aeadFrameOffset(lastBlock + 1) - 1,
+          aeadCipherLength(totalSize) - 1,
+        );
+        const part = await driver.get(entity.source, `bytes=${from}-${to}`);
         if (!part?.body) throw new RangeNotSatisfiable(totalSize);
         const body = decryptAeadStream(part.body as ReadableStream<Uint8Array>, fileKey.key, fileKey.meta, {
-          start: win.start - blockStart,
-          end: win.end - blockStart,
+          firstBlock,
+          skip: win.start - firstBlock * AEAD_CHUNK_SIZE,
+          take: win.end - win.start + 1,
         });
         return {
           body,

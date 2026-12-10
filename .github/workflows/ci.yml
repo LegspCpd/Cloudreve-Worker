@@ -91,6 +91,10 @@ jobs:
       FRONTEND_VARIANT: cloudflare
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # 迁移基线对比要能 `git show` 到 base 分支 / 上一个提交，
+          # 默认的 fetch-depth: 1 拿不到，会被脚本当作「基线不可用」跳过。
+          fetch-depth: 50
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
@@ -103,7 +107,13 @@ jobs:
       - name: 类型检查
         run: npm run typecheck
       - name: 迁移文件 / 注册清单 / 自举标记一致性
-        run: npm run test:migrations
+        # 传基线：PR 比 base 分支，push 比上一个提交。只改迁移不 bump marker
+        # 会在这里红灯（脚本只认 SQLSTATE 与内容哈希，不做文本猜测）。
+        env:
+          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD~1' }}
+        run: |
+          git fetch --no-tags --depth=50 origin "${{ github.base_ref || 'HEAD' }}" || true
+          node scripts/check-migrations.mjs --base "$BASE_REF"
 
       # 数量来源优先级：仓库 Variables 的 KV_COUNT > 仓库里的 KV_COUNT 文件 > 默认 1。
       # 注意：这里**不能**写成 `vars.KV_COUNT || '1'` —— 那样在未配置 Variables 时

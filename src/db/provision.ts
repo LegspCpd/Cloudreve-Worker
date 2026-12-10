@@ -38,6 +38,8 @@ import m0019 from '../../migrations/0019_direct_link_slug.sql';
 import m0021 from '../../migrations/0021_remove_default_policy.sql';
 import m0022 from '../../migrations/0022_payment_fulfillment.sql';
 import m0023 from '../../migrations/0023_migration_ledger.sql';
+import m0024 from '../../migrations/0024_fulfillment_lease.sql';
+import m0025 from '../../migrations/0025_cron_lease.sql';
 import { withRetry } from './index';
 import { randomString } from '../lib/crypto';
 import { splitStatements } from '../lib/sql-split.mjs';
@@ -49,7 +51,7 @@ import { resolveDb, type DbHandle } from './shard';
 // 都必须 bump 这里的版本号。ensureSettings 只在「flag 不存在」时跑一次，
 // 不 bump 的话老部署永远补不上新增的设置行 —— 管理端读 values.xxx 得到
 // undefined 就会在渲染阶段崩（v20 → v21 就是因为 siteURL 缺失导致整页白屏）。
-export const BOOTSTRAP_FLAG = 'bootstrap:done:v25';
+export const BOOTSTRAP_FLAG = 'bootstrap:done:v27';
 
 const MIGRATIONS: ReadonlyArray<readonly [name: string, sqlText: string]> = [
   ['0001_init.sql', m0001],
@@ -88,6 +90,8 @@ const MIGRATIONS: ReadonlyArray<readonly [name: string, sqlText: string]> = [
   // 0022：支付履行状态机（fulfilling / fulfillment_failed + 幂等键）
   ['0022_payment_fulfillment.sql', m0022],
   ['0023_migration_ledger.sql', m0023],
+  ['0024_fulfillment_lease.sql', m0024],
+  ['0025_cron_lease.sql', m0025],
 ];
 
 /** KV 标记：值是最后一个已应用的迁移文件名 + 补丁版本，两者都没变就跳过。 */
@@ -120,9 +124,25 @@ let ran = false;
  */
 
 /** 并发冷启动时两条相同 DDL 相撞是正常现象，不算失败。 */
+/**
+ * 「已经存在」类错误的判定 —— 只认 **SQLSTATE**，不认错误文本。
+ *
+ * 原来用 `/already exists|duplicate/i` 匹配消息，范围太宽：一句
+ * `duplicate key value violates unique constraint` （23505 之外）或者数据里
+ * 本来就带 "duplicate" 字样的报错都会被当成「幂等跳过」，于是真正失败的迁移
+ * 被静默放过去，账本还把它记成成功。
+ *
+ * 容忍的码（都是「目标已存在」的语义，重放无害）：
+ *   42P07 duplicate_table · 42710 duplicate_object · 42723 duplicate_function
+ *   42P06 duplicate_schema · 42701 duplicate_column · 23505 unique_violation
+ */
+const BENIGN_SQLSTATES = new Set(['42P07', '42710', '42723', '42P06', '42701', '23505']);
+
 function isBenignError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return /already exists|duplicate/i.test(msg);
+  const code = (err as { code?: unknown })?.code;
+  if (typeof code === 'string') return BENIGN_SQLSTATES.has(code);
+  // 驱动没给 code 时不做文本猜测：宁可让自举失败，也不要假装迁移成功
+  return false;
 }
 
 /**
@@ -141,20 +161,26 @@ async function applyMigrations(env: Env, db: DbHandle): Promise<void> {
   const marker = `${last}#${PATCH_VERSION}`;
   if (done === marker) return;
 
+  // 只有真正执行成功的迁移才进账本
+  const applied: string[] = [];
   for (const [name, sqlText] of MIGRATIONS) {
     const queries = splitStatements(sqlText).map((statement) => sql(statement));
     try {
       await withRetry(() => sql.transaction(queries));
+      applied.push(name);
     } catch (err) {
       if (!isBenignError(err)) {
         throw new Error(`migration ${name} failed: ${err instanceof Error ? err.message : String(err)}`);
       }
+      // 「目标已存在」= 之前执行过（或并发冷启动抢先），同样算已应用
+      applied.push(name);
     }
   }
   // 账本留痕放在全部迁移之后：0023 才建表，且一次语句批量写入，
   // 不给冷启动增加 22 次数据库往返（Workers 免费档 50 subrequest 上限）。
+  // 只写 applied —— 失败会直接抛错，走不到这里。
   try {
-    const names = JSON.stringify(MIGRATIONS.map(([name]) => name));
+    const names = JSON.stringify(applied);
     await sql`INSERT INTO schema_migrations (name)
               SELECT value FROM jsonb_array_elements_text(${names}::jsonb)
               ON CONFLICT DO NOTHING`;

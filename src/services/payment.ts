@@ -98,6 +98,15 @@ function parseJsonArray<T>(raw: string | undefined | null): T[] {
 // 服务
 // ---------------------------------------------------------------------------
 
+/** 一次权益发放的目标（订单或礼品卡）：账本键 + 属主 + 商品快照。 */
+export interface FulfillTarget {
+  /** 幂等账本键：订单号，或 `gift:<卡 id>` */
+  order_no: string;
+  user_id: number;
+  product_type: VasProductType;
+  product_snapshot: Record<string, unknown>;
+}
+
 export class PaymentService {
   private readonly orders: OrderRepo;
   private readonly giftCodes: GiftCodeRepo;
@@ -224,7 +233,19 @@ export class PaymentService {
     if (!orderNo || /[^A-Za-z0-9_-]/.test(orderNo) || orderNo.length > 128) {
       throw Err.param('Invalid out_trade_no');
     }
-    if (status !== 'TRADE_SUCCESS') return null; // 未支付成功（退款/关闭）不确认
+    if (status !== 'TRADE_SUCCESS') {
+      // 退款 / 关闭通知：目前不做自动回退（权益可能已被使用），但必须留痕，
+      // 否则「网关说退了、系统还显示已支付」没有任何线索可查。
+      const parked = params.out_trade_no ?? '';
+      if (parked) {
+        logAudit(this.ctx, 'payment_notify_ignored', 0, {
+          order_no: parked,
+          trade_status: status,
+          trade_no: params.trade_no ?? '',
+        });
+      }
+      return null;
+    }
 
     // 成功通知必需字段：缺一个都不能发货
     const tradeNo = params.trade_no ?? '';
@@ -252,6 +273,16 @@ export class PaymentService {
       throw new AppError(40019, `Paid amount mismatch: order ${order.amount} fen, callback ${money} yuan`);
     }
 
+    // 交易绑定必须在状态判断之前完成：同一订单不该出现第二个交易号。
+    // 只做「已存交易号 != 本次交易号 → 拒绝」，不是靠状态推断。
+    if (order.provider_trade_no && order.provider_trade_no !== tradeNo) {
+      logAudit(this.ctx, 'payment_fulfill_failed', order.user_id, {
+        order_no: orderNo,
+        error: `trade_no mismatch: order ${order.provider_trade_no}, callback ${tradeNo}`,
+      });
+      throw new AppError(40019, 'Payment trade_no does not match the order');
+    }
+
     // 已履行 / 正在履行：直接返回，绝不重复发货
     if (order.status === 'fulfilled' || order.status === 'fulfilling') return orderPublic(order);
 
@@ -261,7 +292,7 @@ export class PaymentService {
     }
 
     const key = `${provider.id}:${tradeNo}`;
-    await this.fulfillOrder(order.order_no, key, paidFen, tradeNo);
+    await this.fulfillOrder(order.order_no, key);
     const done = await this.orders.byOrderNo(order.order_no);
     return orderPublic(done ?? order);
   }
@@ -269,24 +300,43 @@ export class PaymentService {
   /**
    * 领取履行权并执行发货。cron 的自动重试与管理员手动重试走同一条路径。
    */
-  async fulfillOrder(orderNo: string, key: string, amountFen?: number, tradeNo?: string): Promise<void> {
-    const claimed = await this.orders.claimFulfillment(orderNo, key);
-    if (!claimed) return; // 另一个执行者已领走 / 已履行
+  async fulfillOrder(orderNo: string, key: string): Promise<void> {
+    // 每次领取拿一个新令牌：租约过期被回收后，旧执行者手里的令牌自动失效，
+    // 它迟到的「完成」不会把新执行者的结果盖掉。
+    const token = crypto.randomUUID();
+    const claimed = await this.orders.claimFulfillment(orderNo, key, token);
+    if (!claimed) return; // 另一个执行者已领走 / 已履行 / 租约仍有效
 
     const wal = await walStart(this.ctx.env, 'payment.fulfill', claimed.order_no, {
       userId: claimed.user_id,
       productType: claimed.product_type,
     });
     try {
-      await this.fulfill(claimed.user_id, claimed.product_type, claimed.product_snapshot ?? {});
-      await this.orders.markFulfilled(claimed.id, key);
+      await this.fulfill({
+        order_no: claimed.order_no,
+        user_id: claimed.user_id,
+        product_type: claimed.product_type,
+        product_snapshot: claimed.product_snapshot ?? {},
+      });
+      const marked = await this.orders.markFulfilled(claimed.id, token);
+      if (!marked) {
+        // 租约已被回收、别人接手了：本次不发收据，交给新执行者收尾
+        await walFail(
+          this.ctx.env,
+          wal,
+          'payment.fulfill',
+          claimed.order_no,
+          new Error('fulfillment lease lost before completion'),
+        );
+        return;
+      }
       logAudit(this.ctx, 'payment_paid', claimed.user_id, { order_no: claimed.order_no });
       logAudit(this.ctx, 'payment_fulfilled', claimed.user_id, { order_no: claimed.order_no });
       await walDone(this.ctx.env, wal);
       this.sendReceiptMail(claimed);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      await this.orders.markFailed(claimed.id, `fulfill failed: ${msg}`);
+      await this.orders.markFailed(claimed.id, token, `fulfill failed: ${msg}`);
       await walFail(this.ctx.env, wal, 'payment.fulfill', claimed.order_no, e);
       logAudit(this.ctx, 'payment_fulfill_failed', claimed.user_id, {
         order_no: claimed.order_no,
@@ -294,8 +344,6 @@ export class PaymentService {
       });
       throw e;
     }
-    void amountFen;
-    void tradeNo;
   }
 
   /** 管理员手动重试已付未履行的订单。 */
@@ -317,6 +365,12 @@ export class PaymentService {
    * 没有常驻进程，所以与 seed 清理、节点任务同步一样挂在定时触发上。
    */
   async retryDue(limit = 20): Promise<number> {
+    // 先回收「领了权但执行者已死」的订单：它们停在 fulfilling，不在失败队列里，
+    // 不回收就永远没有重试机会。
+    const reclaimed = await this.orders.reclaimExpiredLeases(limit).catch(() => 0);
+    if (reclaimed > 0) {
+      console.warn(`[payment] reclaimed ${reclaimed} expired fulfillment lease(s)`);
+    }
     const rows = await this.orders.listDueRetries(limit);
     let done = 0;
     for (const order of rows) {
@@ -363,44 +417,57 @@ export class PaymentService {
    *   group   → settings.group_pack = {group_id, prev_group_id, expire_at}
    *   credit  → settings.credit += credit
    */
-  async fulfill(userId: number, productType: VasProductType, snapshot: Record<string, unknown>): Promise<void> {
-    const users = this.ctx.users;
-    const user = await users.byId(userId);
+  /**
+   * 发放权益。**幂等**：同一 order_no 只会真发一次。
+   *
+   * 账本行 + 权益写入 + 标记已发放在同一事务里（见 OrderRepo.grant*Once），
+   * 所以「权益提交成功、标记完成前进程被杀」这条路径重试时不会再发一遍。
+   */
+  async fulfill(grant: FulfillTarget): Promise<void> {
+    const user = await this.ctx.users.byId(grant.user_id);
     if (!user) throw Err.userNotFound();
     const now = Date.now();
+    const snapshot = grant.product_snapshot ?? {};
+    const orderNo = grant.order_no;
 
-    if (productType === 'storage') {
+    if (grant.product_type === 'storage') {
       const size = Math.max(0, Number(snapshot.size ?? 0));
       if (!size) throw Err.param('Invalid storage size');
       const duration = Number(snapshot.duration ?? 0);
       const expireAt = duration > 0 ? new Date(now + duration * 86400000).toISOString() : null;
-      // 原子追加：并发兑换两张礼品卡时，旧的「读整份 settings → 改 → 整行覆盖写」
-      // 会让第二笔覆盖第一笔，用户付了钱却丢包。这里走 JSONB 数组追加，天然幂等。
-      await this.ctx.users.addQuotaPack(userId, { size, expire_at: expireAt });
-      logAudit(this.ctx, 'storage_added', userId, { size });
+      const r = await this.orders.grantStorageOnce(orderNo, grant.user_id, { size, expire_at: expireAt });
+      if (r === 'already') {
+        logAudit(this.ctx, 'payment_grant_skipped', grant.user_id, { order_no: orderNo });
+        return;
+      }
+      logAudit(this.ctx, 'storage_added', grant.user_id, { size });
       return;
     }
 
-    if (productType === 'group') {
+    if (grant.product_type === 'group') {
       const groupId = Number(snapshot.group_id ?? 0);
       if (!groupId) throw Err.param('Invalid group id');
       const group = await this.ctx.groups.byId(groupId);
       if (!group) throw Err.param('Target group not found');
       const duration = Number(snapshot.duration ?? 0);
       const expireAt = duration > 0 ? new Date(now + duration * 86400000).toISOString() : null;
-      // 一条语句同时写 settings.group_pack 与 group_users：既不会抹掉并发的
-      // 容量包/积分（原来整行覆盖 settings 会），也不会出现「记了组却没切组」。
-      // prev_group_id 由 SQL 从旧值里取，续费不丢最初组。
-      await users.applyGroupPack(userId, groupId, expireAt);
-      logAudit(this.ctx, 'group_changed', userId, { group_id: groupId });
+      const r = await this.orders.grantGroupOnce(orderNo, grant.user_id, groupId, expireAt);
+      if (r === 'already') {
+        logAudit(this.ctx, 'payment_grant_skipped', grant.user_id, { order_no: orderNo });
+        return;
+      }
+      logAudit(this.ctx, 'group_changed', grant.user_id, { group_id: groupId });
       return;
     }
 
-    // credit：同样必须原子累加（见上 storage 分支的并发覆盖说明）
     const credit = Math.max(0, Number(snapshot.credit ?? 0));
     if (!credit) throw Err.param('Invalid credit amount');
-    await this.ctx.users.adjustCredit(userId, credit);
-    logAudit(this.ctx, 'points_change', userId, { credit, reason: 'purchase' });
+    const r = await this.orders.grantCreditOnce(orderNo, grant.user_id, credit);
+    if (r === 'already') {
+      logAudit(this.ctx, 'payment_grant_skipped', grant.user_id, { order_no: orderNo });
+      return;
+    }
+    logAudit(this.ctx, 'points_change', grant.user_id, { credit, reason: 'purchase' });
   }
 
   // -------------------------------------------------------------------------
@@ -419,7 +486,13 @@ export class PaymentService {
     logAudit(this.ctx, 'redeem_gift_code', user.id, { code: clean, product_type: claimed.product_type });
 
     try {
-      await this.fulfill(user.id, claimed.product_type, claimed.product_payload ?? {});
+      // 礼品卡同样走幂等发放：账本键用卡 id，退回再兑换不会重复发放
+      await this.fulfill({
+        order_no: `gift:${claimed.id}`,
+        user_id: user.id,
+        product_type: claimed.product_type,
+        product_snapshot: claimed.product_payload ?? {},
+      });
     } catch (e) {
       // 履行失败把卡退回可用状态（清 used_by）。原来走 remove + create：
       // remove 只删未使用的卡（此刻已标记使用，删不掉），create 会撞 code

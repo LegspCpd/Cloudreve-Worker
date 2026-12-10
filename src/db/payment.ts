@@ -27,6 +27,8 @@ function normalizeOrder(r: Record<string, unknown>): OrderRow {
     fulfillment_key: (r.fulfillment_key as string) ?? null,
     fulfill_attempts: toNum(r.fulfill_attempts),
     next_retry_at: toDate(r.next_retry_at),
+    fulfill_token: (r.fulfill_token as string) ?? null,
+    fulfill_lease_until: toDate(r.fulfill_lease_until),
   };
 }
 
@@ -128,41 +130,86 @@ export class OrderRepo {
   }
 
   /**
-   * 原子领取履行权：pending → paid → fulfilling。
-   * `key` 是幂等键（网关交易号）；同一笔订单/交易只有一个执行者能拿到权。
-   * 失败态允许重新领取，配合 fulfill_attempts 做有界重试。
+   * 原子领取履行权：paid / fulfillment_failed → fulfilling，同时立一份**租约**。
+   *
+   * 租约解决的是「领完权就被切断」：旧实现只看 fulfillment_failed，订单一旦进
+   * 入 fulfilling 就再没有回收路径，会永久卡住。现在领取写 `fulfill_token` 与
+   * `fulfill_lease_until`；标记完成必须带同一个 token，租约过期且未被标记即可
+   * 判定执行者已死、安全回收。
    */
-  async claimFulfillment(orderNo: string, key: string): Promise<OrderRow | null> {
+  async claimFulfillment(
+    orderNo: string,
+    key: string,
+    token: string,
+    leaseSec = 600,
+  ): Promise<OrderRow | null> {
     const rows = (await this.sql`
       UPDATE orders
       SET status = 'fulfilling', fulfillment_key = ${key},
+          fulfill_token = ${token},
+          fulfill_lease_until = now() + make_interval(secs => ${leaseSec}),
           fulfill_attempts = fulfill_attempts + 1,
           next_retry_at = NULL, updated_at = now()
       WHERE order_no = ${orderNo} AND deleted_at IS NULL
-        AND status IN ('paid', 'fulfillment_failed')
-        AND (fulfillment_key IS NULL OR fulfillment_key <> ${key} OR status = 'fulfillment_failed')
+        AND (
+          status IN ('paid', 'fulfillment_failed')
+          OR (status = 'fulfilling'
+              AND (fulfill_lease_until IS NULL OR fulfill_lease_until < now()))
+        )
       RETURNING *
     `) as Record<string, unknown>[];
     return rows[0] ? normalizeOrder(rows[0]) : null;
   }
 
-  /** 履行成功。必须仍持有幂等键，避免旧执行者把重试结果覆盖掉。 */
-  async markFulfilled(id: number, key: string): Promise<void> {
-    await this.sql`
+  /**
+   * 履行成功。必须仍持有**本次**租约令牌 —— 租约过期被回收后，旧执行者
+   * 迟到的「完成」不能把新执行者的结果覆盖掉。
+   */
+  async markFulfilled(id: number, token: string): Promise<boolean> {
+    const rows = (await this.sql`
       UPDATE orders SET status = 'fulfilled', fulfilled_at = now(), error = NULL,
-          next_retry_at = NULL, updated_at = now()
-      WHERE id = ${id} AND status = 'fulfilling' AND fulfillment_key = ${key}
-    `;
+          next_retry_at = NULL, fulfill_lease_until = NULL, updated_at = now()
+      WHERE id = ${id} AND status = 'fulfilling' AND fulfill_token = ${token}
+      RETURNING id
+    `) as { id: number }[];
+    return rows.length > 0;
   }
 
-  /** 履行失败：保留 paid 已确认的事实，进入可重试的失败态。 */
-  async markFailed(id: number, error: string): Promise<void> {
-    await this.sql`
+  /** 履行失败：保留 paid 已确认的事实，进入可重试的失败态（同样要持租约令牌）。 */
+  async markFailed(id: number, token: string, error: string): Promise<boolean> {
+    const rows = (await this.sql`
       UPDATE orders SET status = 'fulfillment_failed',
           error = ${String(error ?? '').slice(0, 500)},
-          next_retry_at = now() + interval '5 minutes', updated_at = now()
-      WHERE id = ${id} AND status IN ('paid', 'fulfilling')
-    `;
+          next_retry_at = now() + interval '5 minutes',
+          fulfill_lease_until = NULL, updated_at = now()
+      WHERE id = ${id} AND status = 'fulfilling' AND fulfill_token = ${token}
+      RETURNING id
+    `) as { id: number }[];
+    return rows.length > 0;
+  }
+
+  /**
+   * 领取成功后立刻被切断的订单（执行者已死）：先标成失败态再进重试队列。
+   *
+   * 只回收租约**真的过期**的行，并顺手作废旧 token —— 万一旧执行者其实还活着
+   * （只是慢），它随后的 markFulfilled 会因 token 不匹配而失效。
+   */
+  async reclaimExpiredLeases(limit: number): Promise<number> {
+    const rows = (await this.sql`
+      UPDATE orders
+      SET status = 'fulfillment_failed',
+          error = COALESCE(error, 'fulfillment lease expired before completion'),
+          fulfill_token = NULL, fulfill_lease_until = NULL,
+          next_retry_at = now(), updated_at = now()
+      WHERE id IN (
+        SELECT id FROM orders
+         WHERE status = 'fulfilling' AND deleted_at IS NULL
+           AND (fulfill_lease_until IS NULL OR fulfill_lease_until < now())
+         ORDER BY id ASC LIMIT ${limit}
+      )
+      RETURNING id
+    `) as { id: number }[];
+    return rows.length;
   }
 
   /** 到期可重试的订单（含曾在 paid 卡住、尚无幂等键的老订单）。 */
@@ -196,6 +243,132 @@ export class OrderRepo {
        ORDER BY id ASC LIMIT ${limit}
     `) as Record<string, unknown>[];
     return rows.map(normalizeOrder);
+  }
+
+  // -------------------------------------------------------------------------
+  // 权益发放（幂等）
+  //
+  // 订单层的幂等键只保证「同一个回调不会重复触发履行」，保证不了「权益只发
+  // 一次」：权益已经写进 users、Worker 在写 fulfilled 之前被终止，重试就会
+  // 再发一遍（积分翻倍、容量包重复追加）。所以发放侧必须有自己的账本，并且
+  // 与权益写入放在**同一个事务**里 —— 三条语句要么全成、要么全不成。
+  //
+  // 顺序很关键：先建账本行（order_no 唯一），再让权益语句以
+  // `EXISTS (... AND applied_at IS NULL)` 作前置条件，最后标记 applied_at。
+  // 事务内后一条语句能看到前一条的写入，所以重试时 EXISTS 为假、权益不会
+  // 再写第二次。返回值 telling 调用方本次到底有没有真发放。
+  // -------------------------------------------------------------------------
+
+  private async grantOnce(
+    orderNo: string,
+    userId: number,
+    productType: VasProductType,
+    entitlement: ReturnType<Sql>,
+  ): Promise<'applied' | 'already'> {
+    // 结果按语句顺序返回：0 是 INSERT 账本行（无 RETURNING，永远空），
+    // 1 才是权益语句 —— 只有它返回行才说明「本次真的发放了」。
+    const [, appliedRows] = await this.sql.transaction([
+      this.sql`
+        INSERT INTO payment_grants (order_no, user_id, product_type)
+        VALUES (${orderNo}, ${userId}, ${productType})
+        ON CONFLICT (order_no) DO NOTHING
+      `,
+      entitlement,
+      this.sql`
+        UPDATE payment_grants SET applied_at = now()
+         WHERE order_no = ${orderNo} AND applied_at IS NULL
+      `,
+    ] as never) as unknown as [unknown[], unknown[]];
+    return Array.isArray(appliedRows) && appliedRows.length > 0 ? 'applied' : 'already';
+  }
+
+  /** 容量包：账本 + JSONB 追加同事务。 */
+  async grantStorageOnce(
+    orderNo: string,
+    userId: number,
+    pack: { size: number; expire_at: string | null },
+  ): Promise<'applied' | 'already'> {
+    return this.grantOnce(
+      orderNo,
+      userId,
+      'storage',
+      this.sql`
+        UPDATE users SET settings = jsonb_set(
+          COALESCE(settings, '{}'::jsonb),
+          '{quota_packs}',
+          COALESCE(settings->'quota_packs', '[]'::jsonb) || ${JSON.stringify([pack])}::jsonb,
+          true
+        ), updated_at = now()
+        WHERE id = ${userId}
+          AND EXISTS (SELECT 1 FROM payment_grants WHERE order_no = ${orderNo} AND applied_at IS NULL)
+        RETURNING id
+      `,
+    );
+  }
+
+  /** 积分：账本 + 原子累加同事务。 */
+  async grantCreditOnce(
+    orderNo: string,
+    userId: number,
+    credit: number,
+  ): Promise<'applied' | 'already'> {
+    return this.grantOnce(
+      orderNo,
+      userId,
+      'credit',
+      this.sql`
+        UPDATE users SET settings = jsonb_set(
+          COALESCE(settings, '{}'::jsonb),
+          '{credit}',
+          to_jsonb(COALESCE((settings->>'credit')::numeric, 0) + ${credit})
+        ), updated_at = now()
+        WHERE id = ${userId}
+          AND EXISTS (SELECT 1 FROM payment_grants WHERE order_no = ${orderNo} AND applied_at IS NULL)
+        RETURNING id
+      `,
+    );
+  }
+
+  /** 用户组：账本 + settings.group_pack / group_users 同事务。 */
+  async grantGroupOnce(
+    orderNo: string,
+    userId: number,
+    groupId: number,
+    expireAt: string | null,
+  ): Promise<'applied' | 'already'> {
+    return this.grantOnce(
+      orderNo,
+      userId,
+      'group',
+      this.sql`
+        UPDATE users SET
+          settings = jsonb_set(
+            COALESCE(settings, '{}'::jsonb),
+            '{group_pack}',
+            jsonb_build_object(
+              'group_id', ${groupId}::int,
+              'prev_group_id', COALESCE((settings->'group_pack'->>'prev_group_id')::int, group_users),
+              'expire_at', ${expireAt}::text
+            ),
+            true
+          ),
+          group_users = ${groupId},
+          updated_at = now()
+        WHERE id = ${userId}
+          AND EXISTS (SELECT 1 FROM payment_grants WHERE order_no = ${orderNo} AND applied_at IS NULL)
+        RETURNING id
+      `,
+    );
+  }
+
+  /** 某订单是否已发放过权益（管理端排查用）。 */
+  async grantOf(orderNo: string): Promise<{ applied: boolean; at: Date | null } | null> {
+    const rows = (await this.sql`
+      SELECT applied_at FROM payment_grants WHERE order_no = ${orderNo} LIMIT 1
+    `) as Array<{ applied_at: unknown }>;
+    if (!rows[0]) return null;
+    const at = toDate(rows[0].applied_at);
+    return { applied: at !== null, at };
   }
 }
 

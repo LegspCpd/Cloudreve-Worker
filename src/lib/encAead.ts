@@ -19,7 +19,28 @@ import { base64ToBytes, bytesToBase64 } from './crypto';
 export const AEAD_CHUNK_SIZE = 64 * 1024;
 const TAG_LEN = 16;
 const HEADER_LEN = 4;
+/** 每帧固定开销：4 字节长度头 + 16 字节认证标签。 */
+const FRAME_OVERHEAD = HEADER_LEN + TAG_LEN;
 const MAX_FRAME = AEAD_CHUNK_SIZE + TAG_LEN;
+
+/**
+ * 明文块序号 → 该块密文帧在对象里的起始字节偏移。
+ *
+ * 依赖一个事实：除最后一块外所有块都是满 64KiB，所以第 i 帧的偏移恒为
+ * `i * (64KiB + 20)`，与前面各块实际明文长度无关。
+ *
+ * ⚠️ 这里绝不能用明文偏移去算存 Range —— 密文每块比明文多 20 字节，
+ * 从第二块开始就错位了（曾这样写过，导致非首块的 Range 必然验签失败）。
+ */
+export function aeadFrameOffset(blockIndex: number): number {
+  return blockIndex * (AEAD_CHUNK_SIZE + FRAME_OVERHEAD);
+}
+
+/** 明文总长度 → 密文总长度（用于把 Range 右端钳到对象末尾）。 */
+export function aeadCipherLength(plainLength: number): number {
+  if (plainLength <= 0) return 0;
+  return plainLength + FRAME_OVERHEAD * Math.ceil(plainLength / AEAD_CHUNK_SIZE);
+}
 
 export class IntegrityError extends Error {
   constructor(message: string) {
@@ -116,36 +137,61 @@ export function encryptAeadStream(
 }
 
 /**
- * 密文帧流 → 明文流；任意字节区间可由 startByte/endByte 指定，
- * 只读取覆盖区间的帧（Range 不需要整文件）。
- * tag 校验失败立即抛 IntegrityError。
+ * 解密窗口。**块序号必须由调用方显式给出**，不能从流内相对偏移反推：
+ * Range 请求只把「覆盖区间」那几帧的密文喂进来，流里第一帧并不是文件第 0 块。
+ */
+export interface AeadReadWindow {
+  /** 流中第一帧对应的明文块序号。 */
+  firstBlock: number;
+  /** 从第一帧解密出的明文里丢弃多少字节（对齐 Range 起点）。 */
+  skip: number;
+  /** 需要的明文总字节数；`Infinity` 表示读到流末。 */
+  take: number;
+}
+
+/**
+ * 密文帧流 → 明文流。不传 `window` 就是整文件解密。
+ *
+ * tag 校验失败立即抛 IntegrityError；流提前结束但还差字节时也抛错
+ * （截断不能被当成正常 EOF，否则上层会把残缺内容当完整文件返回）。
  */
 export function decryptAeadStream(
   body: ReadableStream<Uint8Array>,
   key: CryptoKey,
   meta: EncryptMetadata,
-  range?: { start: number; end?: number },
+  window?: AeadReadWindow,
 ): ReadableStream<Uint8Array> {
   const iv = base64ToBytes(meta.iv) as Uint8Array<ArrayBuffer>;
   const fileId = meta.file_id ?? '';
   const reader = body.getReader();
-  let index = Math.floor((range?.start ?? 0) / AEAD_CHUNK_SIZE);
-  let skip = (range?.start ?? 0) % AEAD_CHUNK_SIZE;
+
+  let index = window?.firstBlock ?? 0;
+  let skip = window?.skip ?? 0;
+  const want = window?.take ?? Infinity;
   let emitted = 0;
   let buf = new Uint8Array(0) as Uint8Array<ArrayBuffer>;
   const join = (a: Uint8Array, b: Uint8Array) => {
     const out = new Uint8Array(a.byteLength + b.byteLength) as Uint8Array<ArrayBuffer>;
-    out.set(a, 0); out.set(b, a.byteLength); return out;
+    out.set(a, 0);
+    out.set(b, a.byteLength);
+    return out;
   };
-  const want = range ? (range.end === undefined ? Infinity : range.end - range.start + 1) : Infinity;
+
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
-      while (emitted < want) {
+      for (;;) {
+        if (emitted >= want) {
+          controller.close();
+          return;
+        }
         while (buf.byteLength < HEADER_LEN) {
           const { done, value } = await reader.read();
           if (done) {
+            // 整文件读取：正常 EOF；带 take 的窗口：帧头都没凑齐 = 截断
             if (buf.byteLength > 0) throw new IntegrityError('Truncated encrypted frame header');
-            controller.close(); return;
+            if (want === Infinity) controller.close();
+            else throw new IntegrityError('Encrypted stream ended before the requested range');
+            return;
           }
           buf = join(buf, value instanceof Uint8Array ? value : new Uint8Array(value));
         }
@@ -158,26 +204,33 @@ export function decryptAeadStream(
         }
         const frame = buf.slice(HEADER_LEN, HEADER_LEN + len);
         buf = buf.slice(HEADER_LEN + len);
+
         let plain: Uint8Array;
         try {
           plain = new Uint8Array(
             await crypto.subtle.decrypt(
               { name: 'AES-GCM', iv: nonceFor(iv, index), additionalData: aadFor(fileId, index), tagLength: 128 },
-              key, frame,
+              key,
+              frame,
             ),
           );
         } catch {
           throw new IntegrityError(`Encrypted data failed integrity verification (block ${index})`);
         }
         index += 1;
-        const take = plain.slice(skip, Math.min(plain.byteLength, skip + (want - emitted)));
+
+        const take = Math.min(plain.byteLength - skip, want - emitted);
+        if (take > 0) {
+          controller.enqueue(plain.slice(skip, skip + take));
+          emitted += take;
+        }
         skip = 0;
-        if (take.byteLength > 0) { controller.enqueue(take); emitted += take.byteLength; }
-        if (take.byteLength < plain.byteLength - (emitted === want ? 0 : 0) && emitted >= want) controller.close();
+        // 一次 pull 只产出一块，保持背压
         return;
       }
-      controller.close();
     },
-    cancel(reason) { return reader.cancel(reason); },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
   });
 }
