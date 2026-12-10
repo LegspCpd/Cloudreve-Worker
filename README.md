@@ -15,6 +15,8 @@
 
 [上游主页](https://cloudreve.org) • [上游演示站](https://demo.cloudreve.org) • [上游文档](https://docs.cloudreve.org) • [上游仓库](https://github.com/cloudreve/Cloudreve)
 
+简体中文 • [English (US)](./README_en-us.md)
+
 <br>
 
 <img src="https://raw.githubusercontent.com/cloudreve/docs/master/images/homepage.png" width="860" alt="Cloudreve 界面截图">

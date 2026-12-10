@@ -27,7 +27,7 @@ const MARKER = '<!-- issue-triage -->';
 // .github/ISSUE_TEMPLATE/*.yml — change both together.
 const REQUIRED = {
   bug: ['Deployment platform', 'Project version', 'Steps to reproduce', 'Expected behavior', 'Describe the bug'],
-  feature: ['What problem are you trying to solve', 'How should it be implemented'],
+  feature: ['Describe the solution you\'d like'],
 };
 
 const LABELS = [
@@ -93,7 +93,7 @@ const isBlank = (v) => !v || /^_no response_$/i.test(v) || v.replace(/[#>*_`\-\s
 
 const sections = sectionsOf(body);
 const usedTemplate = sections.size >= 3;
-const kind = labels.has('kind/feature') ? 'feature' : 'bug';
+const kind = labels.has('kind/feature') || labels.has('enhancement') ? 'feature' : 'bug';
 const required = REQUIRED[kind];
 const missing = usedTemplate ? required.filter((f) => isBlank(sections.get(f))) : [];
 
