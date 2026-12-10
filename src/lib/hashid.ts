@@ -42,8 +42,30 @@ export class HashIDCodec {
     this.hashids = new Hashids(salt);
   }
 
+  /**
+   * 编码 `[id, type]` 为 hashid。
+   *
+   * **必须校验入参**：`hashids.encode` 对负数 / 小数 / NaN / 超出安全整数的值
+   * 不抛错，而是**静默返回空字符串**。空串当成 hashid 下发到响应里，
+   * 客户端后续所有请求都会 404/40058，而且服务端一行日志都没有 —— 排查
+   * 成本极高（典型触发：数据库里 bigint 列读出来超过 Number.MAX_SAFE_INTEGER，
+   * 经 `Number()` 转换后变成近似值或 Infinity）。
+   *
+   * 宁可当场炸出来：编码失败说明数据本身有问题，静默产出空 ID 只会把故障
+   * 推迟到更难定位的地方。
+   */
   encode(id: number, type: IDTypeValue): string {
-    return this.hashids.encode([id, type]);
+    if (!Number.isSafeInteger(id) || id < 0) {
+      throw new Error(
+        `Cannot encode hashid: id must be a non-negative safe integer, got ${String(id)}`,
+      );
+    }
+    const out = this.hashids.encode([id, type]);
+    if (!out) {
+      // 理论上到不了这里（入参已校验），留一道保险防止上游库行为变化。
+      throw new Error(`Cannot encode hashid: encoder returned empty for id=${id} type=${type}`);
+    }
+    return out;
   }
 
   /** 解码并校验类型位。类型不匹配或长度不对时返回 null。 */
