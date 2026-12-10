@@ -122,7 +122,7 @@ check('R9 响应体流式限长', read('src/lib/oidcHttp.ts').includes('getReade
 const rlSrc = read('src/lib/rateLimit.ts');
 check('R10 可信 IP 才分桶', rlSrc.includes('ipTrusted') && rlSrc.includes('clientIpTrusted'));
 check('R10 数据库异常时保守拒绝', rlSrc.includes('failing closed'));
-check('R10 路由传入可信标记', read('src/routes/session.ts').includes('clientIpTrusted(c)'));
+check('R10 路由传入可信标记', read('src/routes/session.ts').includes('clientIpTrusted(c, c.env)'));
 
 // 11 交易号一致
 check('R11 状态判断前比对 trade_no', paySvc.indexOf('trade_no does not match the order') < paySvc.indexOf("order.status === 'fulfilled'"));
@@ -147,6 +147,16 @@ check('R15 文档说明无一致性快照', deployDoc.includes('没有一致性�
 
 // 16 下载落盘校验多余字节
 check('R16 writeToUri 拒绝多余字节', read('src/services/workflow.ts').includes('more bytes than declared'));
+
+// 17 第四轮：公开面收敛
+const siteSrc = read('src/routes/site.ts');
+check('R17 /cron/tick 支持共享密钥', siteSrc.includes('CRON_SECRET') && siteSrc.includes('timingSafeEqual'));
+check('R17 cron tick 并发由 DB 租约兜底（注释在案）', siteSrc.includes('DB 租约挡住'));
+check('R17 从节点未配 allowed_users 有告警', read('src/routes/slave.ts').includes('warnUnscopedNode'));
+check('R17 DAV 锁上限 1 小时', /const LOCK_MAX_TTL = 3600;/.test(read('src/routes/dav.ts')));
+check('R17 cron 清理过期 DAV 锁', read('src/services/cron.ts').includes("key LIKE 'dav_lock:%'"));
+check('R17 收尾失败登记可回收实体', read('src/services/upload.ts').includes('markRecyclable') && read('src/db/repo.ts').includes('recyclable'));
+check('R17 OIDC 未验签模式留审计', read('src/services/oidc.ts').includes('oidc_unsigned_mode'));
 
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);

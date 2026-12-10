@@ -158,7 +158,7 @@ davRoutes.use('*', async (c, next) => {
     // WebDAV 的 Basic Auth 是**每个请求**都带凭据的，攻击者可以拿它当登录接口
     // 无限试密码 —— 登录接口有邮箱/IP 限速，这条路径原来一条都没有。
     // 只对**失败**计数：正常客户端的大量 PROPFIND 不该被算进去。
-    const gate = await hitRateLimit(ctx.env, { ...RATE_LIMITS.davAuthByIp, id: clientIp(c), ipTrusted: clientIpTrusted(c) });
+    const gate = await hitRateLimit(ctx.env, { ...RATE_LIMITS.davAuthByIp, id: clientIp(c, c.env), ipTrusted: clientIpTrusted(c, c.env) });
     logAudit(ctx, 'webdav_login_failed', null, { name: auth.name });
     // Windows WebClient 收到没有 WWW-Authenticate 的 401 不会重试凭据
     c.header('WWW-Authenticate', DAV_CHALLENGE);
@@ -676,7 +676,14 @@ davRoutes.on('PROPPATCH', '*', async (c) => {
 // 代价是 LOCK/UNLOCK 多一次 DB 往返（DAV 锁是低频操作）；PROPFIND 的
 // activelock 展示走 5 秒 colo 缓存，不会让列目录打库。
 
-const LOCK_MAX_TTL = 7 * 24 * 3600; // 7 天；Timeout: Infinite 也按它封顶
+/**
+ * 单把锁的最长有效期（秒）。
+ *
+ * 原来给 7 天：`Timeout: Second-604800` 直接照单全收，`Infinite` 也按它封顶。
+ * 锁是「写到一半别被人改」的临时状态，正常客户端几十秒内就 UNLOCK；
+ * 给一天已经足够宽容，7 天只会让异常退出的锁在库里躺一周。
+ */
+const LOCK_MAX_TTL = 3600;
 
 type DavLock = DavLockRow;
 
@@ -693,7 +700,7 @@ function pathHref(path: string, isDir = false): string {
   return davHref(path, isDir);
 }
 
-/** `Timeout: Second-3600, Infinite` → 秒数。缺省 10 分钟，封顶 7 天。 */
+/** `Timeout: Second-3600, Infinite` → 秒数。缺省 10 分钟，封顶 1 小时。 */
 function parseTimeout(header: string | undefined): number {
   const m = /Second-(\d+)/i.exec(header ?? '');
   if (m) {

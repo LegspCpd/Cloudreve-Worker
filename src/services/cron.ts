@@ -140,6 +140,15 @@ async function runCronTasksInner(env: Env): Promise<void> {
     console.error('rate limit cleanup failed', describeError(e));
   }
 
+  // 3b. 过期 WebDAV 锁。原来只在 LOCK/UNLOCK 时顺手清一次，没人再碰那个
+  // 目录的锁就一直躺着；定时清一遍，key_values 不会随历史锁无限长大。
+  try {
+    const sql = getSql(env);
+    await sql(`DELETE FROM key_values WHERE key LIKE 'dav_lock:%' AND expire_at <= now()`);
+  } catch (e) {
+    console.error('dav lock cleanup failed', describeError(e));
+  }
+
   // 4. 从节点任务状态同步。没有从节点的部署这一步是零查询（LIKE 匹配为空）。
   try {
     const synced = await syncNodeTasks(env);

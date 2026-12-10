@@ -184,17 +184,22 @@ export async function clearRateLimit(
  * 入口层（api/makers.ts、api/esa.ts）会主动剥掉这个头，所以在这些平台上这里
  * 恒为 false，自然退回共享桶。
  */
-export function clientIpTrusted(c: {
-  req: { header: (name: string) => string | undefined };
-}): boolean {
-  return !!c.req.header('CF-Connecting-IP');
+export function clientIpTrusted(
+  c: { req: { header: (name: string) => string | undefined } },
+  env?: { TRUSTED_IP_HEADER?: string },
+): boolean {
+  if (c.req.header('CF-Connecting-IP')) return true;
+  // 自建反代注入的头：配了才算可信（调用方把 env 传进来）。
+  const name = (env?.TRUSTED_IP_HEADER ?? '').trim();
+  return !!name && !!c.req.header(name);
 }
 
 /** 取客户端 IP。Workers 上 `CF-Connecting-IP` 一定有；本地/测试回落到 XFF。 */
-export function clientIp(c: {
-  req: { header: (name: string) => string | undefined };
-}): string {
-  return clientIpFromHeaders((name) => c.req.header(name));
+export function clientIp(
+  c: { req: { header: (name: string) => string | undefined } },
+  env?: { TRUSTED_IP_HEADER?: string },
+): string {
+  return clientIpFromHeaders((name) => c.req.header(name), env?.TRUSTED_IP_HEADER);
 }
 
 /** 常用策略集中放这里，避免各处凭感觉写数字。 */

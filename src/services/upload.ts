@@ -644,6 +644,10 @@ export class UploadService {
         await this.ctx.entities
           .releaseUploadSession(session.entityId, session.id)
           .catch(() => undefined);
+        // 同时登记「可回收」：用户一直不重试的话，这个实体没挂到任何文件上，
+        // 6 小时后由 collectStaleEntities 连远端对象一起清掉。重试成功时
+        // claimUploadSession 会撤掉这个标记。
+        await this.ctx.entities.markRecyclable(session.entityId).catch(() => undefined);
       }
       if (quota) this.ctx.throwCapacity();
       throw e;

@@ -93,6 +93,21 @@ export interface Env {
   ENCRYPTION_MASTER_KEY_PREVIOUS?: string;
   /** 备份快照独立加密密钥。不配就不备份（拒绝明文 settings 落 R2）。 */
   BACKUP_ENCRYPTION_KEY?: string;
+  /**
+   * `/api/v4/site/cron/tick` 的共享密钥（可选）。
+   *
+   * EdgeOne 的定时器配不了请求头，所以用 `?token=<secret>`；能带头的外部
+   * 调度器用 `X-Cron-Secret`。**不配时端点保持开放**（兼容既有部署，靠
+   * 10 分钟节流 + DB 租约兜底）。配了就必须带对，否则 403。
+   */
+  CRON_SECRET?: string;
+  /**
+   * 前置代理注入客户端 IP 的请求头名（如 `X-Real-IP` / `X-Client-IP`）。
+   *
+   * 只在「Worker 前面确实有你自己控制的反代」时才配 —— 该头是客户端可伪造的，
+   * 配错等于让人随便换 IP 绕过登录限速。不配时只有 CF-Connecting-IP 算可信。
+   */
+  TRUSTED_IP_HEADER?: string;
   /** 填 1 才允许把域名型远程下载 URL 分派给从节点（有 DNS rebinding 风险）。 */
   REMOTE_DOWNLOAD_ALLOW_SLAVE_DOMAIN?: string;
   ENVIRONMENT?: string;

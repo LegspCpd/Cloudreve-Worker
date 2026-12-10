@@ -91,6 +91,8 @@ export const AUDIT_LOG_TYPES = {
   payment_notify_deferred: 70,
   /** WebDAV 账号活动锁数量达到上限，拒绝新建 */
   dav_lock_limit: 71,
+  /** 进入 OIDC 未验签模式（危险开关，留痕便于发现生产残留） */
+  oidc_unsigned_mode: 72,
 } as const;
 
 export type AuditLogTypeName = keyof typeof AUDIT_LOG_TYPES;

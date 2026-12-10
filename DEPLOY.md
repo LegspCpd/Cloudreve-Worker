@@ -82,6 +82,8 @@ Workers & Pages → Create → 选你 fork 的仓库，只填两格：
 | `ENCRYPTION_MASTER_KEY` | 否 | 文件密钥信封的独立主密钥。不配时用站点 `secret_key` 派生；配了就不要随意更换（`ENCRYPTION_MASTER_KEY_PREVIOUS` 用于过渡） |
 | `BACKUP_ENCRYPTION_KEY` | **备份必填** | 备份快照独立加密密钥，不配就不生成备份（拒绝把 settings 里的密钥/密码明文写进 R2） |
 | `REMOTE_DOWNLOAD_ALLOW_SLAVE_DOMAIN` | 否 | 未设 | 设 `1` 才允许把**域名** URL 的离线下载分派给从节点。默认只分派 IP 字面量（域名可能在节点侧解析到内网，Worker 侧拦不住）。开启前确认节点自身出网隔离到位 |
+| `CRON_SECRET` | 否 | 未设（开放） | `/api/v4/site/cron/tick` 的共享密钥。配了之后必须带 `?token=<secret>`（EdgeOne 定时器配不了请求头）或 `X-Cron-Secret`，否则 403 |
+| `TRUSTED_IP_HEADER` | 否 | 未设 | 自建反代注入真实客户端 IP 的头名，比如 `X-Real-IP`。**只在 Worker 前面确实有你自己控制的反代时配** —— 这个头客户端能伪造，配错等于允许换 IP 绕过登录限速 |
 | `KV_PURGE_AFTER_DEPLOY` | 否 | `scripts/deploy.mjs` 默认在**部署成功后**清缓存；设 `0` 则完全跳过。绝不在部署前清（部署失败会留下空缓存 + 旧代码） |
 
 `KV_COUNT` 那个坑再说一遍：填在「设置 → 变量和机密」是运行时变量，而绑定数量构建时就得定下来，构建读不到它，结果静默变回 1，站点还不报错。正确位置是 Workers Builds 的环境变量，或者仓库根目录放个 `KV_COUNT` 文件。
@@ -163,6 +165,13 @@ node agent/cloudreve-node-agent.mjs --root /data/cloudreve --port 8666 --secret 
 | 权重 | 只有任务分派用，存储策略用不到，填 1 |
 
 保存后点**测试**。它会给从机发一次签名 ping，通了才说明密钥对得上。
+
+**节点密钥要当管理员口令对待。** 拿到它就能在允许范围内替用户收发文件，所以：
+
+- **必配 `capabilities.allowed_users`**（节点编辑页的能力 JSON 里）。不配等于全站有效，密钥一泄漏就是任意用户可写；配了数组之后，节点只能操作列表里的用户，超出范围会拒绝并写 `slave_scope_denied` 审计。
+- 轮换：从机换 `--secret` → 后台节点页把密钥改成新的 → 点测试。旧密钥立刻失效，不需要重启 Worker。
+- 别把 `--secret` 写进 systemd 单元文件明文（用 `EnvironmentFile` + `chmod 600`），也别让它出现在 shell history 里。
+- 审计页搜 `slave_upload_*` / `slave_scope_denied`，异常时段有记录就说明密钥可能外泄了。
 
 #### 3. 建策略、绑组
 

@@ -242,6 +242,9 @@ export async function handleCallback(
 
   // --- 4. 查绑定 ---
   if (unsignedMode) {
+    // 留痕：这个开关意味着「任何能伪造 token 的人都能声称是 issuer 里的这个
+    // sub」。只靠一行 console.warn，日志一滚就没人记得生产上还开着它。
+    logAudit(ctx, 'oidc_unsigned_mode', 0, { issuer, subject });
     // 这条是硬约束，不是提示：跳过验签就等于「谁都能声称自己是这个 sub」，
     // 拿它登录既有绑定 = 把账号交给任何能伪造 token 的人（含管理员）。
     const boundProbe = await findBinding(ctx, issuer, subject);

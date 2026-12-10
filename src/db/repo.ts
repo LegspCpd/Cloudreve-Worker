@@ -2031,11 +2031,31 @@ export class EntityRepo {
   async claimUploadSession(id: number, sessionId: string, size?: number): Promise<boolean> {
     const rows = (await this.sql`
       UPDATE entities SET upload_session_id = NULL,
-          size = COALESCE(${size ?? null}::bigint, size), updated_at = now()
+          size = COALESCE(${size ?? null}::bigint, size),
+          -- 认领成功说明这次收尾真的在走，之前登记的「可回收」标记要撤掉
+          recycle_options = COALESCE(recycle_options, '{}'::jsonb) - 'recyclable',
+          updated_at = now()
       WHERE id = ${id} AND upload_session_id = ${sessionId}::uuid
       RETURNING id
     `) as { id: number }[];
     return rows.length > 0;
+  }
+
+  /**
+   * 把实体登记为「可回收」。
+   *
+   * 用在收尾失败但**保留会话可重试**的分支：实体还没挂到任何文件上，
+   * 如果用户从此不再重试，它就是永远查不到来源的孤儿（还有一份远端对象）。
+   * 标记后 listStale 会在较短宽限期后连对象带行一起清掉；用户重试成功时
+   * `claimUploadSession` 会把标记撤掉。
+   */
+  async markRecyclable(id: number): Promise<void> {
+    await this.sql`
+      UPDATE entities
+      SET recycle_options = COALESCE(recycle_options, '{}'::jsonb) || '{"recyclable": true}'::jsonb,
+          updated_at = now()
+      WHERE id = ${id}
+    `;
   }
 
   /**
@@ -2105,8 +2125,15 @@ export class EntityRepo {
       SELECT * FROM entities
       WHERE reference_count <= 0
         AND deleted_at IS NULL
-        AND upload_session_id IS NULL
-        AND updated_at < now() - interval '24 hours'
+        AND (
+          -- 正常退化：引用归零、没有待收尾会话，宽限 24 小时
+          (upload_session_id IS NULL AND updated_at < now() - interval '24 hours')
+          -- 收尾失败后登记的可回收孤儿：宽限短一些，但别短到用户来不及重试
+          OR (
+            COALESCE(recycle_options->>'recyclable', 'false') = 'true'
+            AND updated_at < now() - interval '6 hours'
+          )
+        )
         AND id > ${afterId}
       ORDER BY id ASC
       LIMIT ${limit}

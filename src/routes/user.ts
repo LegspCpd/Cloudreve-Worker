@@ -75,7 +75,7 @@ userRoutes.post('/', async (c) => {
   }
 
   // 批量注册防护（注册一成功还能顺手抢「首个管理员」名额，必须拦住刷号）
-  const regGate = await hitRateLimit(c.env, { ...RATE_LIMITS.registerByIp, id: clientIp(c), ipTrusted: clientIpTrusted(c) });
+  const regGate = await hitRateLimit(c.env, { ...RATE_LIMITS.registerByIp, id: clientIp(c, c.env), ipTrusted: clientIpTrusted(c, c.env) });
   if (!regGate.ok) {
     c.header('Retry-After', String(regGate.retryAfter));
     return fail(c, new AppError(CodeRateLimited, `Too many sign-ups, retry in ${regGate.retryAfter}s`));
@@ -415,7 +415,7 @@ userRoutes.post('/reset', async (c) => {
     return fail(c, Err.param('Email is required'));
   }
 
-  const resetGate = await hitRateLimit(c.env, { ...RATE_LIMITS.resetByIp, id: clientIp(c), ipTrusted: clientIpTrusted(c) });
+  const resetGate = await hitRateLimit(c.env, { ...RATE_LIMITS.resetByIp, id: clientIp(c, c.env), ipTrusted: clientIpTrusted(c, c.env) });
   if (!resetGate.ok) {
     c.header('Retry-After', String(resetGate.retryAfter));
     return fail(c, new AppError(CodeRateLimited, `Too many requests, retry in ${resetGate.retryAfter}s`));

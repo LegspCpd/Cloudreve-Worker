@@ -53,9 +53,9 @@ const handleLogin = async (c: AppRequest) => {
 
   // 暴力破解防护：邮箱维度拦「盯着一个账号打」，IP 维度拦「撞库扫一批账号」。
   // 这两个桶原来根本不存在 —— 密码最短 4 位 + 无锁定 + 无限速 = 在线爆破无门槛。
-  const ip = clientIp(c);
+  const ip = clientIp(c, c.env);
   const byEmail = { ...RATE_LIMITS.loginByEmail, id: body.email.trim().toLowerCase() };
-  const byIp = { ...RATE_LIMITS.loginByIp, id: ip, ipTrusted: clientIpTrusted(c) };
+  const byIp = { ...RATE_LIMITS.loginByIp, id: ip, ipTrusted: clientIpTrusted(c, c.env) };
   for (const bucket of [byEmail, byIp]) {
     const gate = await hitRateLimit(c.env, bucket);
     if (!gate.ok) {
@@ -171,8 +171,8 @@ sessionRoutes.get('/oidc/login', async (c) => {
 async function socialCallbackGate(c: AppRequest): Promise<Response | null> {
   const gate = await hitRateLimit(c.env, {
     ...RATE_LIMITS.socialCallbackByIp,
-    id: clientIp(c),
-    ipTrusted: clientIpTrusted(c),
+    id: clientIp(c, c.env),
+    ipTrusted: clientIpTrusted(c, c.env),
   });
   if (gate.ok) return null;
   c.header('Retry-After', String(gate.retryAfter));

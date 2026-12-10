@@ -110,6 +110,19 @@ function bodyOf<T = Record<string, unknown>>(c: Context<AppBindings>): T {
  * 空 / 未配置 = 不限（与上游一致，保证已有部署不被打断）；配了数组则只允许
  * 这些用户 —— 想让节点密钥泄漏的影响面可控，这是最直接的一刀。
  */
+const unscopedWarned = new Set<number>();
+
+/** 未配 allowed_users 的节点对全站有效。每个节点只喊一次，别把日志刷满。 */
+function warnUnscopedNode(nodeId: number | undefined): void {
+  const key = nodeId ?? 0;
+  if (unscopedWarned.has(key)) return;
+  unscopedWarned.add(key);
+  console.warn(
+    `[slave] node ${key} has no capabilities.allowed_users: its key can operate on ANY user. ` +
+      'Set allowed_users to limit the blast radius of a leaked node key.',
+  );
+}
+
 function assertUserInNodeScope(c: Context<AppBindings>, userId: number): void {
   const node = c.get('slaveNode');
   const raw = (node?.capabilities ?? '') as string;
@@ -121,7 +134,10 @@ function assertUserInNodeScope(c: Context<AppBindings>, userId: number): void {
     // capabilities 不是 JSON（上游某些版本是别的格式）：视为未配置
     return;
   }
-  if (!Array.isArray(allowed) || allowed.length === 0) return;
+  if (!Array.isArray(allowed) || allowed.length === 0) {
+    warnUnscopedNode(node?.id);
+    return;
+  }
   const ids = allowed.map((v) => Number(v)).filter((v) => Number.isInteger(v) && v > 0);
   if (ids.length === 0) return;
   if (!ids.includes(userId)) {

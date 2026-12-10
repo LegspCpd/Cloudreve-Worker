@@ -13,8 +13,8 @@ import { Hono } from 'hono';
 import type { AppBindings } from '../middleware/app';
 import { ctxOf } from '../middleware/app';
 import { ok, fail } from '../lib/response';
-import { Err } from '../lib/errors';
-import { randomString } from '../lib/crypto';
+import { AppError, Err } from '../lib/errors';
+import { randomString, timingSafeEqual } from '../lib/crypto';
 import { UserService } from '../services/user';
 import { publicOidcInfo } from '../services/oidc';
 import { publicQqInfo } from '../services/social';
@@ -758,6 +758,22 @@ async function verifyCaptchaInner(
  * 被高频打时只会返回 skipped。
  */
 siteRoutes.post('/cron/tick', async (c) => {
+  // 共享密钥（可选）：EdgeOne 的定时器配不了请求头，用 `?token=`；能带头的外部
+  // 调度器用 `X-Cron-Secret`。不配时保持开放 —— 既有部署、以及「EdgeOne 与 CF
+  // 同时触发」的用法都依赖它，硬加必填会直接停掉定时任务。
+  const expected = (c.env.CRON_SECRET ?? '').trim();
+  if (expected) {
+    const given = (c.req.header('X-Cron-Secret') ?? c.req.query('token') ?? '').trim();
+    if (!timingSafeEqual(given, expected)) {
+      return fail(c, new AppError(403, 'Invalid cron secret'));
+    }
+  }
+
+  // 节流仍是 KV 读后写，这里**故意**不改成数据库原子计数：
+  // 这个端点挂着外部定时器，数据库抖动时也必须能触发一次（DB 原子限速在
+  // 库挂了的时候会把定时任务一起锁死，那才是真事故）。并发打进来的重复触发
+  // 由 runCronTasks 的 DB 租约挡住 —— 抢不到直接跳过，最多多几次租约查询，
+  // 不会并行跑完整 cron。
   const kv = kvFor(c.env, 'flag');
   const now = Date.now();
   const last = Number((await kv.get('cron:last-run')) ?? 0);

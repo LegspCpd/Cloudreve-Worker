@@ -12,9 +12,24 @@
  */
 export function clientIpFromHeaders(
   header: (name: string) => string | undefined,
+  trustedHeader?: string,
 ): string {
   const cf = header('CF-Connecting-IP');
   if (cf) return cf.trim();
+  // 自建反代注入的真实客户端 IP（`TRUSTED_IP_HEADER`）。只在「Worker 前面确实
+  // 有自己控制的反代」时才该配 —— 该头是客户端可伪造的，配错等于让人换 IP
+  // 绕过登录限速。注入方一般写单值；万一是链，取首段（离客户端最近）。
+  const trusted = trustedHeader?.trim();
+  if (trusted) {
+    const v = header(trusted);
+    if (v) {
+      const parts = v
+        .split(',')
+        .map((p) => p.trim())
+        .filter(Boolean);
+      if (parts.length) return parts[0]!;
+    }
+  }
   const xff = header('X-Forwarded-For');
   if (xff) {
     const parts = xff

@@ -196,6 +196,11 @@ jobs:
       - name: 文件列表契约回归（桌面客户端）
         run: npm run test:file-contract
 
+      # 三轮安全审计的契约断言（纯源码文本检查，零外部依赖）：
+      # 未验签模式、限速 fail-closed、cron 租约、支付状态机、收尾事务等。
+      - name: 安全审计契约
+        run: npm run test:security-fixes
+
       # 「还原 Pro 功能」那批：分享白名单、OAuth state 签名、WOPI 另存为文件名
       # 真跑一遍，其余挂在路由里的做接线断言。
       - name: Pro 功能还原回归
