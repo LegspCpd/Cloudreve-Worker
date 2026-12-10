@@ -86,6 +86,16 @@ await esbuild.build({
 });
 
 const { runDailyBackup, store } = await import('file://' + out.replace(/\\/g, '/'));
+
+// 备份加密模块（真 WebCrypto，验证快照可解密）
+const cryptoBundle = path.join(tmp, 'backupCrypto.mjs');
+await esbuild.build({
+  entryPoints: [path.join(ROOT, 'src/lib/backupCrypto.ts')],
+  bundle: true, format: 'esm', platform: 'node', target: 'node20',
+  outfile: cryptoBundle, logLevel: 'silent',
+});
+const { decryptBackup } = await import(`file://${cryptoBundle}`);
+const BACKUP_KEY = 'test-backup-secret-123';
 const assertMod = assert;
 
 // --- 假的 R2 --------------------------------------------------------------
@@ -126,7 +136,7 @@ function check(name, cond, extra) {
 // 1) 没绑 R2：直接返回，不写任何东西，也不报错
 {
   const r2 = new FakeR2();
-  await runDailyBackup({ BACKUP_HOUR: String(hourNow) });
+  await runDailyBackup({ BACKUP_ENCRYPTION_KEY: BACKUP_KEY, BACKUP_HOUR: String(hourNow) });
   check('未绑定 R2 时静默返回', r2.putCalls === 0);
 }
 
@@ -135,7 +145,7 @@ function check(name, cond, extra) {
   const r2 = new FakeR2();
   store.clear();
   const other = (hourNow + 5) % 24;
-  await runDailyBackup({ R2: r2, BACKUP_HOUR: String(other) });
+  await runDailyBackup({ R2: r2, BACKUP_ENCRYPTION_KEY: BACKUP_KEY, BACKUP_HOUR: String(other) });
   check('非备份时段不执行', r2.putCalls === 0);
 }
 
@@ -143,23 +153,34 @@ function check(name, cond, extra) {
 {
   const r2 = new FakeR2();
   store.clear();
-  await runDailyBackup({ R2: r2, BACKUP_HOUR: String(hourNow) });
-  const key = `backups/${today}/snapshot.json.gz`;
+  await runDailyBackup({ R2: r2, BACKUP_ENCRYPTION_KEY: BACKUP_KEY, BACKUP_HOUR: String(hourNow) });
+  const key = `backups/${today}/snapshot.cbe1`;
   check('按日期写入快照', r2.objects.has(key), [...r2.objects.keys()].join(','));
   const obj = r2.objects.get(key);
-  check('标记为 gzip', obj?.meta?.contentType === 'application/gzip', obj?.meta?.contentType);
-  const snap = JSON.parse(gunzipSync(obj.buf).toString('utf8'));
+  check('标记为加密产物', obj?.meta?.contentType === 'application/octet-stream', obj?.meta?.contentType);
+  const gz = await decryptBackup(obj.buf, BACKUP_KEY, today);
+  const snap = JSON.parse(gunzipSync(Buffer.from(gz)).toString('utf8'));
   check('快照含表数据', snap?.tables?.groups?.rows === 2, JSON.stringify(snap?.tables?.groups));
   check('缺失的表记进 errors 且不中断', (snap?.errors ?? []).some((e) => e.startsWith('storage_policies:')), JSON.stringify(snap?.errors));
   check('写明排除的文件索引表', (snap?.excluded ?? []).includes('files'));
   check('写入当天标记', store.get('backup:last') === today, String(store.get('backup:last')));
 }
 
+// 3b) 没配独立备份密钥：拒绝明文落盘
+{
+  const r2 = new FakeR2();
+  const saved = store.get('backup:last');
+  store.clear();
+  await runDailyBackup({ R2: r2, BACKUP_HOUR: String(hourNow) });
+  check('无备份密钥时不写明文快照', r2.putCalls === 0, `putCalls=${r2.putCalls}`);
+  if (saved !== undefined) store.set('backup:last', saved);
+}
+
 // 4) 同一天再跑：标记拦住，不再写
 {
   const r2 = new FakeR2();
   // 沿用上一段留下的标记
-  await runDailyBackup({ R2: r2, BACKUP_HOUR: String(hourNow) });
+  await runDailyBackup({ R2: r2, BACKUP_ENCRYPTION_KEY: BACKUP_KEY, BACKUP_HOUR: String(hourNow) });
   check('当天已备份过则跳过', r2.putCalls === 0, `putCalls=${r2.putCalls}`);
 }
 
@@ -174,7 +195,7 @@ function check(name, cond, extra) {
   };
   const old = [];
   for (let i = 1; i <= 9; i += 1) old.push(mkDay(i));
-  await runDailyBackup({ R2: r2, BACKUP_HOUR: String(hourNow) });
+  await runDailyBackup({ R2: r2, BACKUP_ENCRYPTION_KEY: BACKUP_KEY, BACKUP_HOUR: String(hourNow) });
   const remaining = [...r2.objects.keys()].filter((k) => !k.includes(today));
   check('只保留最近 7 份', remaining.length <= 7, `remaining=${remaining.length}`);
   check('最旧的被删掉', !r2.objects.has(`backups/${old[old.length - 1]}/snapshot.json.gz`));
