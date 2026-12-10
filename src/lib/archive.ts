@@ -5,7 +5,7 @@
  *
  *   格式         浏览   解压   说明
  *   zip           ✅     ✅    中央目录随机读
- *   7z            ✅     ❌    文件表压缩，需 LZMA 解；数据区编码器太多
+ *   7z            ✅     ✅    文件表压缩，LZMA/LZMA2 解码；BCJ/PPMd 滤镜链除外
  *   rar (4/5)     ✅     ❌    文件头明文，数据区是专有算法
  *   tar           ✅     ✅    512 字节头，Range 随机读
  *   tar.gz/tgz    ✅     ✅    边解压边解析，不整包进内存
@@ -66,14 +66,16 @@ export function detectArchiveFormat(name: string): ArchiveFormat {
 
 /** 能随机读条目内容（解压）的格式。 */
 export function canExtractFormat(fmt: ArchiveFormat): boolean {
-  return fmt === 'zip' || fmt === 'tar' || fmt === 'tar.gz' || fmt === 'gz';
+  return fmt === 'zip' || fmt === '7z' || fmt === 'tar' || fmt === 'tar.gz' || fmt === 'gz';
 }
 
 /** 浏览 / 解压都做不到时用这个文案，明确告诉用户下一步怎么做。 */
 export function unsupportedMessage(fmt: ArchiveFormat): string {
   switch (fmt) {
     case '7z':
-      return 'Browsing 7z is supported, but extracting it is not (missing BCJ/PPMd decoders in the edge runtime)';
+      // 解压本身已支持（LZMA/LZMA2）；只有滤镜链不行，那种归档在压缩
+      // 可执行文件时才出现，普通文档压缩不会带。
+      return 'This 7z archive uses a filter chain (BCJ / Delta / PPMd) which the edge runtime cannot decode; download the file and extract locally';
     case 'rar':
       return 'Browsing RAR is supported, but extracting it is not (RAR uses a proprietary codec)';
     case 'tar.bz2':

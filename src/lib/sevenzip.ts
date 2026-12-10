@@ -871,8 +871,13 @@ function readFilesInfo(c: Cursor): FileInfo[] {
 }
 
 /** 按 coder 解码一段数据。目前只覆盖 7z 文件表会用到的三种。 */
-function decodeWithCoder(coder: Coder, input: Uint8Array, outSize: number): Uint8Array {
-  if (outSize > MAX_HEADER_BYTES) throw new ZipError('7z header is too large');
+function decodeWithCoder(
+  coder: Coder,
+  input: Uint8Array,
+  outSize: number,
+  maxOut = MAX_HEADER_BYTES,
+): Uint8Array {
+  if (outSize > maxOut) throw new ZipError('7z output is too large to decode in memory');
   if (coder.id === '00') {
     if (input.length < outSize) throw new ZipError('Truncated 7z copy stream');
     return input.subarray(0, outSize);
@@ -886,15 +891,21 @@ function decodeWithCoder(coder: Coder, input: Uint8Array, outSize: number): Uint
 // 对外入口
 // ---------------------------------------------------------------------------
 
+/** 解压后允许占用的最大字节数。Worker 内存有限，超过就明确报错而不是 OOM。 */
+export const MAX_7Z_EXTRACT_BYTES = 128 * 1024 * 1024;
+
+interface SevenZipIndex {
+  files: FileInfo[];
+  /** 主数据流信息。全空归档（只有目录）时为 null。 */
+  streams: StreamsInfo | null;
+}
+
 /**
- * 读 7z 的文件表。`fileSize` 是归档的总字节数，用来定位尾部的 Header。
+ * 读 7z 的文件表与主数据流信息（`readSevenZipDirectory` 与解压共用）。
  *
- * 与 `readCentralDirectory` 返回同形状的条目，路由层不需要区分格式。
+ * `fileSize` 是归档的总字节数，用来定位尾部的 Header。
  */
-export async function readSevenZipDirectory(
-  read: RangeReader,
-  fileSize: number,
-): Promise<ArchiveEntry[]> {
+async function read7zIndex(read: RangeReader, fileSize: number): Promise<SevenZipIndex> {
   // 签名头固定 32 字节
   const SIG_HEADER = 32;
   if (fileSize < SIG_HEADER) throw new ZipError('File is too small to be a 7z archive');
@@ -908,7 +919,7 @@ export async function readSevenZipDirectory(
   const c0 = new Cursor(sig, 12);
   const nextOffset = c0.u64();
   const nextSize = c0.u64();
-  if (nextSize === 0) return [];
+  if (nextSize === 0) return { files: [], streams: null };
   if (nextSize > MAX_HEADER_BYTES) throw new ZipError('7z header is too large');
   const headerStart = SIG_HEADER + nextOffset;
   if (headerStart + nextSize > fileSize) throw new ZipError('Corrupt 7z header offset');
@@ -947,16 +958,14 @@ export async function readSevenZipDirectory(
   if (kind !== kHeader) throw new ZipError(`Unsupported 7z header id ${kind}`);
 
   let files: FileInfo[] = [];
-  let substreamSizes: number[] = [];
+  let streams: StreamsInfo | null = null;
 
   for (;;) {
     const t = cursor.u8();
     if (t === kEnd) break;
 
     if (t === kMainStreamsInfo) {
-      const streams = readStreamsInfo(cursor);
-      substreamSizes = [];
-      for (const arr of streams.subSizes) for (const s of arr) substreamSizes.push(s);
+      streams = readStreamsInfo(cursor);
     } else if (t === kFilesInfo) {
       files = readFilesInfo(cursor);
     } else if (t === kArchiveProperties) {
@@ -973,6 +982,28 @@ export async function readSevenZipDirectory(
     }
   }
 
+  return { files, streams };
+}
+
+/** 把各 folder 的子流尺寸拍平，与「有流的文件」按顺序对应。 */
+function flattenSubSizes(streams: StreamsInfo | null): number[] {
+  if (!streams) return [];
+  const out: number[] = [];
+  for (const arr of streams.subSizes) for (const s of arr) out.push(s);
+  return out;
+}
+
+/**
+ * 读 7z 的文件表。与 `readCentralDirectory` 返回同形状的条目，路由层不需要
+ * 区分格式。
+ */
+export async function readSevenZipDirectory(
+  read: RangeReader,
+  fileSize: number,
+): Promise<ArchiveEntry[]> {
+  const { files, streams } = await read7zIndex(read, fileSize);
+  const substreamSizes = flattenSubSizes(streams);
+
   let streamIdx = 0;
   return files.map((f) => {
     let size = 0;
@@ -987,4 +1018,112 @@ export async function readSevenZipDirectory(
       mtime: f.mtime ?? new Date(0),
     };
   });
+}
+
+/**
+ * 打开 7z 供逐条解压。
+ *
+ * 7z 的数据按 **folder** 组织：一个 folder 是一段压缩流，里面可以装多个文件
+ * （substream）。要取某个文件，必须把整个 folder 解开再按偏移切片 —— 所以
+ * 这里只缓存**最近一个** folder 的解压结果：按文件表顺序提取时同一 folder 的
+ * 条目通常连续，缓存一个就够，多了纯属吃内存。
+ *
+ * 支持 Copy / LZMA / LZMA2；带 BCJ / Delta / PPMd 滤镜链的归档会抛明确错误
+ * （那种链在压缩可执行文件时才出现，普通归档极少见）。
+ */
+export async function openSevenZip(
+  read: RangeReader,
+  fileSize: number,
+  maxBytes = MAX_7Z_EXTRACT_BYTES,
+): Promise<{ entries: ArchiveEntry[]; readEntry: (name: string) => Promise<Uint8Array> }> {
+  const SIG_HEADER = 32;
+  const { files, streams } = await read7zIndex(read, fileSize);
+  const substreamSizes = flattenSubSizes(streams);
+  const entries = await readSevenZipDirectory(read, fileSize);
+
+  /** 有流的文件在全局子流序列里的下标，与 files 一一对应。 */
+  const streamIndexOf = new Map<string, number>();
+  {
+    let idx = 0;
+    for (const f of files) {
+      if (!f.hasStream) continue;
+      streamIndexOf.set(f.name, idx);
+      idx += 1;
+    }
+  }
+
+  let cachedFolder = -1;
+  let cachedData: Uint8Array | null = null;
+
+  const readFolder = async (folderIdx: number): Promise<Uint8Array> => {
+    if (cachedFolder === folderIdx && cachedData) return cachedData;
+    if (!streams) throw new ZipError('Corrupt 7z archive (no streams)');
+    const folder = streams.folders[folderIdx];
+    if (!folder) throw new ZipError('Corrupt 7z archive (folder index)');
+    if (folder.coders.length !== 1 || folder.packedStreams.length !== 1) {
+      throw new ZipError(
+        'This 7z archive uses a filter chain (BCJ / Delta / PPMd), which the edge runtime cannot decode',
+      );
+    }
+    const outSize = folderMainSize(folder);
+    if (outSize > maxBytes) {
+      throw new ZipError(
+        `7z folder expands to ${outSize} bytes, exceeding the ${maxBytes} byte in-memory limit`,
+      );
+    }
+
+    // packed stream 的全局下标 = 前面各 folder 的 packed 数 + folder 内下标
+    let globalPackIdx = folder.packedStreams[0]!;
+    for (let i = 0; i < folderIdx; i += 1) {
+      globalPackIdx += streams.folders[i]!.packedStreams.length;
+    }
+    const packSize = streams.packSizes[globalPackIdx];
+    if (!packSize) throw new ZipError('Corrupt 7z archive (pack size)');
+    let base = SIG_HEADER + streams.packPos;
+    for (let i = 0; i < globalPackIdx; i += 1) base += streams.packSizes[i] ?? 0;
+    if (base + packSize > fileSize) throw new ZipError('Corrupt 7z archive (pack offset)');
+
+    const packed = await read(base, base + packSize - 1);
+    const decoded = decodeWithCoder(folder.coders[0]!, packed, outSize, maxBytes);
+    cachedFolder = folderIdx;
+    cachedData = decoded;
+    return decoded;
+  };
+
+  const readEntry = async (name: string): Promise<Uint8Array> => {
+    const idx = streamIndexOf.get(name);
+    if (idx === undefined) {
+      const f = files.find((x) => x.name === name);
+      if (f?.isDir) throw new ZipError('Entry is a directory');
+      return new Uint8Array(0); // 空文件：没有流
+    }
+
+    // 定位 folder：按 folder 顺序累计子流数
+    let folderIdx = -1;
+    let subIdx = 0;
+    let seen = 0;
+    for (let i = 0; i < (streams?.folders.length ?? 0); i += 1) {
+      const count = streams!.numUnpackStreams[i] ?? 1;
+      if (idx < seen + count) {
+        folderIdx = i;
+        subIdx = idx - seen;
+        break;
+      }
+      seen += count;
+    }
+    if (folderIdx < 0) throw new ZipError('Corrupt 7z archive (substream mapping)');
+
+    const data = await readFolder(folderIdx);
+    const subs = streams!.subSizes[folderIdx] ?? [data.length];
+    let offset = 0;
+    for (let i = 0; i < subIdx; i += 1) offset += subs[i] ?? 0;
+    const size = subs[subIdx] ?? substreamSizes[idx] ?? 0;
+    if (offset + size > data.length) throw new ZipError('Corrupt 7z substream offsets');
+    // subarray 与原数组共享 buffer：调用方要整段持有也没问题（cachedData 会把它
+    // 一起留住），但写出去之后就该释放 —— 这里复制一份，避免一个 100MB 的
+    // folder 因为某个 1KB 的条目一直被引用着。
+    return data.slice(offset, offset + size);
+  };
+
+  return { entries, readEntry };
 }

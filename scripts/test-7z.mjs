@@ -135,7 +135,9 @@ try {
     outfile: bundlePath,
     logLevel: 'silent',
   });
-  const { readSevenZipDirectory } = await import(`file://${bundlePath.replace(/\\/g, '/')}`);
+  const { readSevenZipDirectory, openSevenZip } = await import(
+    `file://${bundlePath.replace(/\\/g, '/')}`
+  );
 
   const cases = [
     ['默认 LZMA + 压缩头 + solid', 'default.7z', []],
@@ -186,6 +188,66 @@ try {
     );
   }
 
+  // ---- 解压：逐条解出内容，与源文件逐字节比对 ----
+  //
+  // 这段覆盖的是 openSevenZip：folder → substream 的映射、LZMA / LZMA2 解码、
+  // 以及「一个 folder 装多个文件」时按偏移切片。任何一处算错都会让字节对不上，
+  // 所以直接比 Buffer 而不是比长度。
+  console.log('\n[解压] 内容一致性');
+  for (const [label, name, args] of cases) {
+    const archive = path.join(work, name);
+    const reader = makeReader(archive);
+    let ok = true;
+    let detail = '';
+    try {
+      const { entries, readEntry } = await openSevenZip(reader.read, statSync(archive).size);
+      if (entries.length !== expected.size) {
+        ok = false;
+        detail = `条目数 ${entries.length}，期望 ${expected.size}`;
+      }
+      for (const [rel, data] of Object.entries(files)) {
+        const got = await readEntry(`tree/${rel}`);
+        if (Buffer.compare(Buffer.from(got), data) !== 0) {
+          ok = false;
+          detail = `tree/${rel} 内容不符（${got.length}B vs ${data.length}B）`;
+          break;
+        }
+      }
+      if (ok) {
+        const empty = await readEntry('tree/empty.txt');
+        if (empty.length !== 0) {
+          ok = false;
+          detail = 'empty.txt 解出非空';
+        }
+      }
+    } catch (e) {
+      ok = false;
+      detail = String(e?.message ?? e);
+    }
+    reader.close();
+    check(`${label}：解压内容与源一致`, ok, detail);
+  }
+
+  // ---- 解压：单条目超过内存上限时明确报错 ----
+  {
+    const archive = path.join(work, 'default.7z');
+    const reader = makeReader(archive);
+    let err = null;
+    try {
+      // 上限压到 10 字节：folder 肯定超，必须报「too large」而不是 OOM
+      const { readEntry } = await openSevenZip(reader.read, statSync(archive).size, 10);
+      await readEntry('tree/a.txt');
+    } catch (e) {
+      err = e;
+    }
+    reader.close();
+    check(
+      '超上限：明确报错',
+      err !== null && /too large|exceeding/.test(String(err.message ?? err)),
+      err ? String(err.message ?? err) : '没有抛错',
+    );
+  }
+
   // 加密头：文件名也被加密，无法解析 → 必须报错而不是静默返回空
   {
     const enc = createArchive('enc.7z', ['-pSECRET123', '-mhe=on']);
@@ -197,8 +259,7 @@ try {
       err = e;
     }
     reader.close();
-    check('加密 7z：明确报错', err !== null, '没有抛错');
-    check('加密 7z：错误码是 40056', err && err.code === 40056, err ? String(err.code) : '');
+    check('加密 7z：明确报错', err !== null, '没有抛错');    check('加密 7z：错误码是 40056', err && err.code === 40056, err ? String(err.code) : '');
   }
 
   // 不是 7z：喂一个 zip 进去

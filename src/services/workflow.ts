@@ -54,6 +54,7 @@ import {
   streamByteSource,
   walkTar,
 } from '../lib/tar';
+import { openSevenZip } from '../lib/sevenzip';
 import { joinUnder, URI, validateName } from './uri';
 import { dispatchRemoteDownload, markDispatched } from './nodeTasks';
 import { assertSafeRemoteUrl, safeFetch, UnsafeRemoteUrlError, type SsrfOptions } from '../lib/ssrf';
@@ -595,6 +596,12 @@ export class WorkflowService {
       if (fmt === 'zip') {
         const entries = await readCentralDirectory(read, entity.size, nameDecoder(args.encoding));
         await extractEntries(entries, (e) => readEntry(read, e as ZipReadEntry));
+      } else if (fmt === '7z') {
+        // 7z 的数据按 folder 组织：一个 folder 是一段压缩流，里面可能装多个
+        // 文件。openSevenZip 内部缓存最近解压的那个 folder，按文件表顺序取
+        // 时同一 folder 的条目连续，只解一次。
+        const archive = await openSevenZip(read, entity.size);
+        await extractEntries(archive.entries, (e) => archive.readEntry(e.name));
       } else if (fmt === 'tar') {
         const entries = await parseTar(rangeByteSource(read, entity.size));
         await extractEntries(entries, (e) => readTarEntry(read, e as Parameters<typeof readTarEntry>[1]));
