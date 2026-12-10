@@ -11,9 +11,9 @@ import * as esbuild from 'esbuild';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.dirname(HERE);
 const read = (p) => readFileSync(path.join(ROOT, p), 'utf8');
-// 迁移检查挪到 test.yml（构建/部署在 ci.yml，纯测试在 test.yml）。断言不钉
-// 具体文件名，两个工作流里出现即可 —— 以后调整分工不会再误报。
-const workflowYml = ['ci.yml', 'test.yml']
+// 迁移检查挪到 checks.yml（构建/部署在 ci.yml，纯测试在 checks.yml）。断言不钉
+// 具体文件名，几个工作流里出现即可 —— 以后调整分工不会再误报。
+const workflowYml = ['ci.yml', 'checks.yml']
   .map((f) => read(`.github/workflows/${f}`))
   .join('\n');
 let pass = 0, fail = 0;

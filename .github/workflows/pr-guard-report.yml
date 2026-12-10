@@ -31,9 +31,12 @@ concurrency:
 jobs:
   report:
     # Report on success (all green) and failure (rules matched); skipped,
-    # cancelled and startup-failed runs have nothing to say.
+    # cancelled and startup-failed runs have nothing to say. Pushes to main
+    # trigger Checks runs too, but produce no verdict artifact — gate on the
+    # event so the download step never runs against them.
     if: >-
       github.event.workflow_run.name == 'Checks' &&
+      github.event.workflow_run.event == 'pull_request' &&
       (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 5
