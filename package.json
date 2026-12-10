@@ -75,6 +75,7 @@
     "test:transfer-shared": "node test/transfer-shared-entity-contract.mjs",
     "test:delete-errors": "node test/delete-errors-contract.mjs",
     "test:dav-propfind-limit": "node test/dav-propfind-limit-contract.mjs",
+    "test:replicate-tables": "node test/replicate-tables-contract.mjs",
     "test:auth-epoch": "node scripts/test-auth-epoch.mjs",
     "test:security-parity": "node scripts/test-security-parity.mjs",
     "test:cache-fence": "node scripts/test-cache-fence.mjs",
