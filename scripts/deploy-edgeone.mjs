@@ -41,7 +41,11 @@ const SECRET_ID = (process.env.EO_ID ?? process.env.TENCENTCLOUD_SECRET_ID ?? ''
 const SECRET_KEY = (process.env.EO_KEY ?? process.env.TENCENTCLOUD_SECRET_KEY ?? '').trim();
 const API_TOKEN = (process.env.EDGEONE_API_TOKEN ?? '').trim();
 let ZONE_ID = (process.env.EO_ZONE_ID ?? process.env.EDGEONE_MAKERS_ZONE_ID ?? '').trim();
-const PROJECT_NAME = (process.env.EDGEONE_PROJECT ?? 'cloudreve-worker-edgeone').trim();
+// `||` on purpose, not `??`: GitHub Actions turns an unset repo Variable into
+// an empty string, and `'' ?? default` keeps the empty string — which then
+// fails Projects.create with "name can only contain lowercase letters,
+// digits and dashes".
+const PROJECT_NAME = (process.env.EDGEONE_PROJECT || 'cloudreve-worker-edgeone').trim();
 const ENV_SLUG = (process.env.EDGEONE_ENV ?? 'Production').trim();
 const REGION = (process.env.EDGEONE_REGION ?? 'global').trim();
 const PUBLISH_DIR = path.resolve(ROOT, process.env.EDGEONE_PUBLISH_DIR ?? 'edgeone-publish');
