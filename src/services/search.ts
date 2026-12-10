@@ -221,13 +221,38 @@ export class MeilisearchIndexer {
     return res;
   }
 
+  /**
+   * 「幂等动作」专用：只吞掉**明确是**「已存在 / 不存在」的状态码，
+   * 其它错误（鉴权失败、服务不可达、超时）照常抛。
+   *
+   * 原来是裸 `.catch(() => undefined)`，连 Meilisearch 整个不可达都被吞掉 ——
+   * 索引建不起来但 ensureIndex 返回成功，之后每次写入都失败且没有任何线索。
+   */
+  private async ignoreStatus(path: string, init: RequestInit, codes: number[]): Promise<void> {
+    try {
+      await this.req(path, init);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      // req() 的文案固定是 "... failed: HTTP <status> ..."，从中取状态码
+      const m = /failed: HTTP (\d{3})/.exec(msg);
+      const status = m ? Number(m[1]) : 0;
+      if (codes.includes(status)) return;
+      throw e;
+    }
+  }
+
   /** 建索引并下发设置。对应上游 `EnsureIndex`。 */
   async ensureIndex(): Promise<void> {
-    await this.req('/indexes', {
-      method: 'POST',
-      headers: this.headers(),
-      body: JSON.stringify({ uid: INDEX_NAME, primaryKey: 'id' }),
-    }).catch(() => undefined); // 已存在时会报错，忽略
+    // 409 = 索引已存在（幂等）。其它错误必须冒出去。
+    await this.ignoreStatus(
+      '/indexes',
+      {
+        method: 'POST',
+        headers: this.headers(),
+        body: JSON.stringify({ uid: INDEX_NAME, primaryKey: 'id' }),
+      },
+      [409],
+    );
 
     await this.req(`/indexes/${INDEX_NAME}/settings/filterable-attributes`, {
       method: 'PUT',
@@ -262,11 +287,17 @@ export class MeilisearchIndexer {
         body: JSON.stringify({ [EMBEDDER_NAME]: embedder }),
       });
     } else {
-      await this.req(`/indexes/${INDEX_NAME}/settings/embedders`, {
-        method: 'PUT',
-        headers: this.headers(),
-        body: JSON.stringify(null),
-      }).catch(() => undefined);
+      // 关闭向量检索：索引里本来就没有 embedder 时 Meilisearch 会回 404/400
+      // （「no embedder to remove」），这属于预期的幂等结果；其它错误要冒出去。
+      await this.ignoreStatus(
+        `/indexes/${INDEX_NAME}/settings/embedders`,
+        {
+          method: 'PUT',
+          headers: this.headers(),
+          body: JSON.stringify(null),
+        },
+        [400, 404, 409],
+      );
     }
   }
 
@@ -539,13 +570,23 @@ export class SearchService {
     dstEntityId: number;
   }): Promise<void> {
     if (!this.indexer) return;
-    await this.indexer.copyByFileId(args).catch(() => undefined);
+    // 尽力而为（不能因为搜索后端挂了就让文件操作失败），但**必须留痕**：
+    // 原来这里是 `.catch(() => undefined)`，索引同步失败后线上毫无迹象 ——
+    // 新复制出来的文件搜不到，用户只会觉得"全文检索坏了"，排查时也没有
+    // 任何线索。deleteByFileIds 一直有 console.error，这里对齐。
+    await this.indexer.copyByFileId(args).catch((e) => {
+      console.error('FTS copy after file copy failed', e instanceof Error ? e.message : String(e));
+    });
   }
 
   /** 文件改名后同步索引。 */
   async rename(fileId: number, entityId: number, newFileName: string): Promise<void> {
     if (!this.indexer) return;
-    await this.indexer.rename(fileId, entityId, newFileName).catch(() => undefined);
+    // 同 copy：吞异常是刻意的（改名不该因为搜索后端挂了而失败），但吞掉
+    // 之后连日志都没有就查不到了。改名不同步会让搜索结果一直显示旧名字。
+    await this.indexer.rename(fileId, entityId, newFileName).catch((e) => {
+      console.error('FTS rename after file rename failed', e instanceof Error ? e.message : String(e));
+    });
   }
 
   /**
@@ -567,6 +608,22 @@ export class SearchService {
    * 任何一步失败都只记录不抛出 —— 索引失败不该让上传/重建整体失败。
    */
   async indexFile(file: FileRow): Promise<boolean> {
+    // 这层 try/catch 是必须的：Tika / Meilisearch 出错时 tikaExtract 与
+    // indexer.indexFile 都会抛 AppError，而调用点（上传收尾、回收站恢复）普遍
+    // 是 `.catch(() => undefined)`。没有这层，异常会被静默吞掉且一行日志都不留，
+    // 线上表现就是「文件传上去了但搜不到」，完全无从排查。
+    try {
+      return await this.indexFileInner(file);
+    } catch (e) {
+      console.error(
+        'FTS index failed for file ' + file.id + ' (' + file.name + ')',
+        e instanceof Error ? e.message : String(e),
+      );
+      return false;
+    }
+  }
+
+  private async indexFileInner(file: FileRow): Promise<boolean> {
     if (!this.indexer) return false;
     if (!this.cfg.enabled) return false;
     if (!file.primary_entity) return false;
