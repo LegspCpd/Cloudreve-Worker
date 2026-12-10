@@ -1224,12 +1224,49 @@ export class FileRepo {
   }
 
   /**
+   * 沿 rootId 往下逐段匹配名字，**一次往返**。
+   *
+   * 逐段 childByName 是 N 次串行查询（每段 ~165ms + 网络），深目录光解析
+   * 就要 1s 以上。这里把每层写成一条 CTE，Postgres 逐层走
+   * (file_children, name) 索引，整条只在一次 HTTP 往返里完成。
+   *
+   * ⚠️ 每层都排除 `is_symbolic`：符号目录不可穿越，混进来会把路径
+   * 「穿透」到别处。因此返回 null 有两种含义 —— 路径不存在，或者中途
+   * 撞上了符号目录。需要区分时由调用方（fs.walk）用逐段慢路径复核。
+   *
+   * 只在 3 段以上用：1~2 段逐段查本来就只有一两百毫秒，不值得拼 SQL。
+   */
+  async resolvePathJoined(rootId: number, elements: string[]): Promise<FileRow | null> {
+    if (elements.length === 0) return null;
+    const params: unknown[] = [rootId];
+    const ctes: string[] = ['c0 AS (SELECT id FROM files WHERE id = $1)'];
+    for (let i = 0; i < elements.length; i += 1) {
+      params.push(elements[i]);
+      // 中间层只取 id，最后一层取全字段：少一次宽行物化。
+      const cols = i === elements.length - 1 ? 'f.*' : 'f.id';
+      ctes.push(
+        `c${i + 1} AS (
+           SELECT ${cols} FROM files f
+           JOIN c${i} p ON f.file_children = p.id
+           WHERE f.name = $${i + 2} AND f.is_symbolic = false
+         )`,
+      );
+    }
+    const rows = (await this.sql(
+      `WITH ${ctes.join(', ')} SELECT * FROM c${elements.length} LIMIT 1`,
+      params,
+    )) as Record<string, unknown>[];
+    return rows[0] ? normalizeFile(rows[0]) : null;
+  }
+
+  /**
    * 沿路径逐段向下查找。返回 null 表示路径不存在。
    *
-   * ⚠️ 这里**故意不用** `WITH RECURSIVE` 一次查完 —— 线上实测（Server-Timing
+   * 3 段以上交给 resolvePathJoined（一次往返），浅路径仍逐段查。
+   * ⚠️ 这里**故意不用** `WITH RECURSIVE` —— 线上实测（Server-Timing
    * 分段，2026-10-26）递归 CTE 单条要 500~1900ms，而带索引的简单查询只要
-   * ~165ms（`unnest` 进递归项后计划器不走向索引）。路径深度通常 2~4 段，
-   * 逐段查反而更快。根目录行走 isolate 缓存（ensureRoot），首段免费。
+   * ~165ms（`unnest` 进递归项后计划器不走索引）。逐层 CTE 是另一回事：
+   * 每层都是独立的索引查找，计划器能展开。
    */
   async resolvePath(ownerId: number, elements: string[]): Promise<FileRow | null> {
     // 路径 → 目录行的 colo 级缓存（60s）：桌面端同步、反复进出同一目录时，
@@ -1247,6 +1284,17 @@ export class FileRepo {
     }
 
     let current = await this.ensureRoot(ownerId);
+    if (elements.length >= 3) {
+      const fast = await this.resolvePathJoined(current.id, elements);
+      // 命中即返回；空结果交给下面的逐段路径（可能是符号目录，也可能不存在）。
+      // 不存在时多花 N 次查询，但这是异常路径，不在热路径上。
+      if (fast) {
+        if (fast.type === 1 && fast.file_children !== null) {
+          void coloCachePutJson(cacheKey, { ...fast }, 120);
+        }
+        return fast;
+      }
+    }
     for (const el of elements) {
       const next = await this.childByName(current.id, el);
       if (!next) return null;
@@ -1394,26 +1442,35 @@ export class FileRepo {
   }): Promise<{ files: FileRow[]; total: number }> {
     // ILIKE 里 `%` 和 `_` 是通配符，用户搜字面量时必须转义，否则搜 "a_b" 会命中 "axb"
     const escaped = args.keyword.replace(/[\\%_]/g, (m) => `\\${m}`);
+    const offset = Math.max(0, args.offset);
 
+    // 和 list 一样合成一条：`COUNT(*) OVER ()` 在同一次扫描里算出总数，
+    // 不用再发一条全表 ILIKE。空页（offset 越界）窗口函数不产出行，
+    // total 会退化成 0，那种情况才补一次 COUNT。
     const rows = (await this.sql(
-      `SELECT f.* FROM files f
-       WHERE f.owner_id = $1
-         AND f.file_children IS NOT NULL
-         AND f.name ILIKE '%' || $2 || '%' ESCAPE '\\'
-       ORDER BY f.name ASC, f.id ASC
-       LIMIT $3 OFFSET $4`,
-      [args.ownerId, escaped, args.limit, Math.max(0, args.offset)],
+      `SELECT * FROM (
+         SELECT f.*, COUNT(*) OVER () AS _total FROM files f
+         WHERE f.owner_id = $1
+           AND f.file_children IS NOT NULL
+           AND f.name ILIKE '%' || $2 || '%' ESCAPE '\\'
+         ORDER BY f.name ASC, f.id ASC
+         LIMIT $3 OFFSET $4
+       ) page`,
+      [args.ownerId, escaped, args.limit, offset],
     )) as Record<string, unknown>[];
 
-    const countRows = (await this.sql(
-      `SELECT COUNT(*)::int AS total FROM files f
-       WHERE f.owner_id = $1
-         AND f.file_children IS NOT NULL
-         AND f.name ILIKE '%' || $2 || '%' ESCAPE '\\'`,
-      [args.ownerId, escaped],
-    )) as Record<string, unknown>[];
+    if (rows.length === 0 && offset > 0) {
+      const countRows = (await this.sql(
+        `SELECT COUNT(*)::int AS total FROM files f
+         WHERE f.owner_id = $1
+           AND f.file_children IS NOT NULL
+           AND f.name ILIKE '%' || $2 || '%' ESCAPE '\\'`,
+        [args.ownerId, escaped],
+      )) as Record<string, unknown>[];
+      return { files: [], total: toNum(countRows[0]?.total) };
+    }
 
-    return { files: rows.map(normalizeFile), total: toNum(countRows[0]?.total) };
+    return { files: rows.map(normalizeFile), total: toNum(rows[0]?._total) };
   }
 
   /**

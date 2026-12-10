@@ -578,6 +578,13 @@ export class FileSystemService {
    * 的解析是允许的，只有继续往下钻才被拒。
    */
   private async walk(start: FileRow, elements: string[]): Promise<FileRow | null> {
+    // 3 段以上一次查完（逐层 CTE，一次往返）。JOIN 版每层都排除了符号目录，
+    // 所以「查到」一定是可穿越的路径；查不到时再用逐段走一遍，
+    // 区分「不存在」和「要报 403 的符号目录」。
+    if (elements.length >= 3) {
+      const fast = await this.ctx.files.resolvePathJoined(start.id, elements);
+      if (fast) return fast;
+    }
     let current = start;
     for (const el of elements) {
       if (current.is_symbolic) throw Err.symbolicFolder();
