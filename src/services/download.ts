@@ -660,6 +660,18 @@ export class DownloadService {
     const file = await this.ctx.files.byId(fileId);
     if (!file || !file.primary_entity) throw Err.fileNotFound();
 
+    // 进了回收站的文件必须立刻断链。
+    //
+    // 回收站项的判定是「file_children IS NULL 且 name != ''」（进回收站时
+    // moveToTrash 把 name 改成随机 uuid、file_children 置 NULL，行本身还在）。
+    // 而 direct_links 只在**彻底删除**（purgeBatch）时才 deleteByFileIds ——
+    // 软删除路径不清直链。于是「把文件删进回收站」之后，原来的 /f/<hashid>
+    // 与 /d/<slug> 仍然能 302 到真实对象：用户以为删掉了，别人手里的链接
+    // 还能继续下载。这里补上判断。
+    if (file.file_children === null && file.name !== '') {
+      throw new AppError(404, 'Direct link not found');
+    }
+
     // 上游 PR #3524（GetFileFromDirectLink）：属主被封禁/删除，或其当前
     // 所在组已无源流能力（source_batch <= 0）时，直链立即失效。
     const owner = file.owner_id ? await this.ctx.users.byId(file.owner_id) : null;
