@@ -10,6 +10,7 @@
 import { parseMp4, mp4Metadata } from './mp4';
 import { parseId3 } from './id3';
 import { parseExif } from './exif';
+import { parseFlac } from './flac';
 
 export interface ExtractInput {
   name: string;
@@ -31,6 +32,7 @@ export interface ExtractOutput {
 const MP4_EXT = new Set(['mp4', 'm4v', 'mov', '3gp', '3g2']);
 const M4A_EXT = new Set(['m4a', 'mp4', 'aac', 'alac']);
 const MP3_EXT = new Set(['mp3']);
+const FLAC_EXT = new Set(['flac']);
 const EXIF_EXT = new Set(['jpg', 'jpeg']);
 
 function extOf(name: string): string {
@@ -71,6 +73,16 @@ export function extractMediaMeta(input: ExtractInput): ExtractOutput | null {
   // MP3：ID3v2/v1 标签 + APIC 封面
   if (input.enabled.music && MP3_EXT.has(ext)) {
     const parsed = parseId3(input.head, input.tail);
+    if (parsed) {
+      Object.assign(metadata, parsed.tags);
+      if (parsed.cover) cover = parsed.cover;
+    }
+  }
+
+  // FLAC：STREAMINFO（采样率/位深/时长）+ Vorbis comment + PICTURE 封面。
+  // 元数据块全在文件开头，不需要拼尾部。
+  if (input.enabled.music && FLAC_EXT.has(ext)) {
+    const parsed = parseFlac(input.head);
     if (parsed) {
       Object.assign(metadata, parsed.tags);
       if (parsed.cover) cover = parsed.cover;

@@ -47,6 +47,7 @@ import { kvFor } from '../lib/kvRouter';
 import { UserService } from '../services/user';
 import { MailService } from '../services/mail';
 import { ShareService } from '../services/share';
+import { SearchService } from '../services/search';
 import { FileSystemService } from '../services/fs';
 import { type ShareReportStatus } from '../db/shareReport';
 import { BooleanSet, GroupPermission, PolicyType } from '../lib/boolset';
@@ -1405,7 +1406,45 @@ adminRoutes.get('/tool/wopi', async (c) => {
   return ok(c, { viewers });
 });
 
-adminRoutes.delete('/tool/entityUrlCache', async (c) => ok(c));
+/**
+ * `GET /admin/tool/ftsStatus` —— 全文索引健康快照。
+ *
+ * 上游把索引维护藏在任务队列里，管理员只能从「重建索引」按钮猜状态；边缘版
+ * 没有常驻 worker，索引失败只写 console（`hookFtsIndex` 是 fire-and-forget）。
+ * 这里把「配置是否完整 / Meilisearch 活没活 / 索引里有多少文档 / 库里有多少
+ * 可索引文件」摆到管理端，配了但没生效一眼可见。
+ */
+adminRoutes.get('/tool/ftsStatus', async (c) => {
+  const ctx = ctxOf(c);
+  const search = new SearchService(ctx);
+  const health = await search.health();
+  let dbFiles: number | null = null;
+  try {
+    dbFiles = await ctx.files.countIndexableFilesAll(ctx.settings.fts.tikaExts);
+  } catch (e) {
+    // 数据库抖动不该让「索引挂了」这个更重要的信息消失
+    console.error('fts status: count indexable files failed', e);
+  }
+  return ok(c, {
+    ...health,
+    db_indexable_files: dbFiles,
+    // documents 是 chunk 数，正常情况下 >= db_indexable_files。反过来
+    // （库里有可索引文件、索引里 0 条）就是「配了但没索引」，最常见的故障形态。
+    empty_index: health.documents === 0 && (dbFiles ?? 0) > 0,
+  });
+});
+
+/**
+ * `DELETE /admin/tool/entityUrlCache` —— 清理直链缓存。
+ *
+ * 上游在本地磁盘上缓存预签名 URL，删目录就是清理。边缘版**不缓存直链**：
+ * 每次 `getUrls` 现签（`download.ts`），TTL 由 `entity_url_default_ttl` 决定，
+ * 所以这里没有可清的条目。返回 `purged: 0` 而不是空 `{}`，让管理端能如实
+ * 显示「0 条」，而不是看起来像清了什么。
+ */
+adminRoutes.delete('/tool/entityUrlCache', async (c) =>
+  ok(c, { purged: 0, note: 'Edge builds sign entity URLs on demand; there is no cache to purge.' }),
+);
 
 // ---------------------------------------------------------------------------
 // 未实现的工具端点

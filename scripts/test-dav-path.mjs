@@ -62,9 +62,35 @@ try {
   check('畸形百分号 /dav/%zz', resolveDavTarget('cloudreve://my', '/dav/%zz'), null);
   check('截断的百分号 /dav/a%', resolveDavTarget('cloudreve://my', '/dav/a%'), null);
   check('不在 /dav 下', resolveDavTarget('cloudreve://my', '/api/v4/file'), null);
-  check('分享空间不是 my', resolveDavTarget('cloudreve://m5fM@share', '/dav'), null);
-  check('回收站不是 my', resolveDavTarget('cloudreve://trash', '/dav'), null);
+  check('回收站不能挂载', resolveDavTarget('cloudreve://trash', '/dav'), null);
   check('非法 URI', resolveDavTarget('not a uri', '/dav'), null);
+
+  console.log('\n[2b] resolveDavTarget —— 分享账号（share://）');
+  // 上游允许 WebDAV 账号根是 share（service/setting/webdav.go:166），
+  // 密码存在 userinfo 里，由 FileSystemService.resolveShare 校验。
+  check('分享账号可挂载', resolveDavTarget('cloudreve://m5fM@share', '/dav')?.fsType, 'share');
+  check('分享账号根路径', resolveDavTarget('cloudreve://m5fM@share', '/dav')?.path, '/');
+  check('分享账号子路径', resolveDavTarget('cloudreve://m5fM@share', '/dav/a/b')?.path, '/a/b');
+  check(
+    '分享密码随路径保留',
+    resolveDavTarget('cloudreve://m5fM:pw123@share', '/dav/a')?.password,
+    'pw123',
+  );
+  check(
+    '分享 hashid 保留',
+    resolveDavTarget('cloudreve://m5fM:pw123@share', '/dav/a')?.id,
+    'm5fM',
+  );
+  check(
+    '分享子路径下越界仍拒绝',
+    resolveDavTarget('cloudreve://m5fM@share/sub', '/dav/../etc'),
+    null,
+  );
+  check(
+    '分享账号根内的 .. 被规整',
+    resolveDavTarget('cloudreve://m5fM@share/sub', '/dav/a/../b')?.path,
+    '/sub/b',
+  );
 
   console.log('\n[3] resolveDavTarget —— 账号根目录下的穿越防护');
   // 账号限定在 my:///davroot 时，任何解析后跑出去的路径都必须拒绝

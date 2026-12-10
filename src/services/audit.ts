@@ -93,6 +93,8 @@ export const AUDIT_LOG_TYPES = {
   dav_lock_limit: 71,
   /** 进入 OIDC 未验签模式（危险开关，留痕便于发现生产残留） */
   oidc_unsigned_mode: 72,
+  /** 从节点拉取存储策略的 OAuth 访问令牌（密钥泄漏后能查出被取了哪些） */
+  slave_credential_issued: 73,
 } as const;
 
 export type AuditLogTypeName = keyof typeof AUDIT_LOG_TYPES;
@@ -137,4 +139,22 @@ export function logAudit(
     console.error(`audit log ${name} failed:`, e);
   });
   ctx.waitUntil?.(p);
+}
+
+/**
+ * 只有 env 的审计入口：从节点 RPC 这类路径没有登录用户上下文（`AppContext`
+ * 要求一个 user），但「谁在什么时候取了哪个策略的令牌」恰恰是最该留痕的。
+ */
+export function logAuditByEnv(
+  env: import('../env').Env,
+  waitUntil: ((p: Promise<unknown>) => void) | undefined,
+  name: AuditLogTypeName,
+  userId: number | null,
+  meta: Record<string, unknown> = {},
+): void {
+  const type = TYPE_IDS[name];
+  const p = new AuditRepo(env)
+    .create({ user_id: userId, type, meta })
+    .catch((e) => console.error(`audit log ${name} failed:`, e));
+  waitUntil?.(p);
 }

@@ -76,6 +76,12 @@ function validateDavUri(raw: string): void {
   if (parsed.fsType !== 'my' && parsed.fsType !== 'share') {
     throw Err.param('Invalid URI');
   }
+  // share 账号必须带分享 hashid：`cloudreve://share/` 解析出来后 id 是空串，
+  // 每次请求都会在 resolveShare 里以「分享不存在」告终 —— 建号时就该拒掉，
+  // 而不是让用户挂载成功后每个文件都 404。
+  if (parsed.fsType === 'share' && !parsed.id) {
+    throw Err.param('Share URI must include the share ID, e.g. cloudreve://<shareID>@share/');
+  }
 }
 
 devicesRoutes.get('/dav', async (c) => {

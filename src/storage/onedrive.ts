@@ -154,6 +154,19 @@ export class OneDriveDriver implements StorageDriver {
     return credential.access_token;
   }
 
+  /**
+   * 给从节点 RPC 用的凭证快照（上游 `CredManager.Obtain` + `CredentialResponse`）。
+   *
+   * `GET /slave/credential/:id` 的语义：从节点跑远程下载等任务时需要直连
+   * OneDrive，但刷新令牌在主站的库里，所以主站把**当前有效**的 access token
+   * 递过去。这里复用 accessToken() 的三级缓存 + 单飞，不会因为节点调用而
+   * 额外打微软的 token 端点。
+   */
+  async obtainCredential(): Promise<{ token: string; expire_at: number }> {
+    const credential = await this.getCredential();
+    return { token: credential.access_token, expire_at: credential.expires_in };
+  }
+
   /** 单飞入口：同一策略在同一 isolate 内同时只允许一个「取凭证」在途。 */
   private getCredential(): Promise<OAuthCredential> {
     const key = this.credentialKey;

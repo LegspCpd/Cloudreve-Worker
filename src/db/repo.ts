@@ -1634,6 +1634,25 @@ export class FileRepo {
   }
 
   /**
+   * 全站可建索引的文件数（管理端「索引健康」对账用）。
+   *
+   * 与 countIndexableFiles 同一套谓词，只是不按 owner 过滤。索引是全局的
+   * 一个 Meilisearch 索引，对账也必须是全站口径，否则管理员看到「索引 3000
+   * 文档 / 库 40 文件」会以为索引多了。
+   */
+  async countIndexableFilesAll(exts: string[]): Promise<number> {
+    if (!exts.length) return 0;
+    const rows = (await this.sql(
+      `SELECT COUNT(*)::int AS total FROM files f
+       WHERE f.file_children IS NOT NULL
+         AND f.primary_entity IS NOT NULL
+         AND lower(substring(f.name from '\\.([^.]*)$')) = ANY($1::text[])`,
+      [exts],
+    )) as Record<string, unknown>[];
+    return toNum(rows[0]?.total);
+  }
+
+  /**
    * 分页列举可建索引的文件（按 id 升序游标推进）。
    * 对应上游 `FileClient.ListIndexableFiles`，用于重建索引任务分批推进。
    */

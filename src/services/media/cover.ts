@@ -9,12 +9,14 @@ import type { AppContext } from '../context';
 import type { EntityRow } from '../../db/types';
 import { parseId3 } from './id3';
 import { parseMp4 } from './mp4';
+import { parseFlac } from './flac';
 
 const HEAD_BYTES = 512 * 1024;
 const TAIL_BYTES = 2 * 1024 * 1024;
 
 const MP3 = new Set(['mp3']);
 const M4A = new Set(['m4a', 'mp4', 'aac', 'alac']);
+const FLAC = new Set(['flac']);
 
 function extOf(name: string): string {
   return name.split('.').pop()?.toLowerCase() ?? '';
@@ -51,10 +53,22 @@ export async function extractCover(
   const ext = extOf(name);
   const isMp3 = MP3.has(ext);
   const isM4a = M4A.has(ext);
-  if (!isMp3 && !isM4a) return null;
+  const isFlac = FLAC.has(ext);
+  if (!isMp3 && !isM4a && !isFlac) return null;
 
   const head = await getRange(ctx, entity, `bytes=0-${HEAD_BYTES - 1}`);
   if (!head) return null;
+
+  if (isFlac) {
+    // FLAC 的 PICTURE 块在文件开头，读头即可（不用再取尾部）。
+    const parsed = parseFlac(head);
+    if (!parsed?.cover) return null;
+    const ext2 = parsed.cover.ext;
+    return {
+      bytes: parsed.cover.bytes,
+      contentType: ext2 === 'png' ? 'image/png' : ext2 === 'webp' ? 'image/webp' : 'image/jpeg',
+    };
+  }
 
   if (isMp3) {
     const tail = await getRange(ctx, entity, `bytes=-${TAIL_BYTES}`);

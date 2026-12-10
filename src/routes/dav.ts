@@ -16,8 +16,12 @@
  * rclone（webdav backend）、Cyberduck。
  *
  * 已知取舍（写在明处，别装没看见）：
- *   - `share://` 账号在挂载时按 403 处理：上游要 walk 分享树逐层校验，边缘版
- *     第一版只做 `my://`，有真实需求再补；
+ *   - `share://` 账号走 `FileSystemService.resolveShare`：密码取自账号 URI 的
+ *     userinfo（`cloudreve://<hash>:<pwd>@share/`），访问白名单、付费闸门、
+ *     可写位全部与网页端同一套判定。写操作只在分享开了 `writable` 时放行
+ *     （`fs` 内部有 `activeShare.writable` 检查），只读分享在 DAV 侧表现为 403。
+ *   - `trash://` / `shared_with_me://` 不能作为 DAV 账号根：前者是扁平列表，
+ *     后者只允许访问根，都不构成可挂载的树；
  *   - LOCK 实现了 RFC 4918 的写锁：exclusive / shared、Depth 0 / infinity、
  *     Timeout 续期、UNLOCK，并在 PUT / MKCOL / DELETE / COPY / MOVE / PROPPATCH
  *     上校验 If 头里的 lock token（缺 token → 423 Locked）。
@@ -39,6 +43,7 @@ import {
   CodeFileNotFound,
   CodeInsufficientCapacity,
   CodeLockConflict,
+  CodeNoPermissionErr,
   CodeObjectExist,
   CodeOwnerOnly,
   CodeParentNotExist,
@@ -197,7 +202,7 @@ function davAccountOf(c: AppRequest): DavAccountRow {
 // 路径 → URI
 // ---------------------------------------------------------------------------
 
-/** URL pathname + 账号 URI → 目标 URI。账号 URI 只允许 my://（见文件头「已知取舍」）。 */
+/** URL pathname + 账号 URI → 目标 URI。账号 URI 支持 my:// 与 share://（见 davPath.ts）。 */
 function targetUri(c: AppRequest): URI | null {
   // 路径解析与穿越防护都在 lib/davPath.ts（可单测），这里只负责取账号与 pathname。
   return resolveDavTarget(davAccountOf(c).uri, new URL(c.req.url).pathname);
@@ -495,6 +500,9 @@ davRoutes.on('PUT', '*', async (c) => {
     if (code === CodeParentNotExist) return c.body(null, 409); // 父目录不存在
     if (code === CodeInsufficientCapacity) return c.body(null, 507); // 配额不足
     if (code === CodePolicyNotAllowed) return c.body(null, 403);
+    // 只读分享（或组权限不足）：fs 抛 CodeNoPermissionErr。原来落到 500，
+    // 客户端只看到「服务器错误」，分不清是没权限还是真故障。
+    if (code === CodeNoPermissionErr) return c.body(null, 403);
     if (code === CodeObjectExist) return c.body(null, 409);
     console.error('webdav put failed', e);
     return c.body(null, 500);
@@ -515,6 +523,8 @@ davRoutes.on('MKCOL', '*', async (c) => {
     return c.body(null, 201);
   } catch (e) {
     if ((e as { code?: number }).code === CodeObjectExist) return c.body(null, 405);
+    // 只读分享下建目录：fs.create 抛 CodeNoPermissionErr
+    if ((e as { code?: number }).code === CodeNoPermissionErr) return c.body(null, 403);
     return c.body(null, 409); // 父目录不存在等
   }
 });
@@ -531,7 +541,9 @@ davRoutes.on('DELETE', '*', async (c) => {
   try {
     await fs.delete([uri], { skipSoftDelete: true });
     return c.body(null, 204);
-  } catch {
+  } catch (e) {
+    // 只读分享：fs.delete 抛 CodeNoPermissionErr，回 403 而不是 404
+    if ((e as { code?: number }).code === CodeNoPermissionErr) return c.body(null, 403);
     return c.body(null, 404);
   }
 });
@@ -559,7 +571,7 @@ davRoutes.on(['COPY', 'MOVE'], '*', async (c) => {
 
   const account = davAccountOf(c);
   const base = URI.tryParse(account.uri);
-  if (!base || base.fsType !== 'my') return c.body(null, 403);
+  if (!base || (base.fsType !== 'my' && base.fsType !== 'share')) return c.body(null, 403);
   const rel = safeDecode(destPath.slice(DAV_PREFIX.length));
   if (rel === null) return c.body(null, 400);
   const dstUri = base.withPath(

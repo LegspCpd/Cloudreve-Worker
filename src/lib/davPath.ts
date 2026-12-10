@@ -30,12 +30,17 @@ export function safeDecode(value: string): string | null {
  * 返回 null 表示「不属于这个账号的合法路径」，调用方一律回 404/403：
  *   - 不以 `/dav` 开头；
  *   - 百分号编码畸形；
- *   - 账号 URI 不是 `my://`（WebDAV 只挂本人空间）；
+ *   - 账号 URI 不是 `my://` / `share://`（trash、shared_with_me 没有稳定树）；
  *   - 解析 `..` 之后跑出了账号根目录（越权，CVE-2026-54563 同类）。
+ *
+ * `share://` 账号与上游一致：账号 URI 形如
+ * `cloudreve://<shareHashid>:<password>@share/<sub>`，密码存在 userinfo 里随
+ * `withPath` 一路传下去，`FileSystemService.resolveShare` 拿它过密码闸门。
  */
 export function resolveDavTarget(accountUri: string, pathname: string): URI | null {
   const base = URI.tryParse(accountUri);
-  if (!base || base.fsType !== 'my') return null;
+  if (!base) return null;
+  if (base.fsType !== 'my' && base.fsType !== 'share') return null;
   if (!pathname.startsWith(DAV_PREFIX)) return null;
 
   const rel = safeDecode(pathname.slice(DAV_PREFIX.length));

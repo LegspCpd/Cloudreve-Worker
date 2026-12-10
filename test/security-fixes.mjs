@@ -163,5 +163,53 @@ check('R17 cron 清理过期 DAV 锁', read('src/services/cron.ts').includes("ke
 check('R17 收尾失败登记可回收实体', read('src/services/upload.ts').includes('markRecyclable') && read('src/db/repo.ts').includes('recyclable'));
 check('R17 OIDC 未验签模式留审计', read('src/services/oidc.ts').includes('oidc_unsigned_mode'));
 
+// 18 与上游对齐的功能补齐（第五轮）
+const davSrc = read('src/routes/dav.ts');
+const davPathSrc = read('src/lib/davPath.ts');
+check(
+  'R18 WebDAV 允许 share:// 账号',
+  davPathSrc.includes("base.fsType !== 'my' && base.fsType !== 'share'"),
+);
+check('R18 COPY/MOVE 目标同样允许 share', davSrc.includes("base.fsType !== 'my' && base.fsType !== 'share'"));
+check(
+  'R18 覆盖写支持可写分享（按属主记账）',
+  read('src/services/upload.ts').includes('shareWriteOwner(uri, true)') &&
+    read('src/services/upload.ts').includes('maxStorageFor(quotaOwner)'),
+);
+
+const slaveSrc18 = read('src/routes/slave.ts');
+check('R18 从节点 credential 端点存在', slaveSrc18.includes("slaveRoutes.get('/credential/:id'"));
+check(
+  'R18 credential 只发本节点名下策略',
+  /policy\.node_id !== node\?\.id/.test(slaveSrc18),
+);
+check('R18 credential 只对 OneDrive 发', slaveSrc18.includes('PolicyType.OneDrive'));
+check('R18 credential 签发留审计', read('src/services/audit.ts').includes('slave_credential_issued'));
+
+check(
+  'R18 队列 busy_workers 用真实 processing 计数',
+  read('src/routes/admin-content.ts').includes("row.status === 'processing'") &&
+    !read('src/routes/admin-content.ts').includes('busy_workers: 0,'),
+);
+check(
+  'R18 FTS 健康端点存在',
+  read('src/routes/admin.ts').includes("adminRoutes.get('/tool/ftsStatus'"),
+);
+check(
+  'R18 FTS 全站可索引计数与健康快照',
+  read('src/db/repo.ts').includes('countIndexableFilesAll') &&
+    read('src/services/search.ts').includes('async health()'),
+);
+check(
+  'R18 直链缓存端点如实返回 0',
+  read('src/routes/admin.ts').includes("purged: 0"),
+);
+check(
+  'R18 FLAC 解析已接入元数据与封面',
+  read('src/services/media/extract.ts').includes("FLAC_EXT = new Set(['flac'])") &&
+    read('src/services/media/cover.ts').includes('parseFlac'),
+);
+check('R18 音乐封面白名单含 flac', read('src/services/download.ts').includes("'flac'"));
+
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);

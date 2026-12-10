@@ -373,16 +373,18 @@ Workers Builds 会在仓库有新提交时自动重新部署。你是 fork 的�
 
 | 能力 | 现状 |
 |---|---|
-| 下载限速 | 用户组的 `speed_limit` 只在直链 URL 里留了 `:speed` 段，Workers 不在数据通路上整形 —— 配了也不会真的慢 |
-| 磁力 / BT | 不支持，离线下载只认 HTTP(S) 直链，磁力链接直接报错 |
+| 下载限速 | 代理下载**会限速**：组的 `speed_limit` 编进 `:speed` 段，由 `lib/throttle.ts` 按「每片读完睡一片的时间」压平均速率。直链（公共域名 / OneDrive 直链）不经过 Worker，绕不过去也管不到 |
+| 磁力 / BT | 不支持。Workers 没有 TCP/UDP socket，BT 协议跑不了；离线下载只认 HTTP(S) 直链 |
 | 离线下载体积 | 没配从节点时单请求上限 200MB（`MAX_WORKFLOW_BYTES`），超过报「太大」而不是排队 |
-| 解压 | zip / tar / tar.gz / gz 能解；7z / rar 只能浏览目录；bz2 / xz 不支持 |
-| 媒体信息 | EXIF 只读 JPEG；音频标签 mp3 / m4a 系；视频探测 mp4 / mov / 3gp；mkv / webm / avi 不探测 |
+| 解压 | zip / tar / tar.gz / gz 能解；7z / rar 只能浏览目录；bz2 / xz 不支持（没有 WASM 解码器） |
+| 媒体信息 | EXIF 只读 JPEG；音频标签 mp3 / m4a / aac / alac / **flac**；视频探测 mp4 / mov / 3gp；mkv / webm / avi 不探测 |
 | 视频封面 | 靠浏览器在上传时截帧回传，服务端没有 ffprobe |
-| 全文检索 | 配了 Tika + Meilisearch 才有正文搜索；没配就按文件名匹配，索引失败只写日志 |
-| 人机验证 | Turnstile / reCAPTCHA / Cap 是真实调用；`tcaptcha` 没接腾讯天御，仍然走内置 SVG |
+| 全文检索 | 配了 Tika + Meilisearch 才有正文搜索；没配就按文件名匹配。`GET /api/v4/admin/tool/ftsStatus` 看索引健康（配置是否完整 / 文档数 / 库里可索引文件数 / `empty_index` 告警） |
+| 人机验证 | Turnstile / reCAPTCHA / hCaptcha / Cap 是真实调用；`tcaptcha` 与上游一致走内置 SVG（上游也是 `base64Captcha.VerifyCaptcha`，没接腾讯天御） |
+| WebDAV 挂载分享 | 支持。账号 URI 填 `cloudreve://<分享hashid>:<密码>@share/`，密码存在 userinfo 里；可写分享能上传/改名/删除，只读分享的写操作回 403 |
+| WOPI / 在线编辑 | 会话、PutFile、锁、另存为都有；复杂协作要用真实 OnlyOffice / Collabora 跑一遍才算验收 |
 
-从节点协议是子集：`GET slave/credential/:id` 和「主站当从节点」没有实现，依赖这两个 RPC 的混合部署会缺功能。
+从节点协议：无状态上传（prepare / complete / failed / create）与 `GET slave/credential/:id`（OneDrive access token，**只发本节点名下的策略**）已实现。文件读写走 `nodeRelay` + `nodeRpc` 的自建 JSON 协议，不是上游 gob 编码的 `initSlaveFileRouter`，两边不能混用。
 
 ## 14. 排错
 

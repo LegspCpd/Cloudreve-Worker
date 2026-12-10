@@ -367,6 +367,18 @@ export class MeilisearchIndexer {
     });
   }
 
+  /**
+   * 索引统计（`GET /indexes/<uid>/stats`）。管理端「索引健康」用。
+   *
+   * `numberOfDocuments` 是 **chunk 数**：一个文件按体积切成多段，所以它
+   * 通常大于文件数。对账看的是「索引是不是空的 / 是否在写入」，不比 1:1。
+   */
+  async stats(): Promise<{ documents: number; indexing: boolean }> {
+    const res = await this.req(`/indexes/${INDEX_NAME}/stats`, { headers: this.headers() });
+    const json = (await res.json()) as { numberOfDocuments?: number; isIndexing?: boolean };
+    return { documents: Number(json.numberOfDocuments ?? 0), indexing: json.isIndexing === true };
+  }
+
   /** 检索。对应上游 `Search`。 */
   async search(ownerId: number, query: string, offset: number): Promise<{ hits: SearchHit[]; total: number }> {
     const body: Record<string, unknown> = {
@@ -465,6 +477,42 @@ export class SearchService {
   async deleteAll(): Promise<void> {
     if (!this.indexer) throw new AppError(CodeFeatureNotEnabled, 'Full text search is not configured');
     await this.indexer.deleteAll();
+  }
+
+  /**
+   * 索引健康快照：Meilisearch 侧文档数 + 配置状态。
+   *
+   * 之前只有「重建索引」一个入口，索引挂了（实例被回收、key 过期）在管理端
+   * 完全看不出来，用户只能反馈「搜不到刚传的文件」。这个端点让「配了但没
+   * 生效」变成可观测状态。
+   */
+  async health(): Promise<{
+    enabled: boolean;
+    configured: boolean;
+    endpoint: string;
+    documents: number | null;
+    indexing: boolean;
+    error?: string;
+  }> {
+    const base = {
+      enabled: this.cfg.enabled,
+      configured: this.available,
+      endpoint: this.cfg.meiliEndpoint,
+    };
+    if (!this.indexer) {
+      return { ...base, documents: null, indexing: false };
+    }
+    try {
+      const s = await this.indexer.stats();
+      return { ...base, documents: s.documents, indexing: s.indexing };
+    } catch (e) {
+      return {
+        ...base,
+        documents: null,
+        indexing: false,
+        error: e instanceof Error ? e.message : String(e),
+      };
+    }
   }
 
   /**

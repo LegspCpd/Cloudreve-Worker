@@ -9,7 +9,10 @@
  *      → 返回本站签名地址 `/api/v4/file/content/:entityId/:speed/:name?sign=...`，
  *        由 Worker 把对象流式转发出去。
  *
- * 「限速」在 Workers 上无法实现，`speed` 段仅作为协议占位原样透传（见 README）。
+ * 限速：`speed` 段在铸造代理地址时编入（属主组的 `speed_limit`，字节/秒），
+ * 由内容分发端点 `serveContent` 交给 `lib/throttle.ts` 执行 —— 每片读完睡
+ * `size / bps` 毫秒的等价近似（上游是令牌桶），平均速率压在限值附近。
+ * 直链（形态 1）不经过 Worker，限速管不到，与上游一致。
  */
 import { AppContext } from './context';
 import { logAudit } from './audit';
@@ -509,7 +512,7 @@ export class DownloadService {
     // 音乐封面（music_cover 生成器）：内嵌 APIC/covr 由 /thumbcover 实时提取，
     // 端点内带边缘缓存，避免每首都回源解析。 Workers 跑不了 ffprobe，
     // 但读内嵌图片字节不需要任何原生程序。
-    const isMusic = ['mp3', 'm4a', 'aac', 'alac'].includes(ext);
+    const isMusic = ['mp3', 'm4a', 'aac', 'alac', 'flac'].includes(ext);
     if (isMusic && this.ctx.settings.getBool('thumb_music_cover_enabled', false)) {
       const size = Number(entity.size ?? 0);
       const maxSize = this.ctx.settings.getInt('thumb_music_cover_max_size', 1073741824);

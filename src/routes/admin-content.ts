@@ -1174,12 +1174,15 @@ adminContentRoutes.get('/queue/metrics', async (c) => {
     thumb: ['thumb'],
   };
 
-  const agg: Record<string, { submitted: number; success: number; failure: number; suspending: number }> = {
-    media_meta: { submitted: 0, success: 0, failure: 0, suspending: 0 },
-    recycle: { submitted: 0, success: 0, failure: 0, suspending: 0 },
-    io_intense: { submitted: 0, success: 0, failure: 0, suspending: 0 },
-    remote_download: { submitted: 0, success: 0, failure: 0, suspending: 0 },
-    thumb: { submitted: 0, success: 0, failure: 0, suspending: 0 },
+  const agg: Record<
+    string,
+    { busy: number; submitted: number; success: number; failure: number; suspending: number }
+  > = {
+    media_meta: { busy: 0, submitted: 0, success: 0, failure: 0, suspending: 0 },
+    recycle: { busy: 0, submitted: 0, success: 0, failure: 0, suspending: 0 },
+    io_intense: { busy: 0, submitted: 0, success: 0, failure: 0, suspending: 0 },
+    remote_download: { busy: 0, submitted: 0, success: 0, failure: 0, suspending: 0 },
+    thumb: { busy: 0, submitted: 0, success: 0, failure: 0, suspending: 0 },
   };
 
   for (const row of byTypeStatus) {
@@ -1189,11 +1192,15 @@ adminContentRoutes.get('/queue/metrics', async (c) => {
     if (row.status === 'completed') agg[queue].success += row.total;
     else if (row.status === 'error') agg[queue].failure += row.total;
     else if (row.status === 'suspending') agg[queue].suspending += row.total;
+    // 边缘版没有常驻 worker，任务在请求/定时任务里跑。`processing` 就是
+    // 「此刻正在执行」的那批 —— 之前这里写死 0，面板上永远显示没有任务在跑，
+    // 用户看到卡住的任务也无从判断。
+    else if (row.status === 'processing') agg[queue].busy += row.total;
   }
 
   const metrics = Object.keys(QUEUE_TYPES).map((name) => ({
     name,
-    busy_workers: 0,
+    busy_workers: agg[name].busy,
     success_tasks: agg[name].success,
     failure_tasks: agg[name].failure,
     submitted_tasks: agg[name].submitted,

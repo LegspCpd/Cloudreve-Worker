@@ -657,9 +657,11 @@ siteRoutes.get('/captcha', async (c) => {
  *   - recaptcha → reCAPTCHA v2 siteverify（token 在 captcha 字段）；
  *   - cap       → Cap 2.0 `/{siteKey}/siteverify`（token 在 ticket 字段）；
  *   - normal / tcaptcha / 空 → 内置 SVG 验证码（ticket ↔ KV 答案）。
- *     ⚠️ tcaptcha **没有接腾讯云天御**（需要 secretId/secretKey + 控制台验证码
- *     场景，边缘版没做）。选了 tcaptcha 也走内置 SVG —— 是人机校验，但不是
- *     天御。管理员别以为已经接入；真要天御得先把凭证和 siteverify 调用补上。
+ *     ⚠️ tcaptcha **与上游行为一致**：上游 `middleware/captcha.go` 里
+ *     `CaptchaNormal` 与 `CaptchaTcaptcha` 都走 `base64Captcha.VerifyCaptcha`，
+ *     并没有调腾讯天御的 siteverify（`captcha_TCaptcha_*` 那几个设置项在
+ *     校验链路上没被用到）。所以这里不是「缺实现」，是上游本来就这样 ——
+ *     选了 tcaptcha 拿到的就是内置 SVG 人机校验。
  */
 export async function verifyCaptcha(
   ctx: AppContext,

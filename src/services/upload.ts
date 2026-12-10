@@ -788,9 +788,19 @@ export class UploadService {
     if (file.type !== FileType.File) {
       throw new AppError(CodeFileNotFound, 'Target is not a file');
     }
-    if (file.owner_id !== user.id && !this.ctx.isAdmin) {
+    // 可写分享：访客覆盖写与 create 走同一套闸门 —— 以属主身份落盘。原来这里
+    // 直接比 `file.owner_id !== user.id`，WebDAV 挂载别人开的可写分享后保存
+    // 恒定 40025（文件在属主名下、写的人是访客），网页端能改、DAV 不能改。
+    const shareOwner = await this.fs.shareWriteOwner(uri, true);
+    const actorId = shareOwner ?? user.id;
+    if (file.owner_id !== actorId && !this.ctx.isAdmin) {
       throw new AppError(CodeOwnerOnly, 'Only owner or administrator can perform this action');
     }
+    const quotaOwner =
+      shareOwner !== null && shareOwner !== user.id
+        ? ((await this.ctx.users.byIdWithGroup(shareOwner)) ?? null)
+        : null;
+    const maxStorage = quotaOwner ? this.ctx.maxStorageFor(quotaOwner) : this.ctx.maxStorage;
 
     // 乐观锁（原版 UpdateContent 的 previous 参数）：编辑器保存时带上打开时的
     // 实体 hashid，与当前 primary_entity 不一致说明文件已被别人/别的窗口改过
@@ -828,7 +838,7 @@ export class UploadService {
     this.ctx.assertCapacity(length);
 
     const savePath = generateSavePath(policy, {
-      uid: user.id,
+      uid: actorId,
       originName: file.name,
       originPath: this.dirPathOf(uri.parent()),
     });
@@ -863,7 +873,7 @@ export class UploadService {
       source: savePath,
       size: length,
       policyId: policy.id,
-      createdBy: user.id,
+      createdBy: actorId,
       encMeta: encMetaJson,
     });
 
@@ -885,7 +895,7 @@ export class UploadService {
 
     // 容量记账同样走原子预占（并发保存不会一起突破配额）。
     // 失败要回滚上面三步：没记上容量就不能把新内容当成主版本。
-    const reserved = await this.ctx.users.reserveStorage(user.id, length, this.ctx.maxStorage);
+    const reserved = await this.ctx.users.reserveStorage(actorId, length, maxStorage);
     if (!reserved) {
       await this.ctx.entities.unlinkFile(file.id, entity.id);
       await this.ctx.files.updatePrimaryEntity(file.id, file.primary_entity);

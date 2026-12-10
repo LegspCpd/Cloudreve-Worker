@@ -29,16 +29,25 @@
  * 磁盘上，但文件行在主站的库里**。节点必须回头让主站建这些行，否则用户在
  * 网盘里看不到任何东西。
  *
- * 没实现：`GET slave/credential/:id`（OneDrive 的 access token，边缘版的凭证
- * 存在 KV 里，语义不同）和 `initSlaveFileRouter` 那一组（主站当从节点的存储
- * 提供方，边缘版不扮演这个角色）。
+ * 与上游 `initSlaveFileRouter` 的关系：那一组是从机（完整 Cloudreve 实例）
+ * 暴露给主站的文件路由，线上用 **gob 编码**的二进制协议。边缘版的从节点不是
+ * Cloudreve，而是自建节点，读写/列目录/缩略图/元数据全部走 `lib/nodeRpc.ts` +
+ * `storage/nodeRelay.ts` 的 JSON 协议（功能对等，线格式不同）。两边不混用。
+ *
+ * `GET credential/:id` 已实现：返回本节点名下 OneDrive 策略的 access token
+ * （上游 `OauthCredentialService`），细节见路由处的注释。
  */
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import type { AppBindings } from '../middleware/app';
 import { fail, ok } from '../lib/response';
 import { AppError, CodeNoPermissionErr, Err } from '../lib/errors';
-import { logAudit } from '../services/audit';
+import { logAudit, logAuditByEnv } from '../services/audit';
+import { PolicyRepo } from '../db/repo';
+import { getSql } from '../db';
+import { PolicyType } from '../lib/boolset';
+import { getStorageDriver } from '../storage';
+import { OneDriveDriver } from '../storage/onedrive';
 import { verifyNodeSignature } from '../lib/nodeRpc';
 import { readBodyLimited } from '../lib/bodyLimit';
 import { loadNodeById } from '../db/nodes';
@@ -331,7 +340,9 @@ slaveRoutes.post('/statelessUpload/failed', async (c) => {
   }
 });
 
-/** 只建一个空文件/目录。对应 `node.StatelessCreateFile`。 */
+/**
+ * 只建一个空文件/目录。对应 `node.StatelessCreateFile`。
+ */
 slaveRoutes.post('/statelessUpload/create', async (c) => {
   try {
     const body = bodyOf<{ path?: string; type?: number; user_id?: number }>(c);
@@ -346,6 +357,52 @@ slaveRoutes.post('/statelessUpload/create', async (c) => {
       node_id: c.get('slaveNode')?.id ?? 0, path, type: body.type === 1 ? 'folder' : 'file',
     });
     return ok(c);
+  } catch (e) {
+    return fail(c, e);
+  }
+});
+
+/**
+ * 从节点获取主站存储策略的 OAuth 凭据（上游 `GET slave/credential/:id`，
+ * 对应 `node.OauthCredentialService`）。
+ *
+ * 语义：从节点跑远程下载 / 打包任务时要**直连第三方云盘**，而刷新令牌只有
+ * 主站库里有，所以主站把当前有效的 access token 递过去。返回形状与上游
+ * `CredentialResponse` 一致：`{ token, expire_at }`（expire_at 是 Unix 秒）。
+ *
+ * 比上游多一道闸：**只发本节点名下的策略**（`storage_policies.node_id`）。
+ * 上游验签通过就发任意 id 的 token —— 一次节点密钥泄漏等于交出全站云盘授权，
+ * 而节点本来也用不到别人的策略。把策略绑到节点（策略编辑页的「从机节点」）
+ * 即可，判定与 `driverFor` 里 local/remote 同源。
+ */
+slaveRoutes.get('/credential/:id', async (c) => {
+  try {
+    const node = c.get('slaveNode');
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) throw Err.param('Invalid policy ID');
+
+    const policies = new PolicyRepo(getSql(c.env));
+    const policy = await policies.byId(id);
+    if (!policy) throw Err.notFound('Credential not found');
+    if (policy.node_id !== node?.id) {
+      throw new AppError(CodeNoPermissionErr, `Policy ${id} does not belong to this node`);
+    }
+    if (policy.type !== PolicyType.OneDrive) {
+      // S3 系是 AK/SK，本来就在策略行里，节点自己读同一行就行，不需要这个 RPC。
+      throw Err.param('Credential is only available for OneDrive policies');
+    }
+
+    const driver = getStorageDriver(c.env, policy);
+    if (!(driver instanceof OneDriveDriver)) {
+      throw Err.param('Credential is only available for OneDrive policies');
+    }
+    const cred = await driver.obtainCredential();
+
+    logAuditByEnv(c.env, (p) => c.executionCtx?.waitUntil?.(p), 'slave_credential_issued', null, {
+      node_id: node?.id ?? 0,
+      policy_id: id,
+    });
+    return ok(c, cred);
   } catch (e) {
     return fail(c, e);
   }
