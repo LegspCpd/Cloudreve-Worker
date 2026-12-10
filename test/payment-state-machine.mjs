@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { PGlite } from '@electric-sql/pglite';
 import { build } from 'esbuild';
 import { splitStatements } from '../src/lib/sql-split.mjs';
@@ -48,6 +48,34 @@ for (const f of readdirSync(path.join(ROOT, 'migrations')).filter((x) => x.endsW
 globalThis.__PAY_SQL = makeSql(db);
 
 const bundlePath = path.join(outDir, 'payment-repo.mjs');
+// `src/db/index.ts` 会连带撑进整个 repo 层，还会要求 DATABASE_URL。这里换成
+// 只保留 payment 用到的那几个工具函数的最小桩，连接走下面的 PGlite。
+// 以前这个文件没写，靠 node_modules/.cache 里上一次的残留蒙混过关 —— 干净的
+// CI 环境会直接 esbuild 失败（本地 Windows 有过缓存就一直没暴露）。
+writeFileSync(
+  path.join(outDir, 'dbindex-stub.mjs'),
+  `export function getSql() { return globalThis.__PAY_SQL; }
+export function toNum(v) {
+  if (v === null || v === undefined) return 0;
+  if (typeof v === 'number') return v;
+  if (typeof v === 'bigint') return Number(v);
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+export function toNumOrNull(v) { return v === null || v === undefined ? null : toNum(v); }
+export function toJson(v, fallback) {
+  if (v === null || v === undefined) return fallback;
+  if (typeof v === 'string') { try { return JSON.parse(v); } catch { return fallback; } }
+  return v;
+}
+export function toDate(v) {
+  if (v === null || v === undefined) return null;
+  if (v instanceof Date) return v;
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+`,
+);
 await build({
   entryPoints: [path.join(ROOT, 'src/db/payment.ts')],
   bundle: true,

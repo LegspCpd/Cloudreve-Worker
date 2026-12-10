@@ -24,6 +24,12 @@ on:
 permissions:
   contents: read
 
+# 同一分支的构建排队而不是并行：两个 run 同时改 cloud-functions/ 会互相
+# 抢 push。不 cancel-in-progress —— 已经在部署的那次不能被砍断。
+concurrency:
+  group: build-deploy-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   # ---------------------------------------------------------------------------
   # 1. 前端预构建包就绪

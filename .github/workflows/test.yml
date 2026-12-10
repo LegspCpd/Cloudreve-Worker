@@ -16,6 +16,11 @@ on:
 permissions:
   contents: read
 
+# 新提交直接顶掉同一分支上还在跑的旧测试：测试只对最新代码有意义。
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: Unit & contract tests
