@@ -27,6 +27,7 @@ import type { AppBindings } from '../middleware/app';
 import { ctxOf } from '../middleware/app';
 import { fail, ok } from '../lib/response';
 import { AppError, CodeFeatureNotEnabled, CodeInvalidActionOnSystemNode, CodeNodeUsedByStoragePolicy, Err } from '../lib/errors';
+import { safeFetch } from '../lib/ssrf';
 import { BACKEND_VERSION } from './site';
 import { FileSystemService } from '../services/fs';
 import { digestPassword, randomString } from '../lib/crypto';
@@ -1584,7 +1585,8 @@ adminContentRoutes.post('/node/test', async (c) => {
 
     let res: Response;
     try {
-      res = await fetch(`${server}/api/v4/slave/ping`, {
+      // server 来自请求体，必须过 SSRF 校验（与 downloader/app 测试同理）
+      res = await safeFetch(`${server}/api/v4/slave/ping`, {
         method: 'POST',
         headers: {
           ...headers,
@@ -1637,7 +1639,10 @@ adminContentRoutes.post('/node/test/downloader', async (c) => {
       if (token) params.push(`token:${token}`);
       let res: Response;
       try {
-        res = await fetch(rpc, {
+        // ⚠️ 必须走 safeFetch：rpc 来自请求体（管理员可填任意地址），
+        // 裸 fetch 等于开一个 SSRF 通道去打内网（云元数据 169.254.169.254、
+        // 本地 Redis/etcd 端口等）。同模块其它出站请求早已用 safeFetch。
+        res = await safeFetch(rpc, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ jsonrpc: '2.0', id: 'cr_edge_test', method: 'aria2.getVersion', params }),
@@ -1682,7 +1687,8 @@ adminContentRoutes.post('/node/test/downloader', async (c) => {
     const sign = await ctx.signer.sign(signString, expires);
     let res: Response;
     try {
-      res = await fetch(`${server}/api/v4/slave/download/test`, {
+      // 同上：server 来自请求体，必须过 SSRF 校验
+      res = await safeFetch(`${server}/api/v4/slave/download/test`, {
         method: 'POST',
         headers: {
           ...headers,

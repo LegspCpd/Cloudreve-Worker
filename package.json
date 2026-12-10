@@ -82,6 +82,7 @@
     "test:directlink-trash": "node test/directlink-trash-contract.mjs",
     "test:paths": "node test/paths-contract.mjs",
     "test:totp": "node test/totp-contract.mjs",
+    "test:admin-ssrf": "node test/admin-ssrf-contract.mjs",
     "test:auth-epoch": "node scripts/test-auth-epoch.mjs",
     "test:security-parity": "node scripts/test-security-parity.mjs",
     "test:cache-fence": "node scripts/test-cache-fence.mjs",
