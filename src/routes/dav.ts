@@ -351,6 +351,20 @@ davRoutes.on('PROPFIND', '*', async (c) => {
       orderBy: 'name',
       orderDirection: 'asc',
     });
+    // ⚠️ 目录项超过上限时**必须显式失败**，不能静默截断。
+    // PROPFIND 是 WebDAV 客户端（Windows 资源管理器、rclone、RaiDrive）枚举
+    // 目录的**唯一**入口：只回前 5000 项的话，客户端会认为目录就这么多项，
+    // 后续同步/对比直接漏掉其余文件 —— 而且没有任何迹象。仓库里其它遍历
+    // （fs.eachChild）在超限时就是明确报错的，这里保持一致。
+    const totalItems = list.pagination?.total_items ?? list.files.length;
+    if (totalItems > PROPFIND_MAX) {
+      console.error(
+        `webdav PROPFIND truncated: ${totalItems} entries > ${PROPFIND_MAX} at ${uri.path}`,
+      );
+      return c.body(null, 507, {
+        'X-Dav-Error': 'directory too large to enumerate in one request',
+      });
+    }
     for (const item of list.files) {
       const childUri = uri.child(item.name);
       const childIsDir = item.type === FileType.Folder;
