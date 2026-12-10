@@ -150,14 +150,16 @@ async function applyMigrations(env: Env, db: DbHandle): Promise<void> {
         throw new Error(`migration ${name} failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
-    // 账本留痕：失败/幂等跳过的语句也会记录（表由 0023 创建，执行到此处已存在）
-    try {
-      await sql`INSERT INTO schema_migrations (name) VALUES (${name}) ON CONFLICT DO NOTHING`;
-    } catch (err) {
-      if (!isBenignError(err)) {
-        throw new Error(`migration ledger for ${name} failed: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
+  }
+  // 账本留痕放在全部迁移之后：0023 才建表，且一次语句批量写入，
+  // 不给冷启动增加 22 次数据库往返（Workers 免费档 50 subrequest 上限）。
+  try {
+    const names = JSON.stringify(MIGRATIONS.map(([name]) => name));
+    await sql`INSERT INTO schema_migrations (name)
+              SELECT value FROM jsonb_array_elements_text(${names}::jsonb)
+              ON CONFLICT DO NOTHING`;
+  } catch (err) {
+    throw new Error(`migration ledger failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 
   // 数据补丁：迁移之后、写标记之前。任一条失败就整体抛错，下一轮自举重跑
