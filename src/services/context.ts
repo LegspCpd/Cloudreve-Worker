@@ -51,6 +51,11 @@ export function permissionsOf(group: GroupRow): BooleanSet {
 export class AppContext {
   readonly users: UserRepo;
   readonly groups: GroupRepo;
+  /**
+   * `metadata` 表是否落在独立的域库（配置了 `DATABASE_URL_3` 且健康）。
+   * 跨库没法 JOIN，搜索时要先用 `metadata.fileIdsMatching` 预解析候选 id。
+   */
+  readonly metadataDomainSeparated: boolean;
   readonly policies: PolicyRepo;
   readonly files: FileRepo;
   readonly entities: EntityRepo;
@@ -106,6 +111,8 @@ export class AppContext {
     // 只搬数据不删表），搬迁未完成时主库仍有全量数据；即使搬迁已完成、
     // 主库侧被清空，回退也只是「元数据不显示」，而不是让用户看到一个 500。
     const metaHandle = resolveDomainHandle(env, 'metadata');
+    // 是否真的分域（`index === 0` 表示回退主库）。跨库搜索要靠它决定走哪条路。
+    this.metadataDomainSeparated = metaHandle.index !== 0;
     const metadataRepo = new MetadataRepo(metaHandle.sql);
     const primaryMetadata = new MetadataRepo(sql);
     this.metadata = new Proxy(metadataRepo, {

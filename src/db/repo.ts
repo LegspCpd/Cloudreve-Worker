@@ -22,7 +22,7 @@ import type {
 } from './types';
 import { uuidv4 } from '../lib/crypto';
 import { verifyDavPassword } from '../lib/davPassword';
-import { escapeLike, type SearchFilters } from '../lib/searchQuery';
+import { escapeLike, type MetaFilter, type SearchFilters } from '../lib/searchQuery';
 import { coloCacheDelete, coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
 import { normalizeNodeRow } from './nodes';import { MetadataExpectedCollectTime } from '../lib/sysmeta';
 
@@ -1537,6 +1537,19 @@ export class FileRepo {
     pageSize: number;
     orderBy: string;
     orderDirection: string;
+    /**
+     * 分域部署时由调用方预解析的「满足 metadata 条件的 file_id 集合」。
+     *
+     * `metadata` 表在配了 `DATABASE_URL_3` 时会被搬到**元数据域库**，且搬迁
+     * 完成后 `domainBootstrap` 会 `DELETE FROM metadata` 清空主库侧。而本方法
+     * 跑在主库上，原来直接用 `EXISTS (SELECT 1 FROM metadata ...)` 做主库内
+     * 的关联 —— 分域之后那个子查询永远查不到东西，**按元数据搜索静默失效**
+     * （返回 0 条，无报错）。
+     *
+     * 传了就只用这个集合做过滤（跨库查询由调用方在域库上完成）；
+     * 不传则沿用主库内的 EXISTS（未分域部署的行为完全不变）。
+     */
+    metaFileIds?: number[] | null;
   }): Promise<{ files: FileRow[]; total: number }> {
     const orderCol = whitelist(args.orderBy, ['name', 'size', 'updated_at', 'created_at'], 'name');
     const orderDir = whitelist(args.orderDirection, ['asc', 'desc'], 'asc');
@@ -1566,8 +1579,20 @@ export class FileRepo {
       conds.push(`f.type = ${add(args.filters.type)}`);
     }
 
-    // metadata 过滤：exact = 值全等；非 exact 时空值只要求键存在（上游同语义）
-    for (const m of args.filters.metas) {
+    // metadata 过滤。
+    //
+    // 分域部署（metadata 在独立库）时，调用方已把「满足条件的 file_id」查好传进
+    // `metaFileIds`，这里只需与主库的 files 做集合相交 —— 绝不能再用跨库 JOIN：
+    // 主库侧的表已被 domainBootstrap 清空，JOIN 会静默返回 0 条。
+    const usePrecomputedMeta = args.metaFileIds !== undefined && args.metaFileIds !== null;
+    if (usePrecomputedMeta) {
+      const ids = args.metaFileIds as number[];
+      // 空数组 = 没有任何文件满足 metadata 条件 → 整个查询直接无结果。
+      // 不能省略这个条件（那样会退化成「忽略元数据过滤」）。
+      conds.push(ids.length > 0 ? `f.id = ANY(${add(ids)}::int[])` : 'FALSE');
+    }
+    // exact = 值全等；非 exact 时空值只要求键存在（上游同语义）
+    for (const m of usePrecomputedMeta ? [] : args.filters.metas) {
       const keyP = add(m.key);
       if (m.exact) {
         const valP = add(m.value);
@@ -2688,6 +2713,46 @@ export class MetadataRepo {
       ORDER BY file_id ASC, name ASC
     `) as Record<string, unknown>[];
     return rows.map(normalizeMetadata);
+  }
+
+  /**
+   * 按 metadata 条件查出一批 file_id（分域部署下跨库搜索用）。
+   *
+   * 为什么需要它：`metadata` 表可能落在独立域库，而 `files` 在主库。
+   * 跨库没法 JOIN，所以搜索时先在**域库**上用本方法把候选 file_id 捞出来，
+   * 再拿回主库做 `f.id = ANY(...)` 过滤。
+   *
+   * 多个条件之间是 AND（每个条件产一个子查询，取交集）。
+   */
+  async fileIdsMatching(metas: MetaFilter[], limit = 20000): Promise<number[]> {
+    if (metas.length === 0) return [];
+    let acc: Set<number> | null = null;
+    for (const m of metas) {
+      const params: unknown[] = [];
+      const add = (v: unknown): string => {
+        params.push(v);
+        return `$${params.length}`;
+      };
+      const conds = ['deleted_at IS NULL', 'is_public', `name = ${add(m.key)}`];
+      if (m.exact) {
+        conds.push(`value = ${add(m.value)}`);
+      } else if (m.value !== '') {
+        conds.push(`value ILIKE '%' || ${add(escapeLike(m.value))} || '%' ESCAPE '\\'`);
+      }
+      const rows = (await this.sql(
+        `SELECT DISTINCT file_id FROM metadata WHERE ${conds.join(' AND ')} LIMIT ${limit}`,
+        params,
+      )) as Array<{ file_id: number }>;
+      const ids = new Set<number>(rows.map((r) => Number(r.file_id)));
+      if (acc === null) {
+        acc = ids;
+      } else {
+        const prev: Set<number> = acc;
+        acc = new Set<number>([...prev].filter((x) => ids.has(x)));
+      }
+      if (acc.size === 0) break; // 交集已空，不必再查
+    }
+    return acc === null ? [] : [...acc];
   }
 
   async upsert(fileId: number, name: string, value: string, isPublic: boolean): Promise<void> {
