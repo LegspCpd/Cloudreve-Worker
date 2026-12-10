@@ -64,6 +64,7 @@
     "test:share-quota": "node test/share-quota-contract.mjs",
     "test:currency-unit": "node test/currency-unit-contract.mjs",
     "test:fts-logging": "node test/fts-logging-contract.mjs",
+    "test:entity-delete": "node test/entity-delete-contract.mjs",
     "test:auth-epoch": "node scripts/test-auth-epoch.mjs",
     "test:security-parity": "node scripts/test-security-parity.mjs",
     "test:cache-fence": "node scripts/test-cache-fence.mjs",
