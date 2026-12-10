@@ -50,12 +50,17 @@ function davOptionsFrom(
  */
 async function davAccountToResponse(codec: HashIDCodec, row: DavAccountRow, secretKey: string) {
   const bs = row.options instanceof Uint8Array ? new BooleanSet(row.options) : new BooleanSet();
+  const password = await revealDavPassword(secretKey, row.password);
   return {
     id: codec.encodeDavAccountID(row.id),
     created_at: row.created_at.toISOString(),
     name: row.name,
     uri: row.uri,
-    password: (await revealDavPassword(secretKey, row.password)) ?? '',
+    // 解密失败（secret_key 轮换过、数据损坏）时不能只回空串：用户抄一个空密码
+    // 去连，客户端报「密码无效」，看不出是服务端解不开。带上标记让前端提示
+    // 重新生成，同时保持 password 仍是字符串，旧客户端不受影响。
+    password: password ?? '',
+    ...(password === null ? { password_error: 'secret_rotated' } : {}),
     options: bs.toBase64(),
   };
 }

@@ -633,6 +633,54 @@ export class UserRepo {
     await this.touchCache(userId);
   }
 
+  /**
+   * 积分转账：扣 from、加 to —— **同一条语句**完成。
+   *
+   * 拆成两次 UPDATE 的话，扣款成功后「加卖方」失败（DB 抖动、并发写冲突）
+   * 就是买方被扣、卖方没收，账不平而且没有补偿路径。合成一条 CTE 之后，
+   * 两边的写在同一个语句里生效或一起不生效。
+   *
+   * 返回 `insufficient` 时什么都没动（条件更新没命中）；
+   * 返回 `payee_missing` 时扣款已回滚（收方在查完之后被删了）。
+   */
+  async transferCredit(
+    fromId: number,
+    toId: number,
+    amount: number,
+  ): Promise<'ok' | 'insufficient' | 'payee_missing'> {
+    if (amount <= 0 || fromId === toId) return 'ok';
+    const rows = (await this.sql(
+      `WITH charged AS (
+         UPDATE users SET settings = jsonb_set(
+           COALESCE(settings, '{}'::jsonb), '{credit}',
+           to_jsonb(COALESCE((settings->>'credit')::numeric, 0) - $3::numeric)
+         ), updated_at = now()
+         WHERE id = $1 AND COALESCE((settings->>'credit')::numeric, 0) >= $3::numeric
+         RETURNING id
+       ), payee AS (
+         UPDATE users SET settings = jsonb_set(
+           COALESCE(settings, '{}'::jsonb), '{credit}',
+           to_jsonb(COALESCE((settings->>'credit')::numeric, 0) + $3::numeric)
+         ), updated_at = now()
+         WHERE id = $2 AND EXISTS (SELECT 1 FROM charged)
+         RETURNING id
+       )
+       SELECT (SELECT count(*)::int FROM charged) AS charged,
+              (SELECT count(*)::int FROM payee) AS payee`,
+      [fromId, toId, amount],
+    )) as Array<{ charged: number; payee: number }>;
+    const r = rows[0] ?? { charged: 0, payee: 0 };
+    if (Number(r.charged) === 0) return 'insufficient';
+    await this.touchCache(fromId);
+    if (Number(r.payee) === 0) {
+      // 收方不存在：把刚才扣掉的还回去，别让钱凭空消失。
+      await this.adjustCredit(fromId, amount);
+      return 'payee_missing';
+    }
+    await this.touchCache(toId);
+    return 'ok';
+  }
+
   /** 按已归属实体的实际大小重算容量（用于校正漂移）。 */
   async recalcStorage(id: number): Promise<number> {
     const rows = (await this.sql`
@@ -2368,6 +2416,16 @@ export class ShareRepo {
       RETURNING id
     `) as Record<string, unknown>[];
     return rows.length > 0;
+  }
+
+  /**
+   * 撤销购买记录。用于「记账成功但转账没成」—— 记录留着的话用户会被判定
+   * 已购买却从没付过钱（或者付了钱没进去），撤掉才能重试。
+   */
+  async removePurchase(shareId: number, userId: number): Promise<void> {
+    await this.sql`
+      DELETE FROM share_purchases WHERE share_id = ${shareId} AND user_id = ${userId}
+    `;
   }
 
   async incrementViews(id: number): Promise<void> {

@@ -409,6 +409,13 @@ export class ShareService {
     // 已经买过直接放行（防御并发下的重复入口）
     if (await this.ctx.shares.hasPurchased(shareId, user.id)) return;
 
+    // 没有属主的分享不收费。原来照样扣买方，钱直接进虚空 —— 卖方那一半
+    // 根本没地方入账。记一条 0 元购买保持幂等就行。
+    if (!share.user_shares) {
+      await this.ctx.shares.addPurchase(shareId, user.id, 0);
+      return;
+    }
+
     const buyer = await this.ctx.users.byId(user.id);
     if (!buyer) throw Err.userNotFound();
     const buyerCredit = Number(buyer.settings?.credit ?? 0);
@@ -416,26 +423,20 @@ export class ShareService {
       throw new AppError(CodeInsufficientCredit, 'Insufficient credit to purchase this share');
     }
 
-    // 先做**有条件**的扣款（余额不足就不扣），再落购买记录；购买记录撞唯一
-    // 约束说明并发/重放，把钱退回去。顺序反过来的话，`ON CONFLICT DO NOTHING`
-    // 只跳过 INSERT，扣款照样执行 —— 重复调用会重复扣钱。
-    const charged = await this.ctx.users.tryDeductCredit(user.id, score);
-    if (!charged) {
-      throw new AppError(CodeInsufficientCredit, 'Insufficient credit to purchase this share');
-    }
+    // 顺序：先占坑记购买（唯一约束挡并发重放），再转账。
+    // 转账是**一条语句**同时扣买方、加卖方，不存在「扣了但没给」的中间态；
+    // 没成的话把购买记录撤掉，让用户能重试 —— 记录留着会变成「已购买但从没付钱」。
     const recorded = await this.ctx.shares.addPurchase(shareId, user.id, score);
-    if (!recorded) {
-      // 已经买过（并发重复请求）→ 退款，按幂等成功返回
-      await this.ctx.users.adjustCredit(user.id, score);
-      return;
-    }
+    if (!recorded) return; // 并发重复请求，幂等成功
 
-    // 给分享者加积分（买方已扣，这里失败只会少给卖方，不会多扣买方）
-    if (share.user_shares) {
-      const seller = await this.ctx.users.byId(share.user_shares);
-      if (seller) {
-        await this.ctx.users.adjustCredit(seller.id, score);
+    const moved = await this.ctx.users.transferCredit(user.id, share.user_shares, score);
+    if (moved !== 'ok') {
+      await this.ctx.shares.removePurchase(shareId, user.id).catch(() => undefined);
+      if (moved === 'insufficient') {
+        throw new AppError(CodeInsufficientCredit, 'Insufficient credit to purchase this share');
       }
+      // payee_missing：属主在查询之后被删了，转账已自动回滚
+      throw Err.param('Share owner no longer exists');
     }
 
     logAudit(this.ctx, 'points_change', user.id, { kind: 'share_purchase', share_id: shareId, amount: score });

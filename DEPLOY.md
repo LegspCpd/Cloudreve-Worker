@@ -380,6 +380,7 @@ Workers Builds 会在仓库有新提交时自动重新部署。你是 fork 的�
 | 媒体信息 | EXIF 只读 JPEG；音频标签 mp3 / m4a 系；视频探测 mp4 / mov / 3gp；mkv / webm / avi 不探测 |
 | 视频封面 | 靠浏览器在上传时截帧回传，服务端没有 ffprobe |
 | 全文检索 | 配了 Tika + Meilisearch 才有正文搜索；没配就按文件名匹配，索引失败只写日志 |
+| 人机验证 | Turnstile / reCAPTCHA / Cap 是真实调用；`tcaptcha` 没接腾讯天御，仍然走内置 SVG |
 
 从节点协议是子集：`GET slave/credential/:id` 和「主站当从节点」没有实现，依赖这两个 RPC 的混合部署会缺功能。
 

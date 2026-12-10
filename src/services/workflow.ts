@@ -14,8 +14,13 @@
  * `MAX_WORKFLOW_BYTES` 作为硬闸门 —— 超了就明确报「太大」，而不是
  * 建一个永远跑不完的任务给用户看。这比假装排队要诚实。
  *
- * 没有实现的部分（解压、从策略导入、重建全文索引）一律返回明确的「不支持」，
- * 不建空任务。
+ * 已经实现的任务：打包（create_archive）、解压（extract_archive）、远程下载
+ * （remote_download）、从存储策略导入（import）、重建全文索引（rebuild_fts）。
+ * 解压与导入跟打包一样受 `MAX_WORKFLOW_BYTES` 约束 —— 都是边读边写，跑在
+ * 请求作用域里，超了直接报「太大」。
+ *
+ * 真正的「没实现」只有一类：需要常驻进程持续消费队列的语义（原版的 worker
+ * 池、`busy_workers` 指标）。管理端那个数字在边缘版恒为 0，是如实反映。
  */
 import { AppContext } from './context';
 import { FileSystemService } from './fs';
