@@ -43,16 +43,17 @@ jobs:
           node-version: '24.24.0'
 
       - name: 规则判定
-        run: node scripts/ci/pr-guard.mjs --emit .tmp-pr-guard
+        run: node scripts/ci/pr-guard.mjs --emit pr-guard-verdict
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_RUN_ID: ${{ github.run_id }}
 
       # 判定失败也要把结果带出去，报告端才知道该打红还是打绿。
+      # 目录不能用点开头：upload-artifact 默认不收隐藏文件。
       - name: 带出判定结果
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: pr-guard-${{ github.run_id }}
-          path: .tmp-pr-guard/
+          path: pr-guard-verdict/
           retention-days: 1

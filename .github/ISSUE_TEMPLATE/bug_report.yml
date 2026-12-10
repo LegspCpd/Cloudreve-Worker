@@ -1,75 +1,93 @@
-name: 缺陷报告
-description: 功能不对、报错、数据异常
-title: '[bug] '
-labels: ['kind/bug']
+name: Bug report
+description: Create a report to help us improve
+title: "[Bug] "
+labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        能用 `wrangler dev` 或最小复现跑一遍最好。部署卡住、变量怎么填这类问题看 [DEPLOY.md](https://github.com/LegspCpd/Cloudreve-Worker/blob/main/DEPLOY.md)，不适合当缺陷提。
+        Thanks for taking the time to report a bug!
+        Please fill in the form below so we can reproduce and fix the problem faster.
 
-  - type: dropdown
-    id: platform
+  - type: checkboxes
+    id: checks
     attributes:
-      label: 部署平台
+      label: Pre-submission checks
       options:
-        - Cloudflare Workers
-        - EdgeOne Pages
-        - 阿里云 ESA
-        - 本地 wrangler dev
-        - 其它
-    validations:
-      required: true
+        - label: I have searched the existing issues and this bug has not been reported before.
+        - label: I have confirmed that this bug still exists in the latest version.
+        - label: I have removed all sensitive information (tokens, passwords, API keys) from this report.
 
-  - type: input
-    id: version
+  - type: textarea
+    id: description
     attributes:
-      label: 版本 / 提交
-      description: Release 版本号，或者 `git rev-parse --short HEAD` 的结果
-      placeholder: 例如 v0.4.1 或 4db7e03
+      label: Describe the bug
+      description: A clear and concise description of what the bug is.
     validations:
       required: true
 
   - type: textarea
-    id: steps
+    id: reproduce
     attributes:
-      label: 复现步骤
-      description: 从打开页面开始，写到问题出现为止。能稳定复现的步骤比截图有用
-      value: |
-        1.
-        2.
-        3.
+      label: Steps to reproduce
+      placeholder: |
+        1. Go to '...'
+        2. Click on '...'
+        3. See error
     validations:
       required: true
 
   - type: textarea
     id: expected
     attributes:
-      label: 期望行为
+      label: Expected behavior
+      description: A clear and concise description of what you expected to happen.
+    validations:
+      required: false
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Deployment platform
+      options:
+        - Cloudflare Workers
+        - EdgeOne Pages
+        - Aliyun ESA
+        - Vercel (not supported yet, reserved for the future)
+        - Other
     validations:
       required: true
 
-  - type: textarea
-    id: actual
+  - type: input
+    id: version
     attributes:
-      label: 实际行为
-      description: 实际发生了什么。有报错就把原始文字贴进来
+      label: Project version
+      placeholder: "e.g. v1.0.0 or a1b2c3d"
     validations:
-      required: true
+      required: false
+
+  - type: input
+    id: browser
+    attributes:
+      label: Browser and OS
+      description: Only needed for frontend-related issues.
+      placeholder: "e.g. Chrome 120 on Windows 11"
+    validations:
+      required: false
 
   - type: textarea
     id: logs
     attributes:
-      label: 日志 / 报错
-      description: 浏览器控制台、`wrangler tail`、或服务端返回体。贴文本，不要截图
+      label: Logs and error output
+      description: Paste any relevant logs or browser console output here. **Remove all secrets first.**
       render: shell
     validations:
       required: false
 
-  - type: checkboxes
-    id: confirm
+  - type: textarea
+    id: context
     attributes:
-      label: 提交前确认
-      options:
-        - label: 我搜索过已有 issue，没有重复的
-          required: true
+      label: Additional context
+      description: Add any other context or screenshots about the problem here.
+    validations:
+      required: false
