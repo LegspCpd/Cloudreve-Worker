@@ -304,7 +304,9 @@ export class AppContext {
 
   /** 校验 policyId 属于当前用户组的策略集；不属于抛 40035。 */
   async assertPolicyAllowed(policyId: number): Promise<StoragePolicyRow> {
-    const allowed = await this.groupPolicies();
+    // 必须基于**当前用户**的策略集，不能无参调用 —— 无参会落到匿名兜底分支，
+    // 让组未绑定策略的用户意外获得默认策略的上传权限。
+    const allowed = await this.groupPolicies(this.requireUser());
     const hit = allowed.find((p) => p.id === policyId);
     if (!hit) throw new AppError(40035, 'Storage policy not allowed for this group');
     return hit;
