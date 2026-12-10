@@ -860,10 +860,18 @@ adminContentRoutes.get('/entity/:id', async (c) => {
   ])) as Record<string, unknown>[];
   if (!rows[0]) return fail(c, new AppError(40077, 'Entity not found'));
 
+  // ⚠️ `files` 表没有 deleted_at：回收站的判定是「file_children IS NULL 且
+  // name <> ''」（见 FileRepo.moveToTrash / listExpiredTrash —— 进回收站时
+  // name 被改成随机 uuid、file_children 置 NULL，但 file_entities 关联仍然
+  // 保留以便恢复）。不排除的话，实体详情里会把回收站文件也列成「关联文件」，
+  // 名字还是一串 uuid，管理员看了完全不知道那是什么，也容易误判实体占用了
+  // 多少空间。
   const files = (await sql(
     `SELECT f.* FROM files f
      JOIN file_entities fe ON fe.file_id = f.id
-     WHERE fe.entity_id = $1 ORDER BY f.id ASC`,
+     WHERE fe.entity_id = $1
+       AND NOT (f.file_children IS NULL AND f.name <> '')
+     ORDER BY f.id ASC`,
     [id],
   )) as Record<string, unknown>[];
 
