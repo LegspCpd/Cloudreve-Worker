@@ -6,6 +6,7 @@
  */
 import { toByteaLiteral, toBytes, toDate, toJson, toNum, toNumOrNull, type Sql } from './index';
 import { CREDIT_TRANSFER_SQL } from './creditTransfer';
+import { SHARE_PURCHASE_SQL } from './sharePurchase';
 import type {
   EntityRow,
   FileProps,
@@ -21,7 +22,7 @@ import type {
 } from './types';
 import { uuidv4 } from '../lib/crypto';
 import { verifyDavPassword } from '../lib/davPassword';
-import type { SearchFilters } from '../lib/searchQuery';
+import { escapeLike, type SearchFilters } from '../lib/searchQuery';
 import { coloCacheDelete, coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
 import { normalizeNodeRow } from './nodes';import { MetadataExpectedCollectTime } from '../lib/sysmeta';
 
@@ -928,6 +929,11 @@ export class GroupRepo {
     } catch {
       /* TTL 兜底 */
     }
+    // 旧列 `groups.storage_policy_id` 必须和绑定表在**同一个事务**里更新：
+    // 分开写时若第二条失败，绑定已被整体替换、旧列却还指着老策略，而
+    // `resolvePolicy` 这类旧读法会回落到那一列 —— 管理员以为改完了，实际
+    // 仍在发放老策略。注意 update() 会把 undefined 存储列写成 NULL，所以
+    // 这里单独一条 UPDATE（不能走 update()）。
     await this.sql.transaction([
       this.sql`DELETE FROM group_storage_policies WHERE group_id = ${id}`,
       ...policyIds.map(
@@ -937,12 +943,10 @@ export class GroupRepo {
             ON CONFLICT (group_id, policy_id) DO NOTHING
           `,
       ),
+      this.sql`
+        UPDATE groups SET storage_policy_id = ${policyIds[0] ?? null}, updated_at = now() WHERE id = ${id}
+      `,
     ]);
-    // 旧的单一绑定列保持与第一个策略同步（兼容 resolvePolicy 等旧读法）。
-    // 注意 update() 会把 undefined 存储列写成 NULL，所以单独 UPDATE。
-    await this.sql`
-      UPDATE groups SET storage_policy_id = ${policyIds[0] ?? null}, updated_at = now() WHERE id = ${id}
-    `;
   }
 }
 
@@ -1575,7 +1579,9 @@ export class FileRepo {
           `EXISTS (SELECT 1 FROM metadata mm WHERE mm.file_id = f.id AND mm.deleted_at IS NULL AND mm.is_public AND mm.name = ${keyP})`,
         );
       } else {
-        const valP = add(m.value);
+        // metadata 值同样来自用户输入（URL `?meta_<key>=<value>`），
+        // 不转义的话 `?` 里的 % / _ 会被当通配符，搜字面量变成全表命中。
+        const valP = add(escapeLike(m.value));
         conds.push(
           `EXISTS (SELECT 1 FROM metadata mm WHERE mm.file_id = f.id AND mm.deleted_at IS NULL AND mm.is_public AND mm.name = ${keyP} AND mm.value ILIKE '%' || ${valP} || '%' ESCAPE '\\')`,
         );
@@ -2433,6 +2439,53 @@ export class ShareRepo {
       SELECT 1 FROM share_purchases WHERE share_id = ${shareId} AND user_id = ${userId} LIMIT 1
     `) as Record<string, unknown>[];
     return rows.length > 0;
+  }
+
+  /**
+   * 付费分享购买：扣买方 + 记购买 + 加卖方，**一条语句**原子完成。
+   *
+   * 返回：
+   *   - 'ok'           购买成功（或本次就是首次成功）
+   *   - 'already'      已经买过（幂等成功，不重复扣款）
+   *   - 'insufficient' 余额不足，什么都没动
+   *   - 'payee_missing' 卖方不存在，什么都没动
+   */
+  async deductForSharePurchase(
+    shareId: number,
+    buyerId: number,
+    sellerId: number,
+    amount: number,
+  ): Promise<'ok' | 'already' | 'insufficient' | 'payee_missing'> {
+    if (amount <= 0) return 'ok';
+    const rows = (await this.sql(SHARE_PURCHASE_SQL, [
+      shareId,
+      buyerId,
+      sellerId,
+      amount,
+    ])) as Array<{ charged: number; payee: number; purchased: number }>;
+    const r = rows[0] ?? { charged: 0, payee: 0, purchased: 0 };
+    const charged = Number(r.charged);
+    const payee = Number(r.payee);
+    const purchased = Number(r.purchased);
+    if (charged === 1 && payee === 1 && purchased === 1) {
+      const { evictUserCache } = await import('../services/userCache');
+      await evictUserCache(buyerId).catch(() => undefined);
+      await evictUserCache(sellerId).catch(() => undefined);
+      return 'ok';
+    }
+    // 什么都没动（charged=0）。三种原因：已经买过（幂等）、余额不足、
+    // 卖方不存在（语句里的 seller_ok 前置条件挡掉了扣款）。按顺序区分。
+    const already = await this.hasPurchased(shareId, buyerId);
+    if (already) return 'already';
+    const seller = await this.sql`SELECT 1 FROM users WHERE id = ${sellerId} LIMIT 1`;
+    if ((seller as unknown[]).length === 0) return 'payee_missing';
+    return 'insufficient';
+    // ShareRepo 不持有 userCache 的私有方法，直接调模块函数（与 UserRepo
+    // 的 touchCache 同一条失效链路）。
+    const { evictUserCache } = await import('../services/userCache');
+    await evictUserCache(buyerId).catch(() => undefined);
+    await evictUserCache(sellerId).catch(() => undefined);
+    return 'ok';
   }
 
   /**
