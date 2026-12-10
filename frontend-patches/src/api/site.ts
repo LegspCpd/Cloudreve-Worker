@@ -8,6 +8,8 @@ export enum CaptchaType {
   TCAPTCHA = "tcaptcha",
   TURNSTILE = "turnstile",
   CAP = "cap",
+  // edge 自建：hCaptcha（官方上游没有）
+  HCAPTCHA = "hcaptcha",
 }
 
 export interface SiteConfig {
@@ -27,6 +29,8 @@ export interface SiteConfig {
   captcha_cap_site_key?: string;
   captcha_cap_secret_key?: string;
   captcha_cap_asset_server?: string;
+  /** hCaptcha（edge 自建）site key，服务端只下发公钥 */
+  hcaptcha_site_key?: string;
   register_enabled?: boolean;
   logo?: string;
   logo_light?: string;

@@ -117,6 +117,9 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   captcha_cap_site_key: '',
   captcha_cap_secret_key: '',
   captcha_cap_asset_server: 'jsdelivr',
+  // hCaptcha（edge 自建，官方前端没有；补丁前端已加对应选项与组件）
+  captcha_hcaptcha_site_key: '',
+  captcha_hcaptcha_secret_key: '',
 
   // --- 密钥 ---
   secret_key: '', // 首次启动生成 256 位随机串

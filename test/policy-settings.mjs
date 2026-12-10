@@ -147,5 +147,59 @@ check(
 );
 check('T4 校验分支覆盖 cap 2.0 siteverify', /type === 'cap'[\s\S]{0,700}\/\$\{siteKey\}\/siteverify/.test(site));
 
+// ---------------------------------------------------------------------------
+// T5 hCaptcha 端到端校验分支（真跑 verifyCaptcha + mock siteverify）
+// ---------------------------------------------------------------------------
+{
+  const siteBundle = path.join(tmp, "site.mjs");
+  // tmp 已在 T1-T3 后 rmSync，这里重建
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(tmp, { recursive: true });
+  await esbuild.build({
+    entryPoints: [path.join(ROOT, "src/routes/site.ts")],
+    bundle: true,
+    format: "esm",
+    platform: "node",
+    target: "node22",
+    outfile: siteBundle,
+    loader: { ".sql": "text", ".html": "text" },
+    alias: { "cloudflare:sockets": path.join(ROOT, "src/edgeone/socket-shim.ts") },
+    logLevel: "silent",
+  });
+  const { verifyCaptcha } = await import(`file://${siteBundle}`);
+  const ctx = {
+    settings: {
+      get: (k, fallback) => {
+        if (k === "captcha_type") return "hcaptcha";
+        if (k === "captcha_hcaptcha_secret_key") return "HCAP-SECRET";
+        return fallback;
+      },
+    },
+  };
+  const savedFetch = globalThis.fetch;
+  let seen = "";
+  globalThis.fetch = async (url, init) => {
+    seen = `${url} ${init.body}`;
+    return new Response(JSON.stringify({ success: true }), { status: 200 });
+  };
+  try {
+    const ok = await verifyCaptcha(ctx, "widget-token", undefined);
+    check(
+      "T5 hCaptcha siteverify 调用正确（secret + ticket）",
+      ok === true && seen.includes("https://api.hcaptcha.com/siteverify") && seen.includes("secret=HCAP-SECRET") && seen.includes("response=widget-token"),
+      seen,
+    );
+    globalThis.fetch = async () => new Response(JSON.stringify({ success: false }), { status: 200 });
+    check("T5 siteverify success=false → 校验失败", (await verifyCaptcha(ctx, "bad", undefined)) === false);
+    check("T5 无 token → 直接失败", (await verifyCaptcha(ctx, "", undefined)) === false);
+    const noSecret = {
+      settings: { get: (k, fallback) => (k === "captcha_type" ? "hcaptcha" : fallback) },
+    };
+    check("T5 无 secret → 直接失败", (await verifyCaptcha(noSecret, "token", undefined)) === false);
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);

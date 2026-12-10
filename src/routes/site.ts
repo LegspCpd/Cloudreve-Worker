@@ -557,6 +557,8 @@ siteRoutes.get('/config/:section', async (c) => {
         captcha_cap_instance_url: s.get('captcha_cap_instance_url', ''),
         captcha_cap_site_key: s.get('captcha_cap_site_key', ''),
         captcha_cap_asset_server: s.get('captcha_cap_asset_server', ''),
+        // hCaptcha（edge 自建）：补丁前端的 hCaptcha 组件据此加载控件
+        hcaptcha_site_key: s.get('captcha_hcaptcha_site_key', ''),
         app_promotion: s.getBool('show_app_promotion', false),
         // 增值服务（edge 自建 Pro 功能）：商店导航显隐与货币展示
         shop_nav_enabled: s.getBool('shop_nav_enabled', false),
@@ -650,6 +652,7 @@ siteRoutes.get('/captcha', async (c) => {
  *   - turnstile → Cloudflare Turnstile siteverify（token 在 ticket 字段）；
  *   - recaptcha → reCAPTCHA v2 siteverify（token 在 captcha 字段）；
  *   - cap       → Cap 2.0 `/{siteKey}/siteverify`（token 在 ticket 字段）；
+ *   - hcaptcha  → hCaptcha `https://api.hcaptcha.com/siteverify`（ticket）；
  *   - normal / tcaptcha / 空 → 内置 SVG 验证码（ticket ↔ KV 答案）。
  */
 export async function verifyCaptcha(
@@ -709,6 +712,18 @@ async function verifyCaptchaInner(
     const json = (await formPost(
       'https://www.recaptcha.net/recaptcha/api/siteverify',
       new URLSearchParams({ secret, response: value }).toString(),
+    )) as { success?: boolean } | null;
+    return json?.success === true;
+  }
+
+  // hCaptcha：与 Turnstile 同形态（ticket 里是 widget token），
+  // siteverify 是 form POST；secret 不出现在站点配置里，只在服务端使用。
+  if (type === 'hcaptcha') {
+    const secret = ctx.settings.get('captcha_hcaptcha_secret_key', '');
+    if (!secret || !ticket) return false;
+    const json = (await formPost(
+      'https://api.hcaptcha.com/siteverify',
+      new URLSearchParams({ secret, response: ticket }).toString(),
     )) as { success?: boolean } | null;
     return json?.success === true;
   }
