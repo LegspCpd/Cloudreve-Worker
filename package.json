@@ -67,6 +67,7 @@
     "test:account-reuse": "node test/account-reuse-contract.mjs",
     "test:entity-files": "node test/entity-files-contract.mjs",
     "test:transfer-shared": "node test/transfer-shared-entity-contract.mjs",
+    "test:delete-errors": "node test/delete-errors-contract.mjs",
     "test:auth-epoch": "node scripts/test-auth-epoch.mjs",
     "test:security-parity": "node scripts/test-security-parity.mjs",
     "test:cache-fence": "node scripts/test-cache-fence.mjs",
