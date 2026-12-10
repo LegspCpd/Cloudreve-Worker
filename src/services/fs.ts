@@ -1724,10 +1724,38 @@ export class FileSystemService {
     const oldDriver = this.ctx.driverFor(oldPolicy);
     const newDriver = this.ctx.driverFor(newPolicy);
 
-    const content = await oldDriver.get(entity.source, null);
+    // ⚠️ 实体可能被**多个文件共享**（复制/转存只加 file_entities 引用，不复制
+    // 物理对象）。原地搬移会出事：updateSource 改的是共享实体的 source，而
+    // storage_policy_files 只改了当前这一个文件；随后 oldDriver.delete 又把旧
+    // 对象删了 —— 于是其它引用者的「策略列」仍指向旧策略、对象却已在新区且旧
+    // 位置被删，它们下载时必然 404。
+    //
+    // 所以共享实体必须**脱钩成独立实体**：复制一行实体归当前文件独占，再搬。
+    const sharedWithOthers = Number(entity.reference_count) > 1;
+    let workingEntity = entity;
+    if (sharedWithOthers && file.primary_entity === entity.id) {
+      const split = await this.ctx.entities.create({
+        type: entity.type,
+        // 新实体先指向旧对象；搬移成功后 updateSource 会改成新键。
+        source: entity.source,
+        size: Number(entity.size),
+        policyId: entity.storage_policy_entities,
+        createdBy: uid,
+        encMeta: entity.enc_meta ?? null,
+      });
+      // 当前文件改成独占新实体，并从共享实体上摘掉引用。
+      await this.ctx.entities.unlinkFile(file.id, entity.id);
+      await this.ctx.entities.linkFile(file.id, split.id);
+      await this.ctx.files.updatePrimaryEntity(file.id, split.id);
+      // 引用数 1 → 0 才有资格删旧对象；这里不动它，交给 release 流程。
+      await this.ctx.entities.release([entity.id]);
+      workingEntity = split;
+    }
+
+    const content = await oldDriver.get(workingEntity.source, null);
     if (!content) {
       // 旧对象读不到（已丢失/驱动不支持）：仍把归属切到新策略，避免卡死
-      await this.ctx.entities.updateSource(entity.id, entity.source, newPolicy.id);
+      await this.ctx.entities.updateSource(workingEntity.id, workingEntity.source, newPolicy.id);
       await this.ctx.files.updateStoragePolicy(file.id, newPolicy.id);
       return;
     }
@@ -1745,7 +1773,7 @@ export class FileSystemService {
     // 躺着明文」或「不开加密的策略里躺着解不开的密文」。客户端加密用的
     // AES-CTR 是流加密、密文与明文等长，所以可以在传输过程中直接转流，
     // size 不变。
-    const sourceEncrypted = Boolean(entity.enc_meta);
+    const sourceEncrypted = Boolean(workingEntity.enc_meta);
     const targetRelay =
       newPolicy.settings?.relay === true ||
       newPolicy.type === PolicyType.Upyun ||
@@ -1759,7 +1787,7 @@ export class FileSystemService {
     if (sourceEncrypted && !targetEncrypted) {
       // 密文 → 明文策略：边搬边解密，清掉 enc_meta，否则下载端会拿不存在的
       // 元数据当密文解（或干脆没密钥）。
-      const meta = JSON.parse(entity.enc_meta!) as EncryptMetadata;
+      const meta = JSON.parse(workingEntity.enc_meta!) as EncryptMetadata;
       if (!meta || typeof meta !== 'object') {
         throw new AppError(CodeEncryptError, 'Corrupted encryption metadata');
       }
@@ -1791,12 +1819,12 @@ export class FileSystemService {
     );
 
     // 先在新后端落盘成功，再切实体指针与文件归属，最后删旧的
-    await this.ctx.entities.updateSource(entity.id, savePath, newPolicy.id, nextEncMeta);
+    await this.ctx.entities.updateSource(workingEntity.id, savePath, newPolicy.id, nextEncMeta);
     await this.ctx.files.updateStoragePolicy(file.id, newPolicy.id);
     if (nextEncrypted !== sourceEncrypted) {
       await this.ctx.files.setEncrypted(file.id, nextEncrypted);
     }
-    await oldDriver.delete([entity.source]).catch(() => {});
+    await oldDriver.delete([workingEntity.source]).catch(() => {});
 
     logAudit(this.ctx, 'file_transfer', uid, {
       name: file.name,
