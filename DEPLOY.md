@@ -79,6 +79,9 @@ Workers & Pages → Create → 选你 fork 的仓库，只填两格：
 | `AUDIT_DB` / `METADATA_DB` | 否 | 可选：把审计日志 / 文件元数据单独写一个库（拆列表热路径）。不占备库槽位，普通部署不用配 |
 | `DB_FAILOVER` | 否 | 填 `1` 打开主库故障切换，降级窗口内读写切到第一个备库 |
 | `DB_SYNC_SKIP` | 否 | 全量同步时要跳过的表，逗号分隔。一般不用配 |
+| `ENCRYPTION_MASTER_KEY` | 否 | 文件密钥信封的独立主密钥。不配时用站点 `secret_key` 派生；配了就不要随意更换（`ENCRYPTION_MASTER_KEY_PREVIOUS` 用于过渡） |
+| `BACKUP_ENCRYPTION_KEY` | **备份必填** | 备份快照独立加密密钥，不配就不生成备份（拒绝把 settings 里的密钥/密码明文写进 R2） |
+| `KV_PURGE_AFTER_DEPLOY` | 否 | `scripts/deploy.mjs` 默认在**部署成功后**清缓存；设 `0` 则完全跳过。绝不在部署前清（部署失败会留下空缓存 + 旧代码） |
 
 `KV_COUNT` 那个坑再说一遍：填在「设置 → 变量和机密」是运行时变量，而绑定数量构建时就得定下来，构建读不到它，结果静默变回 1，站点还不报错。正确位置是 Workers Builds 的环境变量，或者仓库根目录放个 `KV_COUNT` 文件。
 
@@ -245,6 +248,8 @@ MT管理器、Alist / OpenList、rclone、Cyberduck 都验证过，账号密码�
 
 网页端上传由浏览器加密，WebDAV 上传由服务端加密，两条都会落成密文。服务端自己生成的写入——压缩到网盘、离线下载落盘、从节点存储——目前不加密。
 
+**两种格式**：存量 `aes-256-ctr`（上游前端生成）是**只读兼容**，密文被篡改无法检测；新格式 `aes-256-gcm-chunked`（设置 `encryption_aead_v2=1`，默认开）把每 64KiB 一块用 AES-GCM 加密，块序号与文件 ID 进认证数据，Range 只解密覆盖的块，篡改立即报错。官方前端目前仍按旧格式上传，所以新格式主要用于服务端生成的加密元数据，旧文件不会被自动改写。
+
 ### 视频封面和媒体信息
 
 文件上传完，后端读它的头和尾，把时长、分辨率、ID3 标签、EXIF 写进 `metadata`；文件信息面板、音频内嵌封面都靠这份数据。纯 JS 解析，不用装 ffmpeg。
@@ -342,3 +347,12 @@ Workers Builds 会在仓库有新提交时自动重新部署。你是 fork 的�
 - `/api/v4/site/ping` —— 通不通
 - `/api/v4/site/db-status` —— 数据库和分域状态
 - `/api/v4/site/kv-status` —— KV 绑定状态
+
+
+## 备份的真实范围
+
+每日快照写到 R2 的 `backups/<日期>/snapshot.cbe1`，用 `BACKUP_ENCRYPTION_KEY` 做应用层 AES-GCM 加密（没配就不备份）。只包含 settings / groups / storage_policies / users / passkeys / oauth_* / nodes / site_state 等账号与配置表，**不含** files / entities / file_entities / audit_logs / rate_limits：文件索引可通过重新扫描存储恢复，审计日志与限速计数是易失数据。每张表最多 20000 行，超限会在快照与日志里明确标 `truncated`。这不是完整的数据库备份，不要拿它做全量灾备。恢复前先用独立脚本验证快照可解密，再导入空库演练。
+
+## 支付履行失败怎么处理
+
+订单状态：`pending → paid → fulfilling → fulfilled / fulfillment_failed`。回调确认收款后领取履行权（幂等键 = 网关交易号），失败进入可重试状态；每 2 分钟的定时任务自动重试（最多 8 次）。管理端「已付未履行」查询与手动重试入口在 `/api/v4/payment/admin/order/unfulfilled`、`POST /api/v4/payment/admin/order/:id/retry`。WAL 只记录问题，恢复靠这条重试链路。

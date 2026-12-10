@@ -36,6 +36,8 @@ import m0017 from '../../migrations/0017_entity_encryption.sql';
 import m0018 from '../../migrations/0018_key_values.sql';
 import m0019 from '../../migrations/0019_direct_link_slug.sql';
 import m0021 from '../../migrations/0021_remove_default_policy.sql';
+import m0022 from '../../migrations/0022_payment_fulfillment.sql';
+import m0023 from '../../migrations/0023_migration_ledger.sql';
 import { withRetry } from './index';
 import { randomString } from '../lib/crypto';
 import { splitStatements } from '../lib/sql-split.mjs';
@@ -47,7 +49,7 @@ import { resolveDb, type DbHandle } from './shard';
 // 都必须 bump 这里的版本号。ensureSettings 只在「flag 不存在」时跑一次，
 // 不 bump 的话老部署永远补不上新增的设置行 —— 管理端读 values.xxx 得到
 // undefined 就会在渲染阶段崩（v20 → v21 就是因为 siteURL 缺失导致整页白屏）。
-export const BOOTSTRAP_FLAG = 'bootstrap:done:v24';
+export const BOOTSTRAP_FLAG = 'bootstrap:done:v25';
 
 const MIGRATIONS: ReadonlyArray<readonly [name: string, sqlText: string]> = [
   ['0001_init.sql', m0001],
@@ -83,6 +85,9 @@ const MIGRATIONS: ReadonlyArray<readonly [name: string, sqlText: string]> = [
   // 0021：清掉旧版播种的 R2 Default，解绑组/节点/用户偏好。逐条判断文件引用，
   // 有文件/实体挂着的那条跳过，其他同名策略照删（0020 是全局闸，已废弃）。
   ['0021_remove_default_policy.sql', m0021],
+  // 0022：支付履行状态机（fulfilling / fulfillment_failed + 幂等键）
+  ['0022_payment_fulfillment.sql', m0022],
+  ['0023_migration_ledger.sql', m0023],
 ];
 
 /** KV 标记：值是最后一个已应用的迁移文件名 + 补丁版本，两者都没变就跳过。 */
@@ -143,6 +148,14 @@ async function applyMigrations(env: Env, db: DbHandle): Promise<void> {
     } catch (err) {
       if (!isBenignError(err)) {
         throw new Error(`migration ${name} failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    // 账本留痕：失败/幂等跳过的语句也会记录（表由 0023 创建，执行到此处已存在）
+    try {
+      await sql`INSERT INTO schema_migrations (name) VALUES (${name}) ON CONFLICT DO NOTHING`;
+    } catch (err) {
+      if (!isBenignError(err)) {
+        throw new Error(`migration ledger for ${name} failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
   }

@@ -54,7 +54,7 @@ check(
   '补丁版本进 KV 标记（否则存量库永远不会跑补丁）',
   /const marker = `\$\{last\}#\$\{PATCH_VERSION\}`/.test(provision),
 );
-check('自举版本号已提升（v24）', provision.includes("bootstrap:done:v24"));
+check('自举版本号已提升（>= v24）', /bootstrap:done:v(2[4-9]|[3-9]\d)/.test(provision));
 
 // ---------------------------------------------------------------------------
 // T4-T5 自定义导航按用户组过滤

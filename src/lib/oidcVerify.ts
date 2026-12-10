@@ -11,6 +11,7 @@
  * （Google / Entra ID / Keycloak / Okta 默认 RS256）。ES256 等 EC 算法
  * 明确报错，避免悄悄降级成「没验签」。
  */
+import { oidcFetchJson } from './oidcHttp';
 import type { Env } from '../env';
 import { kvFor } from './kvRouter';
 
@@ -64,9 +65,10 @@ function hashOf(alg: string): string {
   return 'SHA-256';
 }
 
-async function loadJwks(env: Env, jwksUri: string): Promise<Jwk[]> {
+async function loadJwks(env: Env, jwksUri: string, forceRefresh = false): Promise<Jwk[]> {
   const key = await cacheKeyOf(jwksUri);
   const kv = kvFor(env, 'cred');
+  if (forceRefresh) await kv.delete(key).catch(() => undefined);
   const cached = await kv.get(key);
   if (cached) {
     try {
@@ -78,9 +80,12 @@ async function loadJwks(env: Env, jwksUri: string): Promise<Jwk[]> {
   }
   // jwks_uri 来自管理员配置的 IdP（可能是企业内网），不走面向用户 URL 的
   // safeFetch —— 那会把内网 IdP 一并挡掉。
-  const res = await fetch(jwksUri, { headers: { Accept: 'application/json' } });
-  if (!res.ok) throw new Error(`Failed to load OIDC JWKS (${res.status})`);
-  const doc = (await res.json()) as { keys?: Jwk[] };
+  let doc: { keys?: Jwk[] };
+  try {
+    doc = await oidcFetchJson<{ keys?: Jwk[] }>(jwksUri, { headers: { Accept: 'application/json' } });
+  } catch (e) {
+    throw new Error(`Failed to load OIDC JWKS: ${e instanceof Error ? e.message : e}`);
+  }
   const keys = Array.isArray(doc.keys) ? doc.keys : [];
   await kv.put(key, JSON.stringify(keys), { expirationTtl: JWKS_TTL });
   return keys;
@@ -102,11 +107,17 @@ export async function verifyIdToken(args: VerifyIdTokenArgs): Promise<Record<str
     throw new Error('OIDC discovery document has no jwks_uri; cannot verify id_token');
   }
 
-  const keys = args.jwks ?? (await loadJwks(args.env, args.jwksUri));
+  let keys = args.jwks ?? (await loadJwks(args.env, args.jwksUri));
   const kid = typeof header.kid === 'string' ? header.kid : undefined;
-  const candidates = keys.filter(
+  const pick = (list: Jwk[]) => list.filter(
     (k) => k.kty === 'RSA' && (!kid || k.kid === kid) && (!k.use || k.use === 'sig'),
   );
+  let candidates = pick(keys);
+  if (!candidates.length && !args.jwks) {
+    // kid 未命中通常是 IdP 正在轮换密钥：受控刷新一次，避免大面积登录失败
+    keys = await loadJwks(args.env, args.jwksUri, true);
+    candidates = pick(keys);
+  }
   if (!candidates.length) throw new Error('No matching signing key in OIDC JWKS');
 
   const signed = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);

@@ -252,28 +252,6 @@ console.log('▶ 2/6 checking R2 (optional, unbound by default)…');
 console.log('▶ 3/6 preparing frontend (frontend/ - falls back to a source build if missing)…');
 runOrDie(process.execPath, [path.join(ROOT, 'scripts', 'fetch-frontend.mjs')], '准备官方前端');
 
-/**
- * 清空 KV 缓存，让新版本从零开始（需求：「每一次构建的时候，清空所有 kv
- * 数据库，然后再把要缓存的东西重新填进去」）。
- *
- * 放在「KV 已就绪」之后、「发布」之前：此时 wrangler.toml 里的 namespace id
- * 都是真实的，脚本才能定位到正确的 namespace。
- *
- * **失败不阻断部署**：清缓存失败最多是「这次没清干净」，而阻断部署是
- * 「站点没更新」—— 后者严重得多。所以这里只警告，不加 runOrDie。
- * 想让它硬失败就加 `--strict`（见该脚本）。
- *
- * 回填不在这一步做：构建脚本没有 Worker 的 env 绑定（拿不到库连接），
- * 让 Worker 部署后自己重建（第一次请求 + 每小时 cron）才是唯一真相源。
- */
-{
-  const r = run(process.execPath, [path.join(ROOT, 'scripts', 'kv-purge-refill.mjs')]);
-  console.log(r.all.trimEnd());
-  if (r.code !== 0) {
-    console.log('  (cache purge failure does not block the deploy - at worst one stale round)');
-  }
-}
-
 console.log('▶ 4/6 publishing Worker…');
 {
   const args = ['deploy'];
@@ -313,6 +291,21 @@ console.log('▶ 4/6 publishing Worker…');
     if (secrets.length > 1) {
       console.log(`  configured ${secrets.length - 1} backup database(s).`);
     }
+  }
+}
+
+/**
+ * KV 缓存清理：必须在**新 Worker 发布成功之后**执行。
+ * 旧版在部署前清缓存，一旦 deploy 失败就是「生产缓存已清空 + 代码还是旧的」
+ * ——最糟的中间态。现在发布成功才清，清失败也只是多一轮陈旧缓存。
+ * 想彻底避免这个窗口请使用版本化缓存键（当前缓存键带内容 hash，正常升级
+ * 不会复用旧值；这里是补救性清理，不是正确性依赖）。
+ */
+if (process.env.KV_PURGE_AFTER_DEPLOY !== '0') {
+  const r = run(process.execPath, [path.join(ROOT, 'scripts', 'kv-purge-refill.mjs')]);
+  console.log(r.all.trimEnd());
+  if (r.code !== 0) {
+    console.log('  (cache purge failed after deploy - at worst one stale round)');
   }
 }
 

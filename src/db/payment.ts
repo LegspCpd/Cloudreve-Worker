@@ -24,6 +24,9 @@ function normalizeOrder(r: Record<string, unknown>): OrderRow {
     paid_at: toDate(r.paid_at),
     fulfilled_at: toDate(r.fulfilled_at),
     error: (r.error as string) ?? null,
+    fulfillment_key: (r.fulfillment_key as string) ?? null,
+    fulfill_attempts: toNum(r.fulfill_attempts),
+    next_retry_at: toDate(r.next_retry_at),
   };
 }
 
@@ -124,18 +127,75 @@ export class OrderRepo {
     return rows[0] ? normalizeOrder(rows[0]) : null;
   }
 
-  async markFulfilled(id: number): Promise<void> {
+  /**
+   * 原子领取履行权：pending → paid → fulfilling。
+   * `key` 是幂等键（网关交易号）；同一笔订单/交易只有一个执行者能拿到权。
+   * 失败态允许重新领取，配合 fulfill_attempts 做有界重试。
+   */
+  async claimFulfillment(orderNo: string, key: string): Promise<OrderRow | null> {
+    const rows = (await this.sql`
+      UPDATE orders
+      SET status = 'fulfilling', fulfillment_key = ${key},
+          fulfill_attempts = fulfill_attempts + 1,
+          next_retry_at = NULL, updated_at = now()
+      WHERE order_no = ${orderNo} AND deleted_at IS NULL
+        AND status IN ('paid', 'fulfillment_failed')
+        AND (fulfillment_key IS NULL OR fulfillment_key <> ${key} OR status = 'fulfillment_failed')
+      RETURNING *
+    `) as Record<string, unknown>[];
+    return rows[0] ? normalizeOrder(rows[0]) : null;
+  }
+
+  /** 履行成功。必须仍持有幂等键，避免旧执行者把重试结果覆盖掉。 */
+  async markFulfilled(id: number, key: string): Promise<void> {
     await this.sql`
-      UPDATE orders SET status = 'fulfilled', fulfilled_at = now(), updated_at = now()
-      WHERE id = ${id}
+      UPDATE orders SET status = 'fulfilled', fulfilled_at = now(), error = NULL,
+          next_retry_at = NULL, updated_at = now()
+      WHERE id = ${id} AND status = 'fulfilling' AND fulfillment_key = ${key}
     `;
   }
 
+  /** 履行失败：保留 paid 已确认的事实，进入可重试的失败态。 */
   async markFailed(id: number, error: string): Promise<void> {
     await this.sql`
-      UPDATE orders SET status = 'failed', error = ${String(error ?? '').slice(0, 500)}, updated_at = now()
-      WHERE id = ${id} AND status = 'pending'
+      UPDATE orders SET status = 'fulfillment_failed',
+          error = ${String(error ?? '').slice(0, 500)},
+          next_retry_at = now() + interval '5 minutes', updated_at = now()
+      WHERE id = ${id} AND status IN ('paid', 'fulfilling')
     `;
+  }
+
+  /** 到期可重试的订单（含曾在 paid 卡住、尚无幂等键的老订单）。 */
+  async listDueRetries(limit: number): Promise<OrderRow[]> {
+    const rows = (await this.sql`
+      SELECT * FROM orders
+       WHERE deleted_at IS NULL AND status = 'fulfillment_failed'
+         AND (next_retry_at IS NULL OR next_retry_at <= now())
+         AND fulfill_attempts < 8
+       ORDER BY id ASC LIMIT ${limit}
+    `) as Record<string, unknown>[];
+    return rows.map(normalizeOrder);
+  }
+
+  /** 管理员手动重试：重置为 paid（保留幂等键由 claim 覆盖）。 */
+  async resetForRetry(id: number): Promise<boolean> {
+    const rows = (await this.sql`
+      UPDATE orders SET status = 'paid', next_retry_at = now(), updated_at = now()
+       WHERE id = ${id} AND status = 'fulfillment_failed' AND deleted_at IS NULL
+      RETURNING id
+    `) as Array<{ id: number }>;
+    return rows.length > 0;
+  }
+
+  /** 管理端「已付未履行」查询。 */
+  async listUnfulfilled(limit: number): Promise<OrderRow[]> {
+    const rows = (await this.sql`
+      SELECT * FROM orders
+       WHERE deleted_at IS NULL
+         AND status IN ('paid', 'fulfilling', 'fulfillment_failed')
+       ORDER BY id ASC LIMIT ${limit}
+    `) as Record<string, unknown>[];
+    return rows.map(normalizeOrder);
   }
 }
 

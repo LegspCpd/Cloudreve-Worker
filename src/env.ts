@@ -91,6 +91,8 @@ export interface Env {
    * 不配则只认当前主密钥。
    */
   ENCRYPTION_MASTER_KEY_PREVIOUS?: string;
+  /** 备份快照独立加密密钥。不配就不备份（拒绝明文 settings 落 R2）。 */
+  BACKUP_ENCRYPTION_KEY?: string;
   /** 填 1 才允许把域名型远程下载 URL 分派给从节点（有 DNS rebinding 风险）。 */
   REMOTE_DOWNLOAD_ALLOW_SLAVE_DOMAIN?: string;
   ENVIRONMENT?: string;

@@ -46,9 +46,10 @@ on:
   pull_request:
   workflow_dispatch:
 
-# 发布前端预构建包要往 Release 里写资产
+# 安全修复：PR 事件跑的是 PR 提供的代码，统一只读；
+# 需要写 Release 的 frontend job 在 job 级单独提权，且仅 push/dispatch 生效。
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -64,6 +65,8 @@ jobs:
   # 这解决了两条流水线并行时「测试抢在包之前跑」的竞态。
   # ---------------------------------------------------------------------------
   frontend:
+    permissions:
+      contents: write # 仅 push/dispatch 执行；PR 时该 job 被跳过
     name: Ensure frontend bundle
     # PR 不在这里构建：fork 来的 PR 没有写权限，同仓 PR 往 Release 发资产也
     # 不如等合并后一次发干净。PR 里下不到包就走源码构建，只是慢一点。
@@ -87,18 +90,20 @@ jobs:
       # 不缓存 frontend：Release 下载 30 秒，换来「每次都是同一份产物」。
       FRONTEND_VARIANT: cloudflare
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24.24.0'
           cache: npm
 
       - name: 安装依赖
-        run: npm install
+        run: npm ci
 
       - name: 类型检查
         run: npm run typecheck
+      - name: 迁移文件 / 注册清单 / 自举标记一致性
+        run: npm run test:migrations
 
       # 数量来源优先级：仓库 Variables 的 KV_COUNT > 仓库里的 KV_COUNT 文件 > 默认 1。
       # 注意：这里**不能**写成 `vars.KV_COUNT || '1'` —— 那样在未配置 Variables 时
@@ -218,9 +223,9 @@ jobs:
       # 留空即不设置，让 setup-kv.mjs 去读仓库里的 KV_COUNT 文件。
       KV_COUNT: ${{ vars.KV_COUNT }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24.24.0'
           cache: npm
@@ -230,13 +235,13 @@ jobs:
       # 所以命中即可直接复用，省掉 Release 包下载或整段源码构建。
       # build 与 deploy 两个 job 共用同一键，后者复用前者刚存好的。
       - name: 缓存前端产物
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: frontend
           key: frontend-${{ hashFiles('scripts/fetch-frontend.mjs', 'frontend-patches/**') }}-${{ env.OPEN_VIP == '1' && 'b' || 'a' }}
 
       - name: 安装依赖
-        run: npm install
+        run: npm ci
 
       - name: 检查是否已配置部署凭据
         id: creds
@@ -271,21 +276,21 @@ jobs:
       # Frontend variant selector. Read from secrets or vars.
       OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24.24.0'
           cache: npm
 
       - name: 缓存前端产物
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: frontend
           key: frontend-${{ hashFiles('scripts/fetch-frontend.mjs', 'frontend-patches/**') }}-${{ env.OPEN_VIP == '1' && 'b' || 'a' }}
 
       - name: 安装依赖
-        run: npm install
+        run: npm ci
 
       - name: 完整构建（前端 + Node 云函数）
         run: node scripts/build-edgeone.mjs
@@ -301,7 +306,7 @@ jobs:
           node -e "const c=require('./edgeone-publish/edgeone.json'); if(!c.rewrites||!c.schedules||!c.cloudFunctions) throw new Error('edgeone.json 缺平台配置'); console.log('平台配置 OK:', Object.keys(c).join(','))"
 
       - name: 上传部署产物
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: edgeone-publish
           path: edgeone-publish/
@@ -348,14 +353,14 @@ jobs:
 
       - name: 下载构建产物
         if: steps.creds.outputs.ok == 'true'
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: edgeone-publish
           path: edgeone-publish
 
       - name: 安装依赖
         if: steps.creds.outputs.ok == 'true'
-        run: npm install
+        run: npm ci
 
       - name: 部署到 EdgeOne Makers
         if: steps.creds.outputs.ok == 'true'

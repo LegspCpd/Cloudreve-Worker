@@ -15,18 +15,16 @@
  *      → 取 userinfo → 按 (issuer, sub) 查找绑定 → 命中则登录；
  *      未命中且允许自动注册则建号并绑定；否则报 CodeOpenIDNotLinked
  *
- * 安全边界（**如实说明，不要按标准 OIDC RP 的期望来读**）：
+ * 安全边界：
  *   - state / code_verifier 存 KV，用一次即删；PKCE 走 S256；
- *   - id_token **不验签**，也不校验 iss / aud / exp。信任基础是「id_token 由
- *     token 端点通过 HTTPS 直接返回」，而不是 JWT 自身的签名链。所以**不要把
- *     userinfo_endpoint 指向不可信的第三方**；
- *   - userinfo 是唯一的身份数据源（sub / email），id_token 只用来比 nonce；
- *   - nonce 只在 id_token 带了这个字段时才校验（部分 IdP 在 code flow 里不返）。
- *
- * 要做成「不依赖 TLS 的严格 RP」，得引入 JWKS 拉取 + RS256 验签 + iss/aud/exp
- * 校验，那是另一档工作量，当前未做。
+ *   - id_token 由 src/lib/oidcVerify.ts 用 JWKS 验签，并校验 iss / aud / exp /
+ *     iat / nonce（允许管理员显式关闭验签仅用于本地开发，生产不要开）；
+ *   - 发现文档的 issuer 必须与配置值精确一致；端点仅允许 https，敏感请求
+ *     （token / userinfo）不跟随重定向，响应有 10s 超时与 256KiB 上限；
+ *   - userinfo 提供 sub / email，id_token 的 sub 必须与之匹配。
  */
 import { getSql } from '../db';
+import { oidcFetchJson } from '../lib/oidcHttp';
 import { AppError, CodeOpenIDNotLinked, CodeParamErr, CodeUserBaned } from '../lib/errors';
 import { randomString, timingSafeEqual } from '../lib/crypto';
 import { verifyIdToken } from '../lib/oidcVerify';
@@ -154,15 +152,20 @@ export async function handleCallback(
   });
   if (cfg.clientSecret) tokenBody.set('client_secret', cfg.clientSecret);
 
-  const tokenRes = await fetch(discovery.token_endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-    body: tokenBody.toString(),
-  });
-  if (!tokenRes.ok) {
-    throw new AppError(CodeParamErr, `OIDC token exchange failed (${tokenRes.status})`);
+  let tokenJson: { access_token?: string; id_token?: string };
+  try {
+    tokenJson = await oidcFetchJson<{ access_token?: string; id_token?: string }>(
+      discovery.token_endpoint,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+        body: tokenBody.toString(),
+      },
+      { sensitive: true },
+    );
+  } catch (e) {
+    throw new AppError(CodeParamErr, `OIDC token exchange failed: ${e instanceof Error ? e.message : e}`);
   }
-  const tokenJson = (await tokenRes.json()) as { access_token?: string; id_token?: string };
   const accessToken = tokenJson.access_token;
   if (!accessToken) throw new AppError(CodeParamErr, 'OIDC token response missing access_token');
 
@@ -344,11 +347,31 @@ async function loadDiscovery(ctx: AppContext, issuer: string): Promise<OidcDisco
     }
   }
 
-  const res = await fetch(wellKnown, { headers: { Accept: 'application/json' } });
-  if (!res.ok) throw new AppError(CodeParamErr, `Failed to load OIDC discovery (${res.status})`);
-  const doc = (await res.json()) as OidcDiscovery;
+  let doc: OidcDiscovery;
+  try {
+    doc = await oidcFetchJson<OidcDiscovery>(wellKnown, { headers: { Accept: 'application/json' } });
+  } catch (e) {
+    throw new AppError(CodeParamErr, `Failed to load OIDC discovery: ${e instanceof Error ? e.message : e}`);
+  }
+  // issuer 精确匹配是信任锚：否则一个可控的发现文档就能把登录引到任意 IdP
+  const normalize = (v: string) => v.trim().replace(/\/+$/, '');
+  if (!doc.issuer || normalize(doc.issuer) !== normalize(issuer)) {
+    throw new AppError(CodeParamErr, 'OIDC discovery issuer mismatch');
+  }
   if (!doc.authorization_endpoint || !doc.token_endpoint) {
     throw new AppError(CodeParamErr, 'OIDC discovery document is incomplete');
+  }
+  // 端点必须与 issuer 同源；确需跨源（某些 IdP 把端点放在 cdn）由管理员显式放开
+  const allowCross = ctx.settings.getBool('oidc_allow_cross_origin_endpoints', false);
+  if (!allowCross) {
+    const origin = new URL(normalize(issuer)).origin;
+    for (const field of ['authorization_endpoint', 'token_endpoint', 'userinfo_endpoint', 'jwks_uri'] as const) {
+      const raw = doc[field];
+      if (!raw) continue;
+      if (new URL(raw).origin !== origin) {
+        throw new AppError(CodeParamErr, `OIDC ${field} is not on the issuer origin`);
+      }
+    }
   }
   await kvFor(ctx.env, 'cred').put(cacheKey, JSON.stringify(doc), { expirationTtl: DISCOVERY_CACHE_TTL });
   return doc;
@@ -360,10 +383,13 @@ async function loadUserinfo(
   accessToken: string,
 ): Promise<Record<string, unknown>> {
   if (discovery.userinfo_endpoint) {
-    const res = await fetch(discovery.userinfo_endpoint, {
-      headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
-    });
-    if (res.ok) return (await res.json()) as Record<string, unknown>;
+    try {
+      return await oidcFetchJson<Record<string, unknown>>(discovery.userinfo_endpoint, {
+        headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+      }, { sensitive: true });
+    } catch {
+      /* 下面统一报错，不暴露 token */
+    }
   }
   // 没有 userinfo_endpoint，或调用失败：退回解析 id_token 里的 claims
   throw new AppError(CodeParamErr, 'Failed to fetch OIDC userinfo');
@@ -452,7 +478,7 @@ async function sha256Hex(input: string): Promise<string> {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-/** 解出 JWT 的 payload（不验签——id_token 的签名信任建立在 TLS + 直接来自 token 端点）。 */
+/** 解出 JWT 的 payload（仅用于与 userinfo 比对 sub / nonce；验签在 oidcVerify.ts 已完成）。 */
 function decodeJwtPayload(jwt: string): Record<string, unknown> | null {
   const parts = jwt.split('.');
   if (parts.length < 2) return null;

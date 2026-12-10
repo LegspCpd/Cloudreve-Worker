@@ -93,8 +93,8 @@ export async function wrapEncryptMetadata(
     { name: 'AES-GCM', iv: wrapIv }, masterKey, base64ToBytes(meta.key_plain_text),
   );
   return {
-    algorithm: meta.algorithm,
-    iv: meta.iv,
+    ...meta,
+    key_plain_text: undefined,
     key_wrapped: bytesToBase64(new Uint8Array(wrapped)),
     wrap_iv: bytesToBase64(wrapIv),
     wrap_version: 1,
@@ -290,4 +290,38 @@ export async function decryptFull(
     buf,
   );
   return new Uint8Array(plain);
+}
+
+// ---------------------------------------------------------------------------
+// 统一密钥解析（v1 CTR / v2 分块 AEAD）
+// ---------------------------------------------------------------------------
+
+import { EncryptionCipher as _EncryptionCipher } from '../db/types';
+import { importAeadKey, randomAeadMetadata } from './encAead';
+
+/** 当前策略下新建的加密元数据：v2 默认开启（旧文件仍按 v1 只读兼容）。 */
+export function newEncryptMetadata(fileId: string, preferAead = true): EncryptMetadata {
+  return preferAead ? randomAeadMetadata(fileId) : randomEncryptMetadata();
+}
+
+/** 按元数据里的算法导入文件密钥；信封解封与 v1 完全共用。 */
+export async function resolveFileKey(
+  meta: EncryptMetadata,
+  usage: 'encrypt' | 'decrypt',
+  masterKey?: MasterKeyInput,
+): Promise<
+  | { kind: 'ctr'; key: CryptoKey; iv: Uint8Array<ArrayBuffer> }
+  | { kind: 'aead'; key: CryptoKey; meta: EncryptMetadata }
+> {
+  if (meta.algorithm === _EncryptionCipher.Aes256GcmChunked) {
+    const set = resolveMasterKey(masterKey);
+    let effective = meta;
+    if (meta.key_wrapped) {
+      if (!set.primary) throw new Error('Wrapped file key requires the encryption master key');
+      effective = await unwrapEncryptMetadata(meta, set.primary, set.previous);
+    }
+    return { kind: 'aead', key: await importAeadKey(effective, usage), meta: effective };
+  }
+  const { key, iv } = await importCtrKey(meta, usage, masterKey);
+  return { kind: 'ctr', key, iv };
 }

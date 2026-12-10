@@ -217,6 +217,9 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   // TOTP 验证码（请求体或查询串里的 two_fa_code）。
   // 默认关：官方前端这几个表单没有验证码输入框，开了会让操作直接失败。
   reauth_2fa: '0',
+  // v2 分块 AEAD（带完整性）默认用于服务端生成的加密元数据；官方前端上传
+  // 仍走 v1 CTR（只读兼容）。设为 0 可退回 v1。
+  encryption_aead_v2: '1',
 
   // --- 前端展示 ---
   explorer_icons: '[]',

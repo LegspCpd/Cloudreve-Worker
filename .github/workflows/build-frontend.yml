@@ -38,9 +38,9 @@ jobs:
     outputs:
       skip: ${{ steps.check.outputs.skip }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24.24.0'
 
@@ -83,15 +83,15 @@ jobs:
       matrix:
         variant: [cloudflare, universal, vanilla]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24.24.0'
 
       # 缓存 yarn 下载，三次构建共享
       - name: 缓存依赖下载
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/yarn
           key: yarn-fe-${{ hashFiles('frontend-patches/dep-pins.json') }}
@@ -134,7 +134,7 @@ jobs:
       # 三个 variant 各自上传成 workflow artifact，等全部成功后再由 publish
       # 统一建 release —— 打包失败时不会留下一个缺包的「最新版」。
       - name: 上传构建产物
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: frontend-${{ matrix.variant }}
           path: ${{ env.ASSET }}
@@ -146,7 +146,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: dist-assets
           merge-multiple: true

@@ -26,6 +26,7 @@ import type { Env } from '../env';
 import { getSql } from '../db';
 import { kvFor } from '../lib/kvRouter';
 import { describeError } from '../lib/errors';
+import { encryptBackup } from '../lib/backupCrypto';
 
 /** 备份的表：配置与账号。顺序无关，但保持稳定便于对比两次快照。 */
 const BACKUP_TABLES = [
@@ -67,6 +68,13 @@ async function gzipJson(value: unknown): Promise<ArrayBuffer> {
  * 每小时 Cron 都会调到这里；只有到了备份时段、且今天还没备份过，才真正执行。
  */
 export async function runDailyBackup(env: Env): Promise<void> {
+  // 没配独立备份密钥就不写快照：宁可跳过，也不能把 settings 里的邮件密码、
+  // 支付密钥、OAuth client secret 以 gzip 明文放进 R2。
+  const backupSecret = env.BACKUP_ENCRYPTION_KEY?.trim();
+  if (!backupSecret) {
+    console.error('backup: skipped - BACKUP_ENCRYPTION_KEY is not configured (refusing plaintext snapshot)');
+    return;
+  }
   if (!env.R2) {
     // 没绑 R2 就没有可写的目标。不是错误 —— R2 本来就是可选绑定。
     return;
@@ -114,21 +122,30 @@ export async function runDailyBackup(env: Env): Promise<void> {
   };
 
   try {
-    const body = await gzipJson(snapshot);
-    const key = `backups/${day}/snapshot.json.gz`;
+    const gzipped = await gzipJson(snapshot);
+    const body = await encryptBackup(gzipped, backupSecret, day);
+    const key = `backups/${day}/snapshot.cbe1`;
     await env.R2.put(key, body, {
-      httpMetadata: { contentType: 'application/gzip' },
+      httpMetadata: { contentType: 'application/octet-stream' },
       customMetadata: {
         takenAt: snapshot.takenAt,
         tables: String(Object.keys(tables).length),
         bytes: String(body.byteLength),
+        format: 'cbe1-aes256gcm',
       },
     });
     console.log(
       `backup: wrote ${key} (${(body.byteLength / 1024).toFixed(1)} KiB, ` +
         `${Object.keys(tables).length} tables, ${Date.now() - startedAt}ms)` +
-        (errors.length ? `, skipped=${errors.join(';')}` : ''),
+        (errors.length ? `, skipped=${errors.join(';')}` : '') + ' (encrypted)',
     );
+    if (errors.length) {
+      console.error('backup: table errors (snapshot incomplete): ' + errors.join('; '));
+    }
+    const truncated = Object.entries(tables).filter(([, v]) => v.truncated).map(([k]) => k);
+    if (truncated.length) {
+      console.error('backup: truncated tables in snapshot: ' + truncated.join(', '));
+    }
     if (flagKv) {
       // 标记失败只是可能重复备份一次，不该让整次备份算失败。
       await flagKv.put(LAST_RUN_KEY, day).catch(() => undefined);

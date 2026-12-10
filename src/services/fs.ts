@@ -26,8 +26,11 @@ import {
   importCtrKey,
   randomEncryptMetadata,
   wrapEncryptMetadata,
+  newEncryptMetadata,
+  resolveFileKey,
 } from '../lib/encCrypto';
 import type { EncryptMetadata } from '../db/types';
+import { encryptAeadStream, decryptAeadStream } from '../lib/encAead';
 
 /** 转移文件时按扩展名推导一个 content-type（实体表不存 mime，旧对象读回时也只能靠文件名推）。 */
 function extToMime(name: string): string {
@@ -1741,16 +1744,21 @@ export class FileSystemService {
         throw new AppError(CodeEncryptError, 'Corrupted encryption metadata');
       }
       const keys = await deriveFileMasterKeys(this.ctx.env, this.ctx.settings.secretKey);
-      const { key, iv } = await importCtrKey(meta, 'decrypt', keys);
-      body = decryptStream(body, key, iv);
+      const resolved = await resolveFileKey(meta, 'decrypt', keys);
+      body = resolved.kind === 'aead'
+        ? decryptAeadStream(body, resolved.key, resolved.meta)
+        : decryptStream(body, resolved.key, resolved.iv);
       nextEncMeta = null;
       nextEncrypted = false;
     } else if (!sourceEncrypted && targetEncrypted) {
       // 明文 → 加密策略：生成每文件新密钥，边搬边加密，落信封化的元数据
-      const meta = randomEncryptMetadata();
+      const entityId = String(file.id ?? 'transfer');
+      const meta = newEncryptMetadata(entityId, this.ctx.settings.getBool('encryption_aead_v2', true));
       const master = await deriveFileMasterKey(this.ctx.env, this.ctx.settings.secretKey);
-      const { key, iv } = await importCtrKey(meta, 'encrypt', master);
-      body = encryptStream(body, key, iv);
+      const resolved = await resolveFileKey(meta, 'encrypt', master);
+      body = resolved.kind === 'aead'
+        ? encryptAeadStream(body, resolved.key, resolved.meta)
+        : encryptStream(body, resolved.key, resolved.iv);
       nextEncMeta = JSON.stringify(await wrapEncryptMetadata(meta, master));
       nextEncrypted = true;
     }

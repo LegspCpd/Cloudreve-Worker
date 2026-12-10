@@ -202,80 +202,91 @@ export class PaymentService {
   }
 
   /**
-   * 易支付异步通知（notify_url，服务端 POST/GET）与同步回跳（return_url）
-   * 共用的验证 + 履行入口。验证失败抛错；验证通过时幂等履行。
-   * 返回是否成功处理（调用方决定响应 "success" 还是重定向）。
+   * 易支付异步通知 / 同步回跳。支付确认与商品履行是两条可恢复的步骤：
+   *   pending → paid（确认收款）→ fulfilling（领取履行权）→ fulfilled
+   *                                  └→ fulfillment_failed（可重试）
+   * 幂等键 = provider:trade_no；重复通知 / 双通道回跳不会重复发货。
    */
   async handleEpayCallback(params: Record<string, string>): Promise<OrderRowPublic | null> {
     const cfg = this.shopConfig();
-    // 用 pid 匹配提供商（一次易支付网关可能配多个站点）
-    const provider = cfg.providers.find((p) => p.pid === params.pid) ??
-      cfg.providers.find((p) => p.type === 'epay');
-    if (!provider) throw new AppError(40019, 'No epay provider configured');
+    // pid 未命中就拒绝：绝不回退到第一个提供商（跨商户订单/串号风险）
+    const pid = params.pid ?? '';
+    const provider = pid ? cfg.providers.find((p) => p.pid === pid) : undefined;
+    if (!provider) throw new AppError(40019, 'Unknown payment provider pid');
 
-    // 验签
-    const expected = epaySign(params, provider.key);
-    const got = params.sign ?? '';
-    if (!got || expected.toLowerCase() !== got.toLowerCase()) {
+    const sign = params.sign ?? '';
+    if (!sign || epaySign(params, provider.key).toLowerCase() !== sign.toLowerCase()) {
       throw new AppError(40019, 'Invalid payment signature');
     }
 
     const orderNo = params.out_trade_no ?? '';
+    const status = params.trade_status ?? '';
+    if (!orderNo || /[^A-Za-z0-9_-]/.test(orderNo) || orderNo.length > 128) {
+      throw Err.param('Invalid out_trade_no');
+    }
+    if (status !== 'TRADE_SUCCESS') return null; // 未支付成功（退款/关闭）不确认
+
+    // 成功通知必需字段：缺一个都不能发货
+    const tradeNo = params.trade_no ?? '';
+    const money = params.money ?? '';
+    if (!tradeNo || tradeNo.length > 128) throw Err.param('Missing trade_no');
+    if (!/^\d{1,10}(\.\d{1,2})?$/.test(money)) throw Err.param('Invalid money format');
+    const paidFen = Math.round(Number(money) * 100);
+    if (!Number.isFinite(paidFen) || paidFen <= 0) throw Err.param('Invalid money amount');
+
     const order = await this.orders.byOrderNo(orderNo);
     if (!order) throw Err.userNotFound();
-
-    // 已履行过的直接返回（return 与 notify 双通道幂等）
-    if (order.status === 'fulfilled' || order.status === 'paid') return orderPublic(order);
-
-    if ((params.trade_status ?? '') !== 'TRADE_SUCCESS') {
-      return orderPublic(order); // 未支付成功（如退款/关闭），保持 pending
+    // 商户必须一致：签名只能证明「这个网关发的」，不能证明属于这笔订单
+    if (order.provider !== provider.id) {
+      logAudit(this.ctx, 'payment_fulfill_failed', order.user_id, {
+        order_no: orderNo,
+        error: `provider mismatch: order ${order.provider}, callback ${provider.id}`,
+      });
+      throw new AppError(40019, 'Payment provider does not match order');
+    }
+    if (paidFen !== Number(order.amount)) {
+      logAudit(this.ctx, 'payment_fulfill_failed', order.user_id, {
+        order_no: orderNo,
+        error: `amount mismatch: order ${order.amount} fen, paid ${money} yuan`,
+      });
+      throw new AppError(40019, `Paid amount mismatch: order ${order.amount} fen, callback ${money} yuan`);
     }
 
-    // 实付金额必须与订单金额一致。签名虽然覆盖了 money，但这里防的是
-    // 「网关侧改价 / 订单与回调串号」这类不一致 —— 钱对不上就不该发货。
-    if (params.money !== undefined && params.money !== '') {
-      const paidFen = Math.round(Number(params.money) * 100);
-      if (!Number.isFinite(paidFen) || paidFen !== Number(order.amount)) {
-        logAudit(this.ctx, 'payment_fulfill_failed', order.user_id, {
-          order_no: order.order_no,
-          error: `amount mismatch: order ${order.amount} fen, paid ${params.money} yuan`,
-        });
-        throw new AppError(
-          40019,
-          `Paid amount mismatch: order ${order.amount} fen, callback ${params.money} yuan`,
-        );
-      }
+    // 已履行 / 正在履行：直接返回，绝不重复发货
+    if (order.status === 'fulfilled' || order.status === 'fulfilling') return orderPublic(order);
+
+    // 确认收款（原子 pending → paid）
+    if (order.status === 'pending') {
+      await this.orders.markPaid(orderNo, tradeNo);
     }
 
-    // 原子抢占 pending → paid；抢不到说明另一个回调正在履行
-    const claimed = await this.orders.markPaid(order.order_no, params.trade_no ?? null);
-    if (!claimed) {
-      const latest = await this.orders.byOrderNo(order.order_no);
-      return orderPublic(latest ?? order);
-    }
+    const key = `${provider.id}:${tradeNo}`;
+    await this.fulfillOrder(order.order_no, key, paidFen, tradeNo);
+    const done = await this.orders.byOrderNo(order.order_no);
+    return orderPublic(done ?? order);
+  }
 
-    // WAL：记下「开始履行这笔订单」。若下面中途失败或进程被杀，这条
-    // pending 记录会留在独立于业务库的 KV 上，事后可查「哪笔没走完」。
-    // 这是本函数最脆弱的一段 —— 钱已经收了，履行却可能只做了一半。
+  /**
+   * 领取履行权并执行发货。cron 的自动重试与管理员手动重试走同一条路径。
+   */
+  async fulfillOrder(orderNo: string, key: string, amountFen?: number, tradeNo?: string): Promise<void> {
+    const claimed = await this.orders.claimFulfillment(orderNo, key);
+    if (!claimed) return; // 另一个执行者已领走 / 已履行
+
     const wal = await walStart(this.ctx.env, 'payment.fulfill', claimed.order_no, {
       userId: claimed.user_id,
       productType: claimed.product_type,
     });
-
     try {
       await this.fulfill(claimed.user_id, claimed.product_type, claimed.product_snapshot ?? {});
-      await this.orders.markFulfilled(claimed.id);
+      await this.orders.markFulfilled(claimed.id, key);
       logAudit(this.ctx, 'payment_paid', claimed.user_id, { order_no: claimed.order_no });
       logAudit(this.ctx, 'payment_fulfilled', claimed.user_id, { order_no: claimed.order_no });
-      // 履行成功 → 撤掉 WAL（只留没走完的，成功的留着会淹没真正要关注的）
       await walDone(this.ctx.env, wal);
-      // 支付收据邮件（原版 Pro 的 mail_receipt_template）：履行成功后发送，
-      // 失败不影响订单状态。走 waitUntil，不阻塞回调响应。
       this.sendReceiptMail(claimed);
     } catch (e) {
-      // 履行失败：订单留在 paid 态（钱已收），错误信息入库供管理员排查
       const msg = e instanceof Error ? e.message : String(e);
-      await this.orders.markFailed(claimed.id, `fulfill failed after paid: ${msg}`);
+      await this.orders.markFailed(claimed.id, `fulfill failed: ${msg}`);
       await walFail(this.ctx.env, wal, 'payment.fulfill', claimed.order_no, e);
       logAudit(this.ctx, 'payment_fulfill_failed', claimed.user_id, {
         order_no: claimed.order_no,
@@ -283,8 +294,40 @@ export class PaymentService {
       });
       throw e;
     }
-    const done = await this.orders.byOrderNo(order.order_no);
-    return orderPublic(done ?? order);
+    void amountFen;
+    void tradeNo;
+  }
+
+  /** 管理员手动重试已付未履行的订单。 */
+  async adminRetry(orderNo: string): Promise<boolean> {
+    const order = await this.orders.byOrderNo(orderNo);
+    if (!order || (order.status !== 'fulfillment_failed' && order.status !== 'paid')) return false;
+    if (!(await this.orders.resetForRetry(order.id))) return false;
+    await this.fulfillOrder(order.order_no, order.fulfillment_key ?? `manual:${order.id}`);
+    return true;
+  }
+
+  /** 待履行队列（管理端查询）。 */
+  async unfulfilled(limit = 100): Promise<OrderRowPublic[]> {
+    return (await this.orders.listUnfulfilled(limit)).map(orderPublic);
+  }
+
+  /**
+   * cron 自动重试：到期失败订单按原幂等键重新发货。
+   * 没有常驻进程，所以与 seed 清理、节点任务同步一样挂在定时触发上。
+   */
+  async retryDue(limit = 20): Promise<number> {
+    const rows = await this.orders.listDueRetries(limit);
+    let done = 0;
+    for (const order of rows) {
+      try {
+        await this.fulfillOrder(order.order_no, order.fulfillment_key ?? `retry:${order.id}`);
+        done += 1;
+      } catch (e) {
+        console.error(`payment fulfillment retry failed for ${order.order_no}:`, e instanceof Error ? e.message : e);
+      }
+    }
+    return done;
   }
 
   // -------------------------------------------------------------------------

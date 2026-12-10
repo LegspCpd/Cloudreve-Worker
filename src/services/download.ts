@@ -17,7 +17,14 @@ import { FileSystemService, type DirectLinkInfo } from './fs';
 import { FileSystemType, URI } from './uri';
 import { type EncryptMetadata, type EntityRow, type FileRow } from '../db/types';
 import { FileType } from '../lib/boolset';
-import { decryptStream, importCtrKey, incrementCounter, deriveFileMasterKeys } from '../lib/encCrypto';
+import {
+  decryptStream,
+  importCtrKey,
+  incrementCounter,
+  deriveFileMasterKeys,
+  resolveFileKey,
+} from '../lib/encCrypto';
+import { decryptAeadStream, AEAD_CHUNK_SIZE } from '../lib/encAead';
 import {
   AppError,
   CodeFileNotFound,
@@ -365,11 +372,10 @@ export class DownloadService {
       if (!meta || typeof meta !== 'object') {
         throw new AppError(CodeEncryptError, 'Corrupted encryption metadata');
       }
-      let key: CryptoKey;
-      let iv: Uint8Array<ArrayBuffer>;
+      let fileKey: Awaited<ReturnType<typeof resolveFileKey>>;
       try {
         const masterKeys = await deriveFileMasterKeys(this.ctx.env, this.ctx.settings.secretKey);
-        ({ key, iv } = await importCtrKey(meta, 'decrypt', masterKeys));
+        fileKey = await resolveFileKey(meta, 'decrypt', masterKeys);
       } catch (e) {
         throw new AppError(
           CodeEncryptError,
@@ -377,7 +383,8 @@ export class DownloadService {
         );
       }
 
-      // 实体 size 是明文大小；AES-CTR 密文与明文等长，可直接当总长用。
+      // 实体 size 是明文大小。v1 CTR 密文与明文等长；v2 AEAD 每块多 20 字节，
+      // 但对外仍然用明文 size，Range 按明文偏移计算。
       const totalSize = Number(entity.size ?? 0);
 
       if (!range) {
@@ -386,7 +393,9 @@ export class DownloadService {
         if (!content.body) return content;
         return {
           ...content,
-          body: decryptStream(content.body as ReadableStream<Uint8Array>, key, iv),
+          body: fileKey.kind === 'aead'
+            ? decryptAeadStream(content.body as ReadableStream<Uint8Array>, fileKey.key, fileKey.meta)
+            : decryptStream(content.body as ReadableStream<Uint8Array>, fileKey.key, fileKey.iv),
           size: totalSize,
         };
       }
@@ -396,6 +405,24 @@ export class DownloadService {
       // 这样大文件的拖动播放不会把整个对象拉进内存（旧实现是整段解密再切片）。
       const win = parseRangeStartEnd(range, totalSize);
       if (!win) throw new RangeNotSatisfiable(totalSize);
+
+      if (fileKey.kind === 'aead') {
+        // 分块 AEAD：按 64KiB 块边界读取覆盖区间，逐块验签后再裁剪首尾。
+        const blockStart = win.start - (win.start % AEAD_CHUNK_SIZE);
+        const part = await driver.get(entity.source, `bytes=${blockStart}-${win.end}`);
+        if (!part?.body) throw new RangeNotSatisfiable(totalSize);
+        const body = decryptAeadStream(part.body as ReadableStream<Uint8Array>, fileKey.key, fileKey.meta, {
+          start: win.start - blockStart,
+          end: win.end - blockStart,
+        });
+        return {
+          body,
+          size: totalSize,
+          contentType: part.contentType,
+          contentRange: `bytes ${win.start}-${win.end}/${totalSize}`,
+        };
+      }
+      const { key, iv } = fileKey;
       const alignedStart = win.start - (win.start % 16);
       const part = await driver.get(entity.source, `bytes=${alignedStart}-${win.end}`);
       if (!part?.body) throw new RangeNotSatisfiable(totalSize);

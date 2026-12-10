@@ -153,4 +153,12 @@ async function runCronTasksInner(env: Env): Promise<void> {
   } catch (e) {
     console.error('daily backup failed', describeError(e));
   }
+
+  try {
+    const { retryPaymentFulfillments } = await import('./paymentRetry');
+    const retried = await retryPaymentFulfillments(env);
+    if (retried > 0) console.log(`payment fulfillment retried: ${retried}`);
+  } catch (e) {
+    console.error('payment fulfillment retry failed', describeError(e));
+  }
 }

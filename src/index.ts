@@ -662,7 +662,17 @@ async function fetchWithFallback(
  */
 export default {
   fetch: fetchWithFallback,
-  async scheduled(_event: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
+  async scheduled(event: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
+    // 每 2 分钟：支付履行重试（钱已收、货没发的恢复路径）
+    if (event.cron === '*/2 * * * *') {
+      try {
+        const { retryPaymentFulfillments } = await import('./services/paymentRetry');
+        await retryPaymentFulfillments(env);
+      } catch (e) {
+        console.error('payment fulfillment retry failed:', e instanceof Error ? e.message : e);
+      }
+      return;
+    }
     await runCronTasks(env);
   },
 };

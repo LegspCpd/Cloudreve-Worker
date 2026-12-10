@@ -338,7 +338,10 @@ export interface EntityProps {
 
 /** 客户端加密所用算法（对齐上游前端 EncryptionCipher）。 */
 export enum EncryptionCipher {
+  /** v1：上游前端的 AES-256-CTR，无密文完整性；存量只读兼容 */
   Aes256Ctr = 'aes-256-ctr',
+  /** v2：分块 AES-256-GCM，块序号 + 文件 ID 进 AAD，带完整性标签 */
+  Aes256GcmChunked = 'aes-256-gcm-chunked',
 }
 
 /**
@@ -356,6 +359,10 @@ export interface EncryptMetadata {
   key_wrapped?: string; // base64
   wrap_iv?: string; // base64, 12 bytes
   wrap_version?: number;
+  /** 2 = 分块 AEAD；缺省/1 = 历史 CTR（只读兼容） */
+  version?: number;
+  /** AEAD 认证数据用的文件标识（落库文件 ID 或稳定 slug） */
+  file_id?: string;
 }
 
 export interface TaskPublicState {
@@ -389,7 +396,14 @@ export interface TaskPublicState {
 // 支付体系（edge 自建 Pro 功能，migrations/0005_payment.sql）
 // ---------------------------------------------------------------------------
 
-export type OrderStatus = 'pending' | 'paid' | 'fulfilled' | 'failed' | 'canceled';
+export type OrderStatus =
+  | 'pending'
+  | 'paid'
+  | 'fulfilling'
+  | 'fulfilled'
+  | 'fulfillment_failed'
+  | 'failed'
+  | 'canceled';
 export type VasProductType = 'storage' | 'group' | 'credit';
 
 export interface OrderRow {
@@ -408,6 +422,10 @@ export interface OrderRow {
   paid_at: Date | null;
   fulfilled_at: Date | null;
   error: string | null;
+  /** 幂等键：成功通知的网关交易号，重复回调不会重复发货 */
+  fulfillment_key: string | null;
+  fulfill_attempts: number;
+  next_retry_at: Date | null;
 }
 
 export interface GiftCodeRow {

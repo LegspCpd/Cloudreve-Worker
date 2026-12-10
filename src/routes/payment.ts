@@ -62,12 +62,25 @@ paymentRoutes.get('/shop', async (c) => {
 paymentRoutes.post('/order', async (c) => {
   const ctx = ctxOf(c);
   if (!ctx.user) return fail(c, Err.loginRequired());
-  const body = (await c.req.json().catch(() => ({}))) as {
+  let body: {
     product_type?: string;
     product_id?: string;
     provider_id?: string;
     channel?: string;
   };
+  try {
+    body = await readJsonLimited<typeof body>(c.req.raw, 8 * 1024);
+  } catch (e) {
+    return fail(c, e);
+  }
+  if (typeof body !== 'object' || body === null) return fail(c, Err.param('Invalid request body'));
+  if (
+    (body.product_id && (body.product_id.length > 128 || /[^A-Za-z0-9_-]/.test(body.product_id))) ||
+    (body.provider_id && (body.provider_id.length > 128 || /[^A-Za-z0-9_-]/.test(body.provider_id))) ||
+    (body.channel && (body.channel.length > 32 || /[^A-Za-z0-9_-]/.test(body.channel)))
+  ) {
+    return fail(c, Err.param('Invalid product_id / provider_id / channel'));
+  }
   if (!body.product_type || !body.product_id || !body.provider_id) {
     return fail(c, Err.param('product_type, product_id and provider_id are required'));
   }
@@ -117,9 +130,17 @@ paymentRoutes.get('/order/:orderNo', async (c) => {
 paymentRoutes.post('/redeem', async (c) => {
   const ctx = ctxOf(c);
   if (!ctx.user) return fail(c, Err.loginRequired());
-  const body = (await c.req.json().catch(() => ({}))) as { code?: string };
+  let body: { code?: string };
   try {
-    const res = await new PaymentService(ctx).redeemGiftCode(body.code ?? '');
+    body = await readJsonLimited<{ code?: string }>(c.req.raw, 4 * 1024);
+  } catch (e) {
+    return fail(c, e);
+  }
+  if (typeof body?.code !== 'string' || body.code.length > 128) {
+    return fail(c, Err.param('Invalid gift code'));
+  }
+  try {
+    const res = await new PaymentService(ctx).redeemGiftCode(body.code);
     return ok(c, res) as never;
   } catch (e) {
     return fail(c, e);
@@ -215,6 +236,27 @@ paymentAdminRoutes.get('/order', async (c) => {
   }) as never;
 });
 
+// 已付未履行：安全事件告警与人工补救入口
+paymentAdminRoutes.get('/order/unfulfilled', async (c) => {
+  const ctx = ctxOf(c);
+  return ok(c, { orders: await new PaymentService(ctx).unfulfilled(100) }) as never;
+});
+
+paymentAdminRoutes.post('/order/:id/retry', async (c) => {
+  const ctx = ctxOf(c);
+  const id = Number(c.req.param('id'));
+  if (!Number.isSafeInteger(id) || id <= 0) return fail(c, Err.param('Invalid order id'));
+  const { OrderRepo } = await import('../db/payment');
+  const order = await new OrderRepo(ctx.env).byId(id);
+  if (!order) return fail(c, Err.userNotFound());
+  try {
+    const done = await new PaymentService(ctx).adminRetry(order.order_no);
+    return ok(c, { retried: done }) as never;
+  } catch (e) {
+    return fail(c, e);
+  }
+});
+
 paymentAdminRoutes.get('/giftcode', async (c) => {
   const ctx = ctxOf(c);
   const page = Math.max(1, Number(c.req.query('page') ?? '1') || 1);
@@ -229,7 +271,7 @@ paymentAdminRoutes.get('/giftcode', async (c) => {
 
 paymentAdminRoutes.post('/giftcode', async (c) => {
   const ctx = ctxOf(c);
-  const body = (await c.req.json().catch(() => ({}))) as {
+  let body: {
     count?: number;
     product_type?: string;
     size?: number;
@@ -238,24 +280,44 @@ paymentAdminRoutes.post('/giftcode', async (c) => {
     credit?: number;
     name?: string;
   };
+  try {
+    body = await readJsonLimited<typeof body>(c.req.raw, 8 * 1024);
+  } catch (e) {
+    return fail(c, e);
+  }
+  // 严格范围：拒绝 NaN / Infinity / 小数 / 越界值，避免生成"无限容量"卡
+  const intIn = (v: unknown, min: number, max: number): number | null => {
+    if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < min || v > max) return null;
+    return v;
+  };
+  const count = intIn(body.count, 1, 200);
+  if (count === null) return fail(c, Err.param('count must be an integer between 1 and 200'));
+  const duration = intIn(body.duration ?? 0, 0, 3650);
+  if (duration === null) return fail(c, Err.param('duration must be 0..3650 days'));
+  if (body.name !== undefined && (typeof body.name !== 'string' || body.name.length > 100)) {
+    return fail(c, Err.param('name is too long'));
+  }
   const type = body.product_type as VasProductType;
   if (!['storage', 'group', 'credit'].includes(type)) {
     return fail(c, Err.param('Invalid product_type'));
   }
   let payload: Record<string, unknown>;
   if (type === 'storage') {
-    if (!Number(body.size)) return fail(c, Err.param('size is required'));
-    payload = { name: body.name ?? '礼品卡容量', size: Number(body.size), duration: Number(body.duration ?? 0) };
+    const size = intIn(body.size, 1, 100 * 1024 ** 4);
+    if (size === null) return fail(c, Err.param('size must be 1 byte .. 100 TB'));
+    payload = { name: body.name ?? '礼品卡容量', size, duration };
   } else if (type === 'group') {
-    if (!Number(body.group_id)) return fail(c, Err.param('group_id is required'));
-    payload = { name: body.name ?? '礼品卡用户组', group_id: Number(body.group_id), duration: Number(body.duration ?? 0) };
+    const groupId = intIn(body.group_id, 1, 2147483647);
+    if (groupId === null) return fail(c, Err.param('group_id must be a positive integer'));
+    payload = { name: body.name ?? '礼品卡用户组', group_id: groupId, duration };
   } else {
-    if (!Number(body.credit)) return fail(c, Err.param('credit is required'));
-    payload = { name: body.name ?? '礼品卡积分', credit: Number(body.credit) };
+    const credit = intIn(body.credit, 1, 1_000_000_000);
+    if (credit === null) return fail(c, Err.param('credit must be 1..1000000000'));
+    payload = { name: body.name ?? '礼品卡积分', credit };
   }
   try {
     const codes = await new PaymentService(ctx).generateGiftCodes({
-      count: Number(body.count ?? 1),
+      count,
       product_type: type,
       payload,
     });

@@ -33,7 +33,8 @@ import { kvFor } from '../lib/kvRouter';
 import { edgeCacheMatch, edgeCachePut } from '../lib/edgeCache';
 import type { AppContext } from '../services/context';
 import type { EncryptMetadata, FileRow } from '../db/types';
-import { decryptFull, importCtrKey, deriveFileMasterKeys } from '../lib/encCrypto';
+import { decryptFull, importCtrKey, deriveFileMasterKeys, resolveFileKey } from '../lib/encCrypto';
+import { decryptAeadStream } from '../lib/encAead';
 import { AppContext as AppContextClass } from '../services/context';
 import { FileSystemService } from '../services/fs';
 import { parseFileViewers } from '../settings/fileViewers';
@@ -1274,8 +1275,10 @@ fileRoutes.get('/archive', async (c) => {
       const full = await driver.get(entity.source, null);
       if (!full?.body) throw new ZipIOError('Failed to read encrypted archive');
       const masterKeys = await deriveFileMasterKeys(ctx.env, ctx.settings.secretKey);
-      const { key, iv } = await importCtrKey(encMeta!, 'decrypt', masterKeys);
-      plainCache = await decryptFull(full.body as ReadableStream<Uint8Array>, key, iv);
+      const resolved = await resolveFileKey(encMeta!, 'decrypt', masterKeys);
+      plainCache = resolved.kind === 'aead'
+        ? new Uint8Array(await new Response(decryptAeadStream(full.body as ReadableStream<Uint8Array>, resolved.key, resolved.meta)).arrayBuffer())
+        : await decryptFull(full.body as ReadableStream<Uint8Array>, resolved.key, resolved.iv);
       return plainCache;
     };
 

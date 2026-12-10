@@ -14,6 +14,7 @@
     "deploy:edgeone": "node scripts/deploy-edgeone.mjs",
     "build": "node scripts/check-node.mjs && node scripts/prepare-kv.mjs && node scripts/fetch-frontend.mjs && wrangler deploy --dry-run --outdir=dist",
     "typecheck": "tsc --noEmit",
+    "test:migrations": "node scripts/check-migrations.mjs",
     "db:migrate": "node scripts/migrate.mjs",
     "db:rotate-key": "node scripts/rotate-master-key.mjs",
     "db:seed": "node scripts/seed.mjs",

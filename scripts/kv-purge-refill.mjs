@@ -213,12 +213,24 @@ function listKeys(nsId, prefix) {
     } catch {
       return { keys, error: '无法解析 kv key list 的 JSON 输出' };
     }
-    if (!Array.isArray(parsed)) return { keys, error: 'kv key list 输出不是数组' };
+    // wrangler 4 的 kv key list 输出是数组且**不返回 cursor**。满页时继续
+    // 请求只能重复第一页 —— 旧实现把 cursor 置 null 再拉，清着同一批键，
+    // 50 页后静默退出，多出来的键全漏掉。现在显式失败，让清理可见。
+    if (!Array.isArray(parsed)) {
+      if (parsed && Array.isArray(parsed.keys)) {
+        for (const k of parsed.keys) if (k?.name) keys.push(k.name);
+        cursor = typeof parsed.cursor === 'string' ? parsed.cursor : null;
+        if (!cursor) break;
+        continue;
+      }
+      return { keys, error: 'kv key list 输出不是数组' };
+    }
+    if (parsed.length === 0) break;
     for (const k of parsed) if (k?.name) keys.push(k.name);
     if (parsed.length < 1000) break;
-    cursor = null; // wrangler kv key list 不返回 cursor；用「满页则再拉一次」兜底
+    return { keys, error: 'kv key list returned a full page without cursor - refusing to repeat page 1 (keys beyond page 1 were NOT purged)' };
   }
-  return { keys };
+  return { keys, error: 'kv key list exceeded 50 pages - refusing to report partial purge as success' };
 }
 
 /**

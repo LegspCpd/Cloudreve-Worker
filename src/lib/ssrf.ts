@@ -192,7 +192,9 @@ function isBlockedHostname(host: string): boolean {
  * `nodes.settings.url_validation`（前端 dashboard.ts:198-202 已有这两个字段）。
  *
  * - disabled：管理员显式关掉校验（自己承担风险，例如内网 NAS）
- * - allowedHosts：完全跳过校验的主机名（不区分大小写，忽略端口）
+ * - allowedHosts：完全跳过校验的主机名（⚠️ 高风险管理员配置：等价于允许
+ *   这些域名解析到任意内网地址；Workers 出口还会挡一层，从节点/Node 运行时
+ *   则依赖 resolveAndCheckHost 的解析后校验。只应填自己完全控制的域名。）
  * - allowedCidrs：把指定内网段重新视为安全，用于 LAN 下载
  */
 export interface SsrfOptions {
@@ -299,6 +301,49 @@ const MAX_REDIRECTS = 5;
  * 注意：Workers 的 fetch 本身也拒绝连内网地址，那是平台层的兜底；应用层
  * 不能依赖平台行为（换运行时、加代理就没了）。
  */
+/**
+ * 解析后校验（连接侧）。Workers 没有 DNS/socket 原语，只能靠 URL 级检查和
+ * 平台出口兜底；Node / 从节点运行时则在真正连接前解析 A/AAAA 并逐条校验，
+ * 防止「域名解析到 127.0.0.1 / 169.254.169.254」这类 DNS rebinding。
+ * allowedHosts 是管理员显式跳过项，按其高风险配置语义处理。
+ */
+export async function resolveAndCheckHost(hostname: string, options: SsrfOptions = {}): Promise<void> {
+  if (options.disabled) return;
+  const bare = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
+  if (options.allowedHosts?.some((h) => typeof h === 'string' && h.trim().toLowerCase().replace(/^\./, '') === bare.toLowerCase())) {
+    return; // 管理员显式放行
+  }
+  if (isBlockedHostname(bare)) {
+    throw new UnsafeRemoteUrlError('Refusing to fetch a local or internal hostname');
+  }
+  if (parseIpv4(bare) || bare.includes(':')) return; // URL 级已处理
+  // 仅 Node 运行时可用；Workers 里 dynamic import 会在打包期被识别为不可达分支
+  const nodeRuntime =
+    typeof process !== 'undefined' && typeof (process as { versions?: { node?: string } }).versions?.node === 'string';
+  if (!nodeRuntime) return;
+  const dns = await import(/* webpackIgnore: true */ 'node:dns/promises').catch(() => null);
+  if (!dns) return;
+  let addresses: Array<{ address: string }> = [];
+  try {
+    addresses = (await dns.lookup(bare, { all: true })) as Array<{ address: string }>;
+  } catch {
+    throw new UnsafeRemoteUrlError('Remote hostname could not be resolved');
+  }
+  if (addresses.length === 0) throw new UnsafeRemoteUrlError('Remote hostname has no DNS records');
+  for (const { address } of addresses) {
+    const v4 = parseIpv4(address);
+    if (v4) {
+      if (!inAllowedCidr(address, options.allowedCidrs) && isBlockedIpv4(address)) {
+        throw new UnsafeRemoteUrlError('Remote hostname resolves to a private address');
+      }
+      continue;
+    }
+    if (isBlockedIpv6(address) && !inAllowedCidr(effectiveIp(address), options.allowedCidrs)) {
+      throw new UnsafeRemoteUrlError('Remote hostname resolves to a private IPv6 address');
+    }
+  }
+}
+
 export async function safeFetch(
   input: string,
   init: RequestInit = {},
@@ -306,6 +351,7 @@ export async function safeFetch(
 ): Promise<Response> {
   let current = assertSafeRemoteUrl(input, options).toString();
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    await resolveAndCheckHost(new URL(current).hostname, options);
     const res = await fetch(current, { ...init, redirect: 'manual' });
     const isRedirect = res.status >= 300 && res.status < 400;
     const location = isRedirect ? res.headers.get('Location') : null;
