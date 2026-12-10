@@ -28,6 +28,12 @@ on:
 permissions:
   contents: write # 创建 release / 上传 asset / 删除旧 release
 
+# 同一分支的包只发一次。不 cancel：已经在传 asset 的那次被砍断会留下半个 release。
+# group 与 ci.yml 的 build-deploy-* 分开，避免把调用方自己顶掉。
+concurrency:
+  group: frontend-pkg-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   # 同一份补丁指纹只该发一次包。合并分支、改本工作流、手动重跑都会再次触发
   # 这个 workflow，如果三个包已经躺在某个 release 里，直接跳过，别再花 4 分钟

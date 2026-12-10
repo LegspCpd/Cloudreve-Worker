@@ -1,0 +1,11 @@
+# 空 issue 一律走模板：没有固定段落的正文没法自动检查完整性，
+# 来回问「复现步骤呢」比让人照着表单填更费时间。
+blank_issues_enabled: false
+
+contact_links:
+  - name: 部署 / 环境变量 / 凭据
+    url: https://github.com/LegspCpd/Cloudreve-Worker/blob/main/DEPLOY.md
+    about: 一键部署、每个变量的含义、EdgeOne 的 ID/KEY 怎么填、排错表
+  - name: 与上游的差异
+    url: https://github.com/LegspCpd/Cloudreve-Worker/blob/main/DEPLOY.md#功能边界
+    about: 哪些能力是 Workers 平台限制、哪些还没做

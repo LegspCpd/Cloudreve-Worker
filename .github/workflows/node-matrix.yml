@@ -30,6 +30,11 @@ on:
 permissions:
   contents: read
 
+# 手动触发的矩阵：同时点两次没必要并行跑三份，新的顶掉旧的。
+concurrency:
+  group: node-matrix-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: Node ${{ matrix.node }}

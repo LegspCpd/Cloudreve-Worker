@@ -145,6 +145,19 @@ jobs:
       - name: Pro 功能还原
         run: npm run test:edge-pro
 
+      # 三级缓存（L1 / KV / DB）与写路径失效、策略缓存、OneDrive 令牌轮换单飞、
+      # 负载均衡虚拟策略展开、分域库解析、归档 WAL。
+      # 最后一条验的是数据库触发器，没有 psql 会自行 skip（见脚本头部说明）。
+      - name: 缓存 / 存储策略 / 分域
+        run: |
+          npm run test:edge-cache
+          npm run test:policy-cache
+          npm run test:onedrive-cache
+          npm run test:load-balance
+          npm run test:domain-shards
+          npm run test:archive-wal
+          npm run test:archive-write-once
+
       # test/ 下的专项用例（不经过 package.json 的 script）：
       # 支付账本 / 状态机、策略设置、自底向上删除、AEAD、HTML 缓存契约、
       # i18n 补丁契约、仓库卫生、上游同步。

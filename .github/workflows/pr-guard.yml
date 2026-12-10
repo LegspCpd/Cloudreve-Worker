@@ -1,0 +1,47 @@
+name: PR Guard
+
+# PR 守卫：拦「不该进 PR 的东西」——CI 产物、workflow 提权、锁文件脱节、
+# 已发布迁移被改写、本机垃圾文件、超大新增文件；体量/冲突/标题这类只提示。
+#
+# 为什么用 pull_request_target：
+#   pull_request 事件跑在 fork 的上下文里，token 只读，评论和打 label 会 403。
+#   target 能拿到 base 仓库的写权限 —— 代价是**绝不能 checkout PR 的 head**：
+#   把 fork 的代码放进带写 token 的 runner 就是标准的提权路径。
+#   这里只取 base.sha 上的 scripts/ci，其余全部走 REST API 读数据。
+#
+# 需要执行仓库代码的检查在 repo-checks.yml（结构）与 test.yml（测试），都用 pull_request。
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited, ready_for_review, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: pr-guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  guard:
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 取检查脚本
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24.24.0'
+
+      - name: 规则判定
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/ci/pr-guard.mjs

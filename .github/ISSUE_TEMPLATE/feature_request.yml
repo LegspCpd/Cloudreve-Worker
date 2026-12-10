@@ -1,0 +1,41 @@
+name: 功能建议
+description: 想要上游有、这边还没有的功能，或者新的使用场景
+title: '[feat] '
+labels: ['kind/feature']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这套部署受 Workers 运行时限制（没有 socket、没有磁盘、没有子进程）。提之前先看一眼 [DEPLOY.md 的功能边界表](https://github.com/LegspCpd/Cloudreve-Worker/blob/main/DEPLOY.md)，那几项是平台限制，不是漏做。
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你想解决什么
+      description: 先说场景，再说功能。`我需要 XX 才能做 YY` 比 `加个 XX` 有用
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: 你希望的实现方式
+      description: 有具体想法就写，没有就写「不确定」
+    validations:
+      required: true
+
+  - type: input
+    id: upstream
+    attributes:
+      label: 上游 Cloudreve 有对应实现吗
+      description: 有的话给出文件路径或提交，可以直接对照移植
+      placeholder: 例如 application/handlers/xxx.go@v4.0.0
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 你现在怎么绕过的
+    validations:
+      required: false

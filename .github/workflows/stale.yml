@@ -1,0 +1,52 @@
+name: Stale
+
+# 长期没动静的 issue / PR：提醒一次，再没人理才关。
+#
+# 参数故意放长（45 天提醒 / 15 天关闭）：这个仓库的 issue 大多是「部署遇到问题」
+# 型，一个半月后自己解决了很常见，但两周就关会把还没解决的一起埋掉。
+#
+# 豁免：pinned / security / keep，以及所有 kind/feature —— 功能建议不按时间老化。
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  pull-requests: write
+  contents: read
+
+concurrency:
+  group: stale
+  cancel-in-progress: false
+
+jobs:
+  stale:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/stale@v9
+        with:
+          days-before-stale: 45
+          days-before-close: 15
+          days-before-issue-stale: 45
+          days-before-pr-stale: 30
+          days-before-pr-close: 15
+          stale-issue-label: 'stale'
+          stale-pr-label: 'stale'
+          exempt-issue-labels: 'pinned,security,keep,kind/feature,kind/docs'
+          exempt-pr-labels: 'pinned,security,keep,ci-approved'
+          remove-stale-when-updated: true
+          stale-issue-message: |
+            这条 issue 45 天没有新进展了。
+
+            还在等回复的话，把当前状态补一句（换了版本、换了解法、还是没解决都算），我这边就知道还要不要继续跟。15 天后再没有动静就关掉，之后随时可以重开。
+          close-issue-message: |
+            关掉了。不是判断问题不存在，只是没有后续信息没法继续。补齐复现步骤后重开即可。
+          stale-pr-message: |
+            这个 PR 30 天没有更新了，base 分支已经往前走了不少，再放下去冲突只会更难解。
+
+            需要继续的话 rebase 一下并在评论里说一声；不打算做了就直接关，不用有负担。
+          close-pr-message: |
+            关掉了。改动本身没被否决，需要的时候重新开一个 PR 就行。

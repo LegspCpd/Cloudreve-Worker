@@ -1,0 +1,38 @@
+name: Issue Triage
+
+# 新 issue / 编辑后的 issue：补 label、按模板查必填段落、提疑似重复。
+#
+# 只做结构判断（段落空不空、标题像不像），不猜意图、不自动关 issue。
+# 判定逻辑在 scripts/ci/issue-triage.mjs，模板在 .github/ISSUE_TEMPLATE/。
+
+on:
+  issues:
+    types: [opened, edited, reopened]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+# 同一条 issue 的连续编辑只留最后一次结果。
+concurrency:
+  group: issue-triage-${{ github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24.24.0'
+
+      - name: 分诊
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/ci/issue-triage.mjs

@@ -67,7 +67,15 @@
     "test:neon-adapter": "node scripts/test-neon-1x-adapter.mjs",
     "kv:prepare": "node scripts/prepare-kv.mjs",
     "check:node": "node scripts/check-node.mjs",
-    "test:backup": "node scripts/test-backup.mjs"
+    "check:repo": "node scripts/ci/repo-checks.mjs",
+    "test:backup": "node scripts/test-backup.mjs",
+    "test:archive-wal": "node scripts/test-archive-wal.mjs",
+    "test:archive-write-once": "node scripts/test-archive-write-once.mjs",
+    "test:domain-shards": "node scripts/test-domain-shards.mjs",
+    "test:load-balance": "node scripts/test-load-balance.mjs",
+    "test:edge-cache": "node scripts/test-edge-cache.mjs",
+    "test:policy-cache": "node scripts/test-policy-cache.mjs",
+    "test:onedrive-cache": "node scripts/test-onedrive-cache.mjs"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.2.2",

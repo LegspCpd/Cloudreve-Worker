@@ -1,0 +1,75 @@
+name: 缺陷报告
+description: 功能不对、报错、数据异常
+title: '[bug] '
+labels: ['kind/bug']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        能用 `wrangler dev` 或最小复现跑一遍最好。部署卡住、变量怎么填这类问题看 [DEPLOY.md](https://github.com/LegspCpd/Cloudreve-Worker/blob/main/DEPLOY.md)，不适合当缺陷提。
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 部署平台
+      options:
+        - Cloudflare Workers
+        - EdgeOne Pages
+        - 阿里云 ESA
+        - 本地 wrangler dev
+        - 其它
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / 提交
+      description: Release 版本号，或者 `git rev-parse --short HEAD` 的结果
+      placeholder: 例如 v0.4.1 或 4db7e03
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 从打开页面开始，写到问题出现为止。能稳定复现的步骤比截图有用
+      value: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为
+      description: 实际发生了什么。有报错就把原始文字贴进来
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志 / 报错
+      description: 浏览器控制台、`wrangler tail`、或服务端返回体。贴文本，不要截图
+      render: shell
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我搜索过已有 issue，没有重复的
+          required: true

@@ -50,6 +50,17 @@ function psql(db, sql) {
   return r.out;
 }
 
+// 这条断言验的是数据库层的 append-only 触发器，PGlite 的简化内核替代不了，
+// 所以必须连真 PostgreSQL。CI 默认没有 psql —— 连不上就跳过，而不是报错，
+// 否则每个无 PG 的环境都会红。需要强制验证时设 REQUIRE_PG=1。
+try {
+  execFileSync(PSQL, [...CONN, '-t', '-A', '-d', 'postgres', '-c', 'select 1'], { stdio: 'ignore' });
+} catch {
+  console.log(`skip 需要本地 PostgreSQL（${PSQL} 连不上）`);
+  if (process.env.REQUIRE_PG === '1') process.exit(1);
+  process.exit(0);
+}
+
 console.log('── 归档表：只增不改 ──');
 
 try {

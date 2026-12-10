@@ -1,0 +1,51 @@
+name: CodeQL
+
+# 语义级静态扫描：注入、原型污染、不安全的反序列化、硬编码凭证、
+# 以及 security-and-quality 那一套（未处理的 Promise、条件恒真之类）。
+#
+# 与 secret-scan.mjs 的分工：那边扫的是「字符串长得像密钥」，
+# 这边扫的是「数据从哪流到哪」。ESLint 那条线我们没接，CodeQL 正好补上。
+#
+# JS/TS 不需要编译，所以 build-mode 用 none —— 也就没有执行仓库代码的步骤。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '27 4 * * 1' # 每周一，兜住「没开 PR 直接推分支」的情况
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+  actions: read
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [javascript-typescript]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          queries: security-and-quality
+
+      - uses: github/codeql-action/analyze@v3
+        with:
+          category: '/language:${{ matrix.language }}'
