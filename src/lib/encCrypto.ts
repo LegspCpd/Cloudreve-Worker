@@ -92,13 +92,14 @@ export async function wrapEncryptMetadata(
   const wrapped = await crypto.subtle.encrypt(
     { name: 'AES-GCM', iv: wrapIv }, masterKey, base64ToBytes(meta.key_plain_text),
   );
-  return {
+  const out: EncryptMetadata = {
     ...meta,
-    key_plain_text: undefined,
     key_wrapped: bytesToBase64(new Uint8Array(wrapped)),
     wrap_iv: bytesToBase64(wrapIv),
     wrap_version: 1,
   };
+  delete out.key_plain_text;
+  return out;
 }
 
 /** 解开信封，还原成含 key_plain_text 的元数据（仅内存中使用）。可带上一把主密钥做过渡回退。 */
