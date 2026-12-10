@@ -284,6 +284,8 @@ export class MailService {
       productName: string;
       productType: string;
       amountFen: number;
+      /** 1 主币 = 多少个最小单位（订单快照里的 currency_unit，缺省 100）。 */
+      currencyUnit?: number;
       tradeNo: string | null;
       paidAt: Date | null;
     },
@@ -293,7 +295,14 @@ export class MailService {
         No: order.orderNo,
         ProductName: order.productName,
         ProductType: order.productType,
-        Amount: (order.amountFen / 100).toFixed(2),
+        // 按订单快照的换算比折回主币，不能写死 /100：改了 currency_unit
+        // 之后收据金额会和实际收款对不上。
+        Amount: (
+          order.amountFen /
+          (Number.isFinite(order.currencyUnit) && Number(order.currencyUnit) > 0
+            ? Number(order.currencyUnit)
+            : 100)
+        ).toFixed(2),
         TradeNo: order.tradeNo ?? '',
         PaidAt: order.paidAt ? order.paidAt.toISOString() : '',
       },
