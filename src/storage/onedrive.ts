@@ -600,6 +600,23 @@ export class OneDriveDriver implements StorageDriver {
     } finally {
       reader.releaseLock();
     }
+
+    // ⚠️ 必须校验实际推送的字节数。
+    //
+    // 这条路径是**逐块 PUT**，没有 HTTP 层替我们保证整体长度（S3 那边是
+    // 一次性带 `content-length` 发整个流，传输层自己会拦）。分片式上传里，
+    // 上游流提前结束（网络中断、来源对象被截断、客户端断开）只会让
+    // `readAtMost` 返回 null 从而跳出循环 —— 而微软那边会认为「已收到
+    // 声明的全部偏移」，把残缺数据 commit 成一个完整的文件。
+    //
+    // 结果：上传接口返回成功，文件在 OneDrive 上是**静默截断**的。用户拿到的
+    // 是一个大小对不上、内容损坏的文件，且没有任何错误提示。这里显式失败，
+    // 让调用方看到真实原因（并触发上传会话作废/重试）。
+    if (offset !== contentLength) {
+      throw new Error(
+        `OneDrive upload incomplete: expected ${contentLength} bytes, pushed ${offset}`,
+      );
+    }
   }
 
   async delete(sources: string[]): Promise<string[]> {

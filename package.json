@@ -84,6 +84,7 @@
     "test:totp": "node test/totp-contract.mjs",
     "test:admin-ssrf": "node test/admin-ssrf-contract.mjs",
     "test:upload-length": "node test/upload-length-contract.mjs",
+    "test:onedrive-length": "node test/onedrive-length-contract.mjs",
     "test:auth-epoch": "node scripts/test-auth-epoch.mjs",
     "test:security-parity": "node scripts/test-security-parity.mjs",
     "test:cache-fence": "node scripts/test-cache-fence.mjs",
