@@ -26,6 +26,7 @@ import type { FileRow, GroupRow, ShareProps, ShareRow, UserRow } from '../db/typ
 import { FileType, GroupPermission } from '../lib/boolset';
 import {
   AppError,
+  CodeAnonymouseAccessDenied,
   CodeIncorrectPassword,
   CodeRateLimited,
   CodeFeatureNotEnabled,
@@ -779,6 +780,37 @@ export class ShareService {
     if (isShareInvalid(share, file, owner, ownerGroup)) throw Err.shareNotFound();
 
     const isOwner = this.ctx.user !== undefined && this.ctx.user.id === share.user_shares;
+
+    // 访问白名单：必须与导航器（fs.ts resolveShare）和 info() 完全一致。
+    // 这里原来漏了这道闸门 —— /share/save 是独立入口，解析源文件时直接读
+    // share.file_shares，于是名单外的人能靠「转存」把整个文件复制进自己的
+    // 网盘再从自己空间下载，白名单形同虚设（越权读取）。
+    if (
+      !shareAclAllows(share.props?.acl as ShareAcl | undefined, this.ctx.user
+        ? { id: this.ctx.user.id, groupId: this.ctx.user.group.id }
+        : null, share.user_shares)
+    ) {
+      throw Err.shareNotFound();
+    }
+
+    // 非本人访问需要「分享下载」权限（原版 share_navigator.go:159-173）。
+    // 与上面的白名单同理：缺了它，被管理员关掉 ShareDownload 的用户组
+    // 仍可通过转存拿到文件。
+    if (!isOwner) {
+      const perms = await this.ctx.viewerPermissions();
+      if (!perms.enabled(GroupPermission.ShareDownload)) {
+        if (this.ctx.isAnonymous) {
+          throw new AppError(
+            CodeAnonymouseAccessDenied,
+            "You don't have permission to access share links",
+          );
+        }
+        throw new AppError(
+          CodeNoPermissionErr,
+          "You don't have permission to access share links",
+        );
+      }
+    }
     if (share.password && !isOwner && (password ?? '') !== share.password) {
       // /share/save 是独立的匿名入口，导航器那条限速管不到这里；不补就是
       // 一个无限速的爆破口（和 share/info 同款问题，同款药方）。

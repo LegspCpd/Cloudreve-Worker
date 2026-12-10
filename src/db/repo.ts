@@ -1409,7 +1409,10 @@ export class FileRepo {
       conds.push(`f.type = ${add(args.typeFilter)}`);
     }
     if (args.nameKeyword) {
-      conds.push(`f.name ILIKE '%' || ${add(args.nameKeyword)} || '%'`);
+      // ILIKE 里 `%` `_` 是通配符：用户搜字面量 "_" 或 "%" 时必须转义，
+      // 否则会匹配到任意文件（和 searchByName 的写法保持一致）。
+      const kw = args.nameKeyword.replace(/[\\%_]/g, (m) => `\\${m}`);
+      conds.push(`f.name ILIKE '%' || ${add(kw)} || '%' ESCAPE '\\'`);
     }
 
     const where = conds.length > 0 ? conds.join(' AND ') : 'TRUE';
@@ -1591,13 +1594,21 @@ export class FileRepo {
       conds.push(`f.updated_at <= to_timestamp(${add(args.filters.updatedLte)})`);
 
     const where = conds.join(' AND ');
+    // 空页兜底要用「只含 where 参数」的副本，理由同 list()：下面 add() 会把
+    // LIMIT/OFFSET 的占位符追加到同一个数组里。
+    //
+    // rootId 也必须在拍快照**之前**分配：它出现在主查询的递归 CTE 里，位置在
+    // SELECT 之前，若等到后面才 add() 就会拿到比参数数组还大的编号，兜底
+    // COUNT 复用 where 时直接越界（Postgres: parameter not found）。
+    const rootP = add(args.rootId);
+    const whereParams = params.slice();
     const limitP = add(args.pageSize);
     const offsetP = add(Math.max(0, args.page) * args.pageSize);
 
     // COUNT(*) OVER () 与 list() 同款：一条往返同时拿行与总数
     const rows = (await this.sql(
       `WITH RECURSIVE scope(id) AS (
-         SELECT id FROM files WHERE id = ${add(args.rootId)}
+         SELECT id FROM files WHERE id = ${rootP}
          UNION ALL
          SELECT c.id FROM files c JOIN scope s ON c.file_children = s.id WHERE c.is_symbolic = FALSE
        )
@@ -1610,6 +1621,24 @@ export class FileRepo {
        ) page`,
       params,
     )) as Record<string, unknown>[];
+
+    // 边界同 list()：翻到空页时窗口函数不产出行，total 会退化成 0，
+    // 桌面客户端会据此判成「没有更多结果」并中止枚举 —— 补一次 COUNT。
+    if (rows.length === 0 && args.page > 0) {
+      // whereParams 里已经含 rootId（它在上面与 where 条件一起分配的），所以
+      // 这里直接复用：占位符 $1..$k 与参数数组严格一一对应，不能再用 add()。
+      const countRows = (await this.sql(
+        `WITH RECURSIVE scope(id) AS (
+           SELECT id FROM files WHERE id = ${rootP}
+           UNION ALL
+           SELECT c.id FROM files c JOIN scope s ON c.file_children = s.id WHERE c.is_symbolic = FALSE
+         )
+         SELECT COUNT(*)::int AS total FROM files f JOIN scope sc ON f.file_children = sc.id
+         WHERE ${where}`,
+        whereParams,
+      )) as Record<string, unknown>[];
+      return { files: [], total: toNum(countRows[0]?.total) };
+    }
 
     return { files: rows.map(normalizeFile), total: toNum(rows[0]?._total) };
   }
