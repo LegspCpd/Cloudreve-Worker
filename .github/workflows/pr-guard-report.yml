@@ -1,0 +1,53 @@
+name: PR Guard Report
+
+# PR Guard 的报告端。判定（pull_request 事件）token 只读，评论和打 label 都
+# 做不了；这个 workflow 由 workflow_run 触发，跑在默认分支上下文，token 有写
+# 权限。它只读上游传来的 verdict.json 并回贴 PR，不执行任何 PR 代码。
+#
+# 背景同 pr-guard.yml：pull_request_target 已被 GitHub 对公开仓库默认拦截，
+# 两段式是官方推荐的安全替代。
+
+on:
+  workflow_run:
+    workflows: ['PR Guard']
+    types: [completed]
+
+permissions:
+  actions: read # 下载上游 run 的 artifact
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: pr-guard-report-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  report:
+    # 成功（全绿）和失败（有规则命中）都要报告；跳过/取消/启动失败不报告。
+    if: github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 取报告脚本
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24.24.0'
+
+      - name: 取判定结果
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0（v4.1 起支持跨 run 下载）
+        with:
+          run-id: ${{ github.event.workflow_run.id }}
+          name: pr-guard-${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 贴回 PR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: node scripts/ci/pr-guard-report.mjs

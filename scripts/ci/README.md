@@ -2,12 +2,13 @@
 
 | 文件 | 跑在哪 | 干什么 |
 | --- | --- | --- |
-| `pr-guard.mjs` | `pr-guard.yml`（`pull_request_target`） | PR 规则判定 + sticky 评论 + label |
+| `pr-guard.mjs` | `pr-guard.yml`（`pull_request`） | PR 规则判定；token 只读，结果写成 artifact |
+| `pr-guard-report.mjs` | `pr-guard-report.yml`（`workflow_run`） | 拿写 token 把判定贴回 PR（sticky 评论 + label） |
 | `repo-checks.mjs` | `repo-checks.yml`（`pull_request`） | 结构完整性、引用存在性、语法 |
 | `issue-triage.mjs` | `issue-triage.yml`（`issues`） | 分类、必填段落、疑似重复 |
 | `lib/github.mjs` | — | REST 封装（fetch + 退避重试 + 分页） |
 
-`pr-guard` 跑在 `pull_request_target` 上，所以它**不 checkout PR 的 head**，只用 API 读数据。改动它的时候别引入 `git` / `node` 执行 PR 内容的步骤，否则就是把写 token 递给 fork。
+PR 守卫是两段式：GitHub 从 2026-12-02 起默认拦截公开仓库上的 `pull_request_target`（startup_failure、零 job，REST API 配不了事件策略）。判定在 `pull_request` 上跑（token 只读），报告在 `workflow_run` 上跑（token 有写权限，只回贴 base 分支脚本生成的 verdict，不执行 PR 代码）。判定 checkout 的是 `base.sha`，所以 **pr-guard 的规则改动要合进 main 才生效**。
 
 ## PR 规则
 

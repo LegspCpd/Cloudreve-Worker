@@ -9,6 +9,8 @@
 //
 // 内部人（OWNER / MEMBER / COLLABORATOR）在「标题 / 描述」这类风格规则上降级为
 // warn：硬性的一律照拦（产物、workflow 提权、已发布迁移）。
+import { mkdirSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import {
   apiJson,
   apiList,
@@ -26,6 +28,11 @@ import {
 } from './lib/github.mjs';
 
 const DRY = process.argv.includes('--dry');
+// --emit <dir>：pull_request 事件下的产物模式。那个事件上 token 只读，评论和
+// 打 label 都做不了 —— 判定结果写成本地文件，由 upload-artifact 带走，
+// 报告 workflow（workflow_run 事件，有写 token）再贴回 PR。见 pr-guard.yml。
+const EMIT_IDX = process.argv.indexOf('--emit');
+const EMIT_DIR = EMIT_IDX >= 0 ? (process.argv[EMIT_IDX + 1] ?? '.tmp-pr-guard') : null;
 const MARKER = '<!-- pr-guard -->';
 
 // 标题：conventional commits，冒号后要有内容。允许中文（`fix: 修复分页 total 退化`）。
@@ -312,6 +319,22 @@ lines.push(
 );
 
 const commentBody = lines.join('\n');
+
+if (EMIT_DIR) {
+  mkdirSync(EMIT_DIR, { recursive: true });
+  const verdict = {
+    prNumber,
+    headSha,
+    runId: Number(process.env.GITHUB_RUN_ID || 0),
+    errors: errors.map((f) => ({ id: f.id, title: f.title })),
+    warns: warns.map((f) => ({ id: f.id, title: f.title })),
+    comment: commentBody,
+  };
+  writeFileSync(path.join(EMIT_DIR, 'verdict.json'), JSON.stringify(verdict, null, 2));
+  writeFileSync(path.join(EMIT_DIR, 'verdict.md'), commentBody);
+  console.log(`verdict written to ${EMIT_DIR}/ (${errors.length} error(s))`);
+  process.exit(errors.length ? 1 : 0);
+}
 
 if (DRY) {
   console.log('\n===== sticky comment (dry) =====\n' + commentBody);
