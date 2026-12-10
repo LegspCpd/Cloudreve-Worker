@@ -2531,6 +2531,52 @@ export class ShareRepo {
     `;
   }
 
+  /**
+   * 原子预占一次下载配额。返回 true 表示占到（真实下载量已 +1），false 表示
+   * 限额已用完。
+   *
+   * 为什么需要它：原先是「先读 remain_downloads 判 >0，内容发出去之后才
+   * incrementDownloads」。两个并发请求都能通过读检查、都发内容，最后才把
+   * 计数减到 0 —— 限次分享实际可被下载 N 次以上。`GREATEST(0, ...)` 只防止
+   * 减成负数，不阻止超额。
+   *
+   * 这里把「判定 + 扣减」合成一条条件 UPDATE（Postgres 行锁保证只有一个赢），
+   * 调用方在**发出内容之前**调用；失败就别发。
+   */
+  async reserveShareDownload(id: number): Promise<boolean> {
+    const rows = (await this.sql`
+      UPDATE shares
+      SET downloads = downloads + 1,
+          remain_downloads = CASE
+            WHEN remain_downloads IS NULL THEN NULL
+            ELSE remain_downloads - 1
+          END,
+          updated_at = now()
+      WHERE id = ${id}
+        AND (remain_downloads IS NULL OR remain_downloads > 0)
+      RETURNING id
+    `) as Array<{ id: number }>;
+    return rows.length > 0;
+  }
+
+  /**
+   * 退还一次预占的下载配额（业务失败时用）：downloads -1、remain +1。
+   * 只退还真实发生过预占的那一次，不做「是否真的下载过」的判断 ——
+   * 调用方负责只在预占之后失败时调用。
+   */
+  async refundShareDownload(id: number): Promise<void> {
+    await this.sql`
+      UPDATE shares
+      SET downloads = GREATEST(0, downloads - 1),
+          remain_downloads = CASE
+            WHEN remain_downloads IS NULL THEN NULL
+            ELSE remain_downloads + 1
+          END,
+          updated_at = now()
+      WHERE id = ${id}
+    `;
+  }
+
   async listByUser(args: {
     userId: number;
     page: number;
