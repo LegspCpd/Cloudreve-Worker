@@ -69,6 +69,19 @@ const TABLES = [
   'orders',
   'gift_codes',
   'audit_logs',
+  // --- 以下 6 张表此前**漏在清单里**，导致主库→备库同步时整表被跳过 ---
+  // 它们全都在 migrations/ 里有定义、且承载真实业务数据；故障切到备库时
+  // 这部分数据等于凭空消失（用户「登录不上」「付了钱没权益」「举报没了」）。
+  //
+  // 注意 `verifyTables()` 查不出这类问题：它只在清单**范围之内**比对主备库
+  // 有没有这张表 —— 清单本身漏了表，它无从发现。所以清单完整性必须用
+  // test/replicate-tables-contract.mjs 这类测试盯着。
+  'share_reports', // 分享举报（0015）
+  'user_social_bindings', // QQ/微信绑定（0016）—— 丢了就登不上
+  'payment_grants', // 支付权益发放账本（0024）—— 丢了会重复发放
+  'archive_entries', // 归档条目索引（0010）
+  'site_state', // 缓存代际号（0013）—— 主备切换后必须一致
+  'schema_migrations', // 迁移账本（0023）—— 决定备库会不会重跑迁移
 ] as const;
 
 /** 每批搬多少行。太大 → 单次响应体过大；太小 → subrequest 数上去了。 */
