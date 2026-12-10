@@ -2439,8 +2439,8 @@ API \u5165\u53E3\uFF1A/api/v4/site/ping
         }
       }
     </style>
-    <link rel="preload" as="script" crossorigin href="/assets/index-BgJhqZxa.js">
-  <script fetchpriority="high" async type="module" crossorigin src="/assets/index-BgJhqZxa.js"></script>
+    <link rel="preload" as="script" crossorigin href="/assets/index-BVV0F39y.js">
+  <script fetchpriority="high" async type="module" crossorigin src="/assets/index-BVV0F39y.js"></script>
     <link rel="modulepreload" crossorigin href="/assets/common-5dK6VpSw.js">
     <link rel="modulepreload" crossorigin href="/assets/react-CW8BlT3f.js">
     <link rel="stylesheet" crossorigin href="/assets/react-4-pFdlfx.css" media="print" onload="this.media='all'">
@@ -2615,53 +2615,6 @@ API \u5165\u53E3\uFF1A/api/v4/site/ping
   } else {
     load();
   }
-})();</script>
-  <script>/* __edge_self_heal */
-(function () {
-  var KEY = 'edge:selfheal';
-
-  // \u5206\u7247\u52A0\u8F7D\u5931\u8D25\uFF1A\u90E8\u7F72\u6362\u4E86\u524D\u7AEF\u540E\uFF0C\u8001\u9875\u9762\u91CC\u7684\u5165\u53E3\u4ECD\u6307\u5411\u5DF2\u88AB\u5220\u9664\u7684 chunk\uFF1B
-  // \u52A0\u4E0A Assets \u7684 SPA \u56DE\u843D\u4F1A\u628A index.html \u5F53\u6210 JS \u8FD4\u56DE\uFF0C\u52A8\u6001 import \u76F4\u63A5\u62A5
-  // "Failed to fetch dynamically imported module"\u3002\u8FD9\u91CC\u6CE8\u9500 Service Worker\u3001
-  // \u6E05\u7A7A Cache Storage\uFF0C\u518D\u6574\u9875\u91CD\u8F7D\u4E00\u6B21\uFF0C\u62FF\u5230\u65B0\u7684 index.html \u548C\u5F53\u524D\u6784\u5EFA\u7684\u5206\u7247\u3002
-  // sessionStorage \u515C\u5E95\uFF0C\u53EA\u81EA\u6108\u4E00\u6B21\uFF0C\u907F\u514D\u6B7B\u5FAA\u73AF\u3002
-  function heal() {
-    if (sessionStorage.getItem(KEY) === '1') return;
-    sessionStorage.setItem(KEY, '1');
-    var reload = function () { location.reload(); };
-    var clearCaches = function () {
-      if (!('caches' in window)) { reload(); return; }
-      caches.keys().then(function (keys) {
-        return Promise.all(keys.map(function (k) { return caches.delete(k); }));
-      }).then(reload, reload);
-    };
-    if (!('serviceWorker' in navigator) || !navigator.serviceWorker.getRegistrations) {
-      clearCaches();
-      return;
-    }
-    navigator.serviceWorker.getRegistrations().then(function (regs) {
-      return Promise.all(regs.map(function (r) { return r.unregister(); }));
-    }).then(clearCaches, clearCaches);
-  }
-
-  window.addEventListener('vite:preloadError', function (e) {
-    if (e && e.preventDefault) e.preventDefault();
-    heal();
-  });
-
-  if (!('serviceWorker' in navigator) || !navigator.serviceWorker.getRegistration) return;
-  setTimeout(function () {
-    var root = document.getElementById('root');
-    if (root && root.childElementCount > 0) return; // \u5E94\u7528\u6B63\u5E38\u8D77\u6765\u4E86
-    navigator.serviceWorker.getRegistration().then(function (reg) {
-      if (!reg || !reg.waiting) return; // \u6CA1\u6709\u5F85\u6FC0\u6D3B\u7684\u65B0\u7248\u672C\u5C31\u4E0D\u52A8
-      sessionStorage.setItem(KEY, '1');
-      reg.waiting.postMessage({ type: 'SKIP_WAITING' });
-      // \u4E0D\u7528\u7B49 controllerchange\uFF1Asw.js \u6CA1\u5F00 clientsClaim\uFF0C\u73B0\u6709\u9875\u9762\u4E0D\u4F1A\u7ACB\u523B\u6362
-      // controller\uFF0C\u4F46 reload \u4E4B\u540E\u53D1\u8D77\u7684\u5BFC\u822A\u4E00\u5B9A\u8D70\u5DF2\u6FC0\u6D3B\u7684\u65B0\u7248\u672C\u3002
-      setTimeout(function () { location.reload(); }, 800);
-    }).catch(function () {});
-  }, 6000);
 })();</script>
 </body>
   
