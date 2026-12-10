@@ -31,7 +31,7 @@
 import type { Env } from '../env';
 import { encodeCopyText } from '../lib/pgCopy';
 import { sqlForUrl, withRetry, type Sql } from './index';
-import { backupDatabaseUrls, primaryDatabaseUrl } from './index';
+import { auditDomainUrl, backupDatabaseUrls, metadataDomainUrl, primaryDatabaseUrl } from './index';
 
 /**
  * 需要同步的表，按「被引用 → 引用者」顺序排列。
@@ -279,6 +279,22 @@ export async function syncDatabases(env: Env, options: SyncOptions = {}): Promis
       .map((s) => s.trim())
       .filter(Boolean),
   );
+
+  // ⚠️ 分域表必须跳过，否则同步会**清空备库**：
+  //
+  // 配了 AUDIT_DB / METADATA_DB 时，domainBootstrap 搬完存量会执行
+  // `DELETE FROM audit_logs` / `DELETE FROM metadata` 清空主库侧
+  // （见 domainBootstrap.ts 的 copyAndPurge），此后主库上这两张表恒为空
+  // 而数据全在各自的域库。复制流程是「读主库 → TRUNCATE 备库 → 灌入」，
+  // 于是每次构建同步都会拿空表把备库存量冲掉 —— 审计日志与文件元数据
+  // 在备库上凭空消失，且报告里显示「0 行」看起来一切正常。
+  //
+  // 这两张表的数据来源是域库，不在「主库 → 备库」这条链路上；域库自身
+  // 的备份策略由数据库服务商负责，不归本模块管。
+  const shardedTables = new Set<string>();
+  if (auditDomainUrl(env)) shardedTables.add('audit_logs');
+  if (metadataDomainUrl(env)) shardedTables.add('metadata');
+  for (const t of shardedTables) skipSet.add(t);
   const onlySet = options.only?.length ? new Set(options.only) : null;
 
   const report: SyncReport = {
@@ -312,7 +328,11 @@ export async function syncDatabases(env: Env, options: SyncOptions = {}): Promis
     for (const table of TABLES) {
       if (onlySet && !onlySet.has(table)) continue;
       if (skipSet.has(table)) {
-        log(`  - ${table}：按配置跳过`);
+        log(
+          shardedTables.has(table)
+            ? `  - ${table}：跳过（该表已分域，数据在独立域库，不在主备同步链路上）`
+            : `  - ${table}：按配置跳过`,
+        );
         continue;
       }
       const r = await syncTable(primary, backupSql, table);
