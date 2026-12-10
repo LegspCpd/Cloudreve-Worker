@@ -2086,6 +2086,16 @@ export class EntityRepo {
     return rows[0] ? normalizeEntity(rows[0]) : null;
   }
 
+  /** 批量取实体（一次往返）。管理端「批量删实体」要先看引用计数，别 N 次单查。 */
+  async byIds(ids: number[]): Promise<EntityRow[]> {
+    if (ids.length === 0) return [];
+    const rows = (await this.sql`
+      SELECT * FROM entities
+      WHERE id = ANY(${ids}::int[]) AND deleted_at IS NULL
+    `) as Record<string, unknown>[];
+    return rows.map(normalizeEntity);
+  }
+
   async create(args: {
     type: number;
     source: string;
