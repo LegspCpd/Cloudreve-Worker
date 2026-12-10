@@ -11,6 +11,7 @@
  */
 import { Hono } from 'hono';
 import type { AppBindings } from '../middleware/app';
+import { safeFetch } from '../lib/ssrf';
 import { ctxOf } from '../middleware/app';
 import { ok, fail } from '../lib/response';
 import { AppError, Err } from '../lib/errors';
@@ -731,7 +732,9 @@ async function verifyCaptchaInner(
     const secret = ctx.settings.get('captcha_cap_secret_key', '');
     if (!instance || !siteKey || !secret || !ticket) return false;
     try {
-      const res = await fetch(`${instance}/${siteKey}/siteverify`, {
+      // ⚠️ instance 来自站点设置（管理员可填任意地址），裸 fetch 等于开 SSRF
+      // 通道打内网。Turnstile / reCAPTCHA 是硬编码官方域名，只有这一处需要过校验。
+      const res = await safeFetch(`${instance}/${siteKey}/siteverify`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ secret, response: ticket }),
