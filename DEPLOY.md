@@ -332,7 +332,28 @@ curl -X POST https://pan.example.com/api/v4/share/<shareId> \
 
 想手动触发一次：Cloudflare → Worker → 触发器 → Cron。
 
-## 10. Windows 桌面客户端
+## 10. EdgeOne 部署
+
+CI 会把同一份产物发到两个站，各发一次。GitHub → Settings → Secrets and variables → Actions 里加：
+
+| Secret | 对应 | 站点 |
+|---|---|---|
+| `EO_ID` / `EO_KEY` | 腾讯云 SecretId / SecretKey | 国内站 edgeone.cloud.tencent.com |
+| `EO_GOL_ID` / `EO_GOL_KEY` | 腾讯云 SecretId / SecretKey | 国际站 pages.edgeone.ai |
+
+只配一组就只发那个站。
+
+Variables（不是 Secret）里可选：
+
+| 变量 | 作用 |
+|---|---|
+| `EO_ZONE_ID` / `EO_GOL_ZONE_ID` | Makers 工作空间 ID。不填就用 `DescribeZones` 自动查 |
+| `EDGEONE_PROJECT` | 项目名，默认 `cloudreve-worker-edgeone` |
+| `EDGEONE_ENV` | 环境 slug，默认 `Production` |
+
+EdgeOne 项目必须是「直接上传」类型。绑着 Git 集成的项目，push 会在平台上再构建一次，可能把这次上传的内容覆盖回旧版。
+
+## 11. Windows 桌面客户端
 
 官方客户端走的是 Windows Cloud Files API，不是 WebDAV。
 
@@ -341,11 +362,11 @@ curl -X POST https://pan.example.com/api/v4/share/<shareId> \
 - 打开同步根报**「云操作不成功」**：服务端文件响应缺 `path` 字段导致目录枚举失败（已修）。
 - 添加时报 **Failed to start drive**：这是 Windows 本地的问题，跟服务端没关系。先在客户端里把已有网盘移除，删掉或换一个空目录，重启客户端再添加。
 
-## 11. 更新
+## 12. 更新
 
 Workers Builds 会在仓库有新提交时自动重新部署。你是 fork 的话，在 GitHub 上 Sync fork，或者到 Cloudflare 手动 Retry deployment。
 
-## 12. 排错
+## 13. 排错
 
 | 现象 | 怎么回事 |
 |---|---|

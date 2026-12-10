@@ -170,6 +170,27 @@ function patchFingerprint(variant = VARIANT) {
  */
 const RELEASE_ASSET = `${VARIANT}-frontend-${COMMIT.slice(0, 7)}-${patchFingerprint()}.tar.gz`;
 
+/**
+ * 本地产物版本戳。
+ *
+ * 「frontend/index.html 存在就直接复用」是快路径，但它分不清「同一份包」和
+ * 「上一代的包」。本地拿旧包生成产物，CI 用新包重算一次就是 diff，于是每次
+ * push 都会追加一条 `[skip ci]` 产物提交 —— Cloudflare 构建面板上那条被跳过
+ * 的重复记录，以及仓库产物在两个前端变体之间来回跳，都是这个引起的。
+ *
+ * 戳里记「这份产物对应的包名」。匹配就复用（上游和补丁都没动，不该白下 16MB），
+ * 不匹配才重新获取。
+ */
+const STAMP = path.join(TARGET, '.artifact');
+
+function writeStamp(value) {
+  try {
+    writeFileSync(STAMP, `${value}\n`);
+  } catch {
+    /* 戳写不进去不影响产物本身 */
+  }
+}
+
 // `node scripts/fetch-frontend.mjs --asset-name [variant]`：只打印包名，给 CI 用，
 // 避免 CI 里再复刻一遍命名规则（复刻必然漂移）。
 // 传 variant 时临时覆盖环境变量，让工作流能一次拿到三个版本的包名。
@@ -752,10 +773,16 @@ function postProcess() {
 }
 
 // --- 1. 已有产物 ---
+// 只有「戳 == 当前应得的包名」才算命中。旧包或别的变体留下的 frontend/ 直接作废，
+// 否则本地和 CI 会各用一份前端，产物永远对不上。
 if (existsSync(path.join(TARGET, 'index.html'))) {
-  console.log(`  frontend/ already present (${VARIANT}), re-applying placeholder fill.`);
-  postProcess();
-  process.exit(0);
+  const stamp = existsSync(STAMP) ? readFileSync(STAMP, 'utf8').trim() : '';
+  if (stamp === RELEASE_ASSET) {
+    console.log(`  frontend/ already present (${VARIANT}), re-applying placeholder fill.`);
+    postProcess();
+    process.exit(0);
+  }
+  console.log(`  frontend/ is stale (${stamp || 'no stamp'} != ${RELEASE_ASSET}) - refetching.`);
 }
 console.log('  frontend/ not found - fetching frontend bundle...');
 cleanup();
@@ -796,6 +823,7 @@ try {
         } catch (e) {
           console.log(`  (placeholder fill / header injection failed, frontend itself is fine - continuing: ${e?.message || e}）`);
         }
+        writeStamp(RELEASE_ASSET);
         console.log('✅ frontend ready (from Release bundle).');
         process.exit(0);
       }
@@ -922,5 +950,8 @@ rmSync(TARGET, { recursive: true, force: true });
 cpSync(built, TARGET, { recursive: true });
 cleanup();
 postProcess();
+// 源码构建的产物与 Release 包不是同一份字节，戳成独立标记：下次不会误判成
+// 「Release 包已就位」，但也只在同变体同补丁指纹下复用。
+writeStamp(`source:${VARIANT}:${patchFingerprint()}`);
 
 console.log(`✅ frontend ready: ${TARGET}`);

@@ -10,15 +10,21 @@
  * 环境变量（两种凭据二选一，都有时优先 Token）：
  *   EDGEONE_API_TOKEN             Makers 控制台的 API Token
  *   或
- *   TENCENTCLOUD_SECRET_ID        腾讯云 SecretId
- *   TENCENTCLOUD_SECRET_KEY       腾讯云 SecretKey
- *   EDGEONE_MAKERS_ZONE_ID        Makers 工作空间 ZoneId（缺省时用
- *                                 DescribeZones 按 zone-type=pages 自动查）
+ *   EO_ID / EO_KEY                中国大陆站（edgeone.cloud.tencent.com）
+ *   EO_GOL_ID / EO_GOL_KEY        国际站（pages.edgeone.ai）
+ *                                 ID = 腾讯云 SecretId，KEY = SecretKey。
+ *                                 一次进程只认一组，两站都部署就各跑一次。
+ *                                 旧的 TENCENTCLOUD_SECRET_ID/KEY 仍兼容。
+ *   EO_ZONE_ID                    Makers 工作空间 ZoneId（缺省时用
+ *                                 DescribeZones 按 zone-type=pages 自动查；
+ *                                 旧名 EDGEONE_MAKERS_ZONE_ID 仍兼容）
  *
  * 其它：
  *   EDGEONE_PROJECT        项目名，默认 cloudreve-worker-edgeone
  *   EDGEONE_ENV            部署环境 slug，默认 Production
- *   EDGEONE_REGION         china | global，默认 global
+ *   EDGEONE_REGION         china | global，默认 global。
+ *                          同时决定用哪一组凭据、调哪个 API 端点
+ *                          （国际站是 teo.intl.tencentcloudapi.com）
  *   EDGEONE_PUBLISH_DIR    待部署目录，默认 edgeone-publish
  *
  * 用法：node scripts/deploy-edgeone.mjs [--dry-run]
@@ -31,10 +37,10 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DRY = process.argv.includes('--dry-run');
 
-const SECRET_ID = (process.env.TENCENTCLOUD_SECRET_ID ?? '').trim();
-const SECRET_KEY = (process.env.TENCENTCLOUD_SECRET_KEY ?? '').trim();
+const SECRET_ID = (process.env.EO_ID ?? process.env.TENCENTCLOUD_SECRET_ID ?? '').trim();
+const SECRET_KEY = (process.env.EO_KEY ?? process.env.TENCENTCLOUD_SECRET_KEY ?? '').trim();
 const API_TOKEN = (process.env.EDGEONE_API_TOKEN ?? '').trim();
-let ZONE_ID = (process.env.EDGEONE_MAKERS_ZONE_ID ?? '').trim();
+let ZONE_ID = (process.env.EO_ZONE_ID ?? process.env.EDGEONE_MAKERS_ZONE_ID ?? '').trim();
 const PROJECT_NAME = (process.env.EDGEONE_PROJECT ?? 'cloudreve-worker-edgeone').trim();
 const ENV_SLUG = (process.env.EDGEONE_ENV ?? 'Production').trim();
 const REGION = (process.env.EDGEONE_REGION ?? 'global').trim();
@@ -52,7 +58,9 @@ function die(msg) {
 // 自动建一个 zone，DescribeZones 按 zone-type=pages 过滤即可。
 // ---------------------------------------------------------------------------
 
-const TEO_HOST = 'teo.tencentcloudapi.com';
+// 国际站（pages.edgeone.ai）的 API 端点是 .intl 子域，国内站没有。
+// 用错域名查 ZoneId 会返回鉴权失败，看起来像密钥问题，其实只是走错了站。
+const TEO_HOST = REGION === 'china' ? 'teo.tencentcloudapi.com' : 'teo.intl.tencentcloudapi.com';
 const TEO_SERVICE = 'teo';
 const TEO_VERSION = '2022-09-01';
 const TEO_CONTENT_TYPE = 'application/json; charset=utf-8';
@@ -176,7 +184,10 @@ async function main() {
     die(
       '没有部署凭据。二选一：\n' +
         '  · EDGEONE_API_TOKEN（Makers 控制台 → 设置 → API Token）\n' +
-        '  · TENCENTCLOUD_SECRET_ID + TENCENTCLOUD_SECRET_KEY（腾讯云 CAM 密钥，可再加 EDGEONE_MAKERS_ZONE_ID）',
+        '  · EO_ID + EO_KEY（国内站，edgeone.cloud.tencent.com）\n' +
+        '    EO_GOL_ID + EO_GOL_KEY（国际站，pages.edgeone.ai）\n' +
+        '    ID 填腾讯云 SecretId，KEY 填 SecretKey；可再加 EO_ZONE_ID 指定工作空间。\n' +
+        `    当前 region=${REGION}，用来决定读哪一组和调哪个 API 端点。`,
     );
   }
 

@@ -54,7 +54,9 @@ console.log('▶ [2/3] assembling dist/ (outputDirectory)…');
   }
   rmSync(out, { recursive: true, force: true });
   mkdirSync(out, { recursive: true });
-  cpSync(src, out, { recursive: true });
+  // filter：frontend/.artifact 是 fetch-frontend 记的包版本戳，属于构建元数据，
+  // 别跟着静态资源一起发到站点根目录。
+  cpSync(src, out, { recursive: true, filter: (p) => !p.endsWith('.artifact') });
   console.log(`  copied ${src} → ${out}`);
 }
 

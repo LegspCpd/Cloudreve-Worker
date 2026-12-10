@@ -22,6 +22,15 @@ on:
 permissions:
   contents: write
 
+# ⚠️ 必须和 ci.yml 的 Build Check 用同一个前端变体（那里钉死 cloudflare）。
+# 不设的话 fetch-frontend 走平台默认 → vanilla 包，产物内联的 index.html
+# 与入库的 cloudflare 产物不同，于是每次 push 都会发现 diff 并追加一条
+# `chore: 同步 EdgeOne 云函数产物 [skip ci]`。那条提交在 Cloudflare 的
+# 构建面板上表现为「与上一条同名、被跳过」的重复记录，产物还会在两个
+# 变体之间来回横跳。
+env:
+  FRONTEND_VARIANT: cloudflare
+
 jobs:
   sync:
     runs-on: ubuntu-latest
