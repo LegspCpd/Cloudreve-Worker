@@ -983,6 +983,14 @@ export class FileSystemService {
       isTrashRoot || uri.fsType === FileSystemType.SharedWithMe;
 
     t0 = performance.now();
+    // metadata 条件要跨库：`metadata` 可能落在独立域库（DATABASE_URL_3），
+    // 而 files 在主库 —— 跨库没法 JOIN。配了分域时先在域库上把候选 file_id
+    // 查出来，再交给 searchUnder 做 `f.id = ANY(...)` 过滤。
+    // 未分域时传 undefined，searchUnder 沿用主库内的 EXISTS，行为完全不变。
+    const metaFileIds =
+      canSearch && searchFilters!.metas.length > 0 && this.ctx.metadataDomainSeparated
+        ? await this.ctx.metadata.fileIdsMatching(searchFilters!.metas)
+        : undefined;
     const [listed, parentPath] = canSearch
       ? await Promise.all([
           this.ctx.files.searchUnder({
@@ -997,6 +1005,7 @@ export class FileSystemService {
             pageSize,
             orderBy: params.orderBy,
             orderDirection: params.orderDirection,
+            metaFileIds,
           }),
           this.parentPathOf(dir),
         ])
