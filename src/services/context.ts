@@ -289,13 +289,23 @@ export class AppContext {
       if (fence.valid()) await coloCachePutJson(`grouppol:${u.group_users}`, policies, 600);
       return policies;
     }
-    if (!user) return [await this.resolvePolicy(null)];
-    return policies;
+    // 组没绑任何策略：按文档契约回落到 resolvePolicy 的默认链。
+    //
+    // ⚠️ 这一步**不能**按「调用方传没传 user」分叉。原来写的是
+    // `if (!user) return [await this.resolvePolicy(null)]; return policies;`
+    // —— 于是同一个用户在两个入口看到两份不同的策略集：
+    //   · assertPolicyAllowed（内部无参调用）→ 走兜底 → 拿到 [默认策略]
+    //   · 列目录（routes/user.ts 传了 ctx.user）→ 拿到 []
+    // 「组没绑策略」时上传侧放行的策略与列表展示的对不上，而且兜底会把一个
+    // 用户本不该有的默认策略当成「允许」。现在两条路径统一走默认链。
+    return [await this.resolvePolicy(null)];
   }
 
   /** 校验 policyId 属于当前用户组的策略集；不属于抛 40035。 */
   async assertPolicyAllowed(policyId: number): Promise<StoragePolicyRow> {
-    const allowed = await this.groupPolicies();
+    // 必须基于**当前用户**的策略集，不能无参调用 —— 无参会落到匿名兜底分支，
+    // 让组未绑定策略的用户意外获得默认策略的上传权限。
+    const allowed = await this.groupPolicies(this.requireUser());
     const hit = allowed.find((p) => p.id === policyId);
     if (!hit) throw new AppError(40035, 'Storage policy not allowed for this group');
     return hit;
