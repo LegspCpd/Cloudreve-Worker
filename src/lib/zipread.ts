@@ -101,27 +101,26 @@ export async function readCentralDirectory(
   const tailStart = Math.max(0, fileSize - EOCD_MAX_TAIL);
   const tail = await read(tailStart, fileSize - 1);
 
-  // 从尾部向前扫 EOCD 魔数
+  // 从尾部向前扫 EOCD 魔数。ZIP 注释里可以合法包含魔数字节，所以每个
+  // 候选都必须同时满足：注释长度与文件尾部吻合、中央目录正好在 EOCD 之前。
+  // 否则一个伪造的 EOCD 能指向任意偏移，读穿存储后端或伪造目录项。
   let eocd = -1;
+  let entryCount = 0;
+  let cdSize = 0;
+  let cdOffset = 0;
   for (let i = tail.length - EOCD_MIN; i >= 0; i--) {
-    if (u32(tail, i) === 0x06054b50) {
-      eocd = i;
-      break;
-    }
+    if (u32(tail, i) !== 0x06054b50) continue;
+    const commentLen = u16(tail, i + 20);
+    if (i + EOCD_MIN + commentLen !== tail.length) continue;
+    entryCount = u16(tail, i + 10);
+    cdSize = u32(tail, i + 12);
+    cdOffset = u32(tail, i + 16);
+    if (entryCount === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) continue;
+    if (cdOffset + cdSize !== tailStart + i) continue;
+    eocd = i;
+    break;
   }
   if (eocd < 0) throw new ZipError('End of central directory not found (not a zip file?)');
-
-  const entryCount = u16(tail, eocd + 10);
-  const cdSize = u32(tail, eocd + 12);
-  const cdOffset = u32(tail, eocd + 16);
-
-  if (entryCount === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
-    throw new ZipError('ZIP64 archives are not supported');
-  }
-
-  if (cdOffset + cdSize > fileSize) {
-    throw new ZipError('Corrupt central directory (offset out of range)');
-  }
 
   const cd = await read(cdOffset, cdOffset + cdSize - 1);
   const entries: ZipEntry[] = [];
