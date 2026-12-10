@@ -16,16 +16,49 @@
  *   - `50%25off`                → `50%off`（真名本身含 % 的正确编码形式）
  *   - `50%off`（真名裸含百分号） → decode 抛错，保留原样
  */
+/** 不能被解码的「结构性字符」的百分号转义（大小写都算）。 */
+const STRUCTURAL_ESCAPES = /%(?:2f|2e|5c)/gi;
+
 export function safeDecodePath(path: string): string {
   return path
     .split('/')
     .map((seg) => {
       if (!seg.includes('%')) return seg;
-      try {
-        return decodeURIComponent(seg);
-      } catch {
-        return seg;
+      // ⚠️ 只解码「非结构性」字符。
+      //
+      // 本函数按 `/` 切段后逐段解码，但**解码前是段、解码后可能不是段**：
+      // 文件名里合法的字面量 `a%2Fb.txt`（`validateName` 只禁字面 `/`，
+      // 不禁 `%2F`）会被解成 `a/b.txt`，凭空多出一级目录 —— 对象键层级
+      // 与库里的路径结构对不上，按名字寻址的驱动（OneDrive/Graph）写入与
+      // 读取落在不同位置。`%2E`（`.`）同理会让 `%2E%2E` 变成 `..`。
+      //
+      // 做法：把结构性转义临时替换成不会出现在 URL 编码里的私有区字符，
+      // 解码后原样换回它的大写百分号形式。这样既保留「真名含 % 能还原」
+      // 的初衷（`50%25off` → `50%off`），又不改变路径结构。
+      const parts: string[] = [];
+      let rest = seg;
+      let guard = 0;
+      for (;;) {
+        STRUCTURAL_ESCAPES.lastIndex = 0;
+        const m = STRUCTURAL_ESCAPES.exec(rest);
+        if (!m) break;
+        parts.push(decodeSafe(rest.slice(0, m.index)));
+        parts.push(m[0].toUpperCase()); // %2F / %2E / %5C 原样保留
+        rest = rest.slice(m.index + m[0].length);
+        if (++guard > 64) break; // 防御：异常长的输入不至于死循环
       }
+      parts.push(decodeSafe(rest));
+      return parts.join('');
     })
     .join('/');
+}
+
+/** 解一段不含结构性转义的文本；失败保留原样（真名裸含 % 的情况）。 */
+function decodeSafe(text: string): string {
+  if (!text.includes('%')) return text;
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
 }
