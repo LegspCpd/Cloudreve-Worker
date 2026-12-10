@@ -75,6 +75,23 @@ import { DEFAULT_SETTINGS } from '../settings/defaults';
 import type { HashIDCodec } from '../lib/hashid';
 import type { GroupRow, StoragePolicyRow } from '../db/types';
 
+/**
+ * 不允许通过接口读取或写入的设置键。
+ *
+ * `secret_key` 是 JWT 签名密钥（被改掉会导致全部会话失效）；
+ * `siteID` / `hash_id_salt` 与存量 hashid、直链绑定。
+ *
+ * ⚠️ 读（GET /admin/settings 补默认值）与写（PATCH 忽略传入值）**必须用同一份
+ * 集合**。以前两处各自写死了一份 `new Set([...])`，新增一个密钥键时只要漏改
+ * 一边，就会出现「能读出来但改不掉」或更糟的「能改掉敏感键」—— 这类不一致
+ * 在代码审查里极难看出，所以收到一处。
+ */
+const SETTINGS_SECRET_KEYS: ReadonlySet<string> = new Set([
+  'secret_key',
+  'siteID',
+  'hash_id_salt',
+]);
+
 export const adminRoutes = new Hono<AppBindings>();
 
 /**
@@ -380,12 +397,11 @@ adminRoutes.patch('/settings', async (c) => {
   // 生成类键不允许通过接口改写：secret_key 是 JWT 签名密钥，被改掉会导致
   // 全部会话失效；siteID / hash_id_salt 与存量 hashid/直链绑定。上游对
   // secret_key 的做法是强制随机重写，这里直接忽略前端传入的值。
-  const PROTECTED_KEYS = new Set(['secret_key', 'siteID', 'hash_id_salt']);
 
   const sql = (await import('../db')).getSql(ctx.env);
 
   // 先读旧值用于归档 —— 归档要的是「被覆盖前是什么」，必须在 UPDATE 之前读。
-  const keys = Object.keys(raw).filter((k) => !PROTECTED_KEYS.has(k));
+  const keys = Object.keys(raw).filter((k) => !SETTINGS_SECRET_KEYS.has(k));
   const oldRows = keys.length
     ? ((await sql`SELECT name, value FROM settings WHERE name = ANY(${keys})`) as {
         name: string;
@@ -396,7 +412,7 @@ adminRoutes.patch('/settings', async (c) => {
 
   const saved: Record<string, string> = {};
   for (const [key, value] of Object.entries(raw)) {
-    if (PROTECTED_KEYS.has(key)) continue;
+    if (SETTINGS_SECRET_KEYS.has(key)) continue;
     const strValue = typeof value === 'string' ? value : JSON.stringify(value);
 
     // siteURL 预处理对齐上游 siteUrlPreProcessor：逗号分隔 URL 列表逐个规范化
