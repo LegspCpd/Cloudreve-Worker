@@ -234,6 +234,18 @@ jobs:
             node "$f"
           done
 
+      # test/*.mjs 由上面这一步统一执行 —— 新增契约测试放进 test/ 会自动跑到。
+      # 下面这些脚本指向 test/ 之外（scripts/*.mjs），显式点名，避免出现
+      # 「package.json 里加了脚本、但没有任何 workflow 触达」的静默漏跑。
+      - name: Package test scripts (scripts/)
+        run: |
+          set -euo pipefail
+          npm run test:dav
+          npm run test:dav-protocol
+          npm run test:dav-password
+          npm run test:dav-locks
+          npm run test:archive-wal
+
   # -------------------------------------------------------------------------
   # Repo structure (push / pull_request / dispatch)
   # -------------------------------------------------------------------------

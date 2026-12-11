@@ -206,6 +206,35 @@ const WIN11_PROPFIND = `<?xml version="1.0" encoding="utf-8" ?>
   });
   check('Windows 11 PROPFIND 回 207', r.status === 207, String(r.status));
   check('响应里有 404 propstat', r.text.includes('HTTP/1.1 404 Not Found'), 'no 404 propstat');
+  // ⚠️ 光做字符串匹配抓不到「未绑定的命名空间前缀」。
+  // 必须真的把响应当 XML 解析一遍：任何前缀没在根元素（或祖先）上声明，
+  // Windows 会直接判整个 207 无效 —— 那时挂载照样失败，只是换了原因。
+  {
+    const rootTag = (r.text.match(/<D:multistatus[^>]*>/) || [])[0] ?? '';
+    const declared = new Set(
+      [...rootTag.matchAll(/xmlns:([A-Za-z_][\w.-]*)\s*=/g)].map((m) => m[1]),
+    );
+    declared.add('D'); // 根元素上的 D 也算（上面正则已抓，兜底）
+    const used = new Set(
+      [...r.text.matchAll(/<([A-Za-z_][\w.-]*):[A-Za-z_]/g)].map((m) => m[1]),
+    );
+    const unbound = [...used].filter((pfx) => !declared.has(pfx));
+    check('响应里每个命名空间前缀都在根元素上声明过（否则 207 是非法 XML）',
+      unbound.length === 0, 'unbound: ' + unbound.join(','));
+
+    // 真的解析一遍：用 DOMParser 不可用（Workers/Node 无），改用最小的
+    // 良构性检查 —— 标签配对 + 前缀已声明（上面已做）。
+    const open = [...r.text.matchAll(/<([A-Za-z_][\w.:-]*)(?:\s[^>]*)?>/g)]
+      .filter((m) => !m[0].endsWith('/>'));
+    const close = [...r.text.matchAll(/<\/([A-Za-z_][\w.:-]*)>/g)].map((m) => m[1]);
+    const openNames = open.map((m) => m[1]);
+    // 第一个是 XML 声明，跳过；multistatus 是根
+    const selfClosed = [...r.text.matchAll(/<([A-Za-z_][\w.:-]*)(?:\s[^>]*)?\/>/g)].length;
+    check('标签结构基本平衡（开标签数 == 闭标签数）',
+      openNames.length === close.length,
+      `open=${openNames.length} close=${close.length} selfClosed=${selfClosed}`);
+  }
+
   // 精确切出「404 那个 propstat」里的 prop 内容，别用宽泛的 \s* 跨块匹配。
   const notFoundBlock = (() => {
     const parts = r.text.split('<D:propstat>');

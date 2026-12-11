@@ -38,6 +38,7 @@ import type { FileRow } from '../db/types';
 import type { DavAccountRow } from '../db/repo';
 import { BooleanSet, GroupPermission, FileType } from '../lib/boolset';
 import { parseBasicAuth } from '../lib/basicAuth';
+import { readBodyLimited } from '../lib/bodyLimit';
 import { RATE_LIMITS, clientIp, clientIpTrusted, hitRateLimit } from '../lib/rateLimit';
 import {
   CodeFileNotFound,
@@ -109,6 +110,15 @@ const PROPFIND_MAX = 5000;
  * （见响应里的 X-Dav-Error），**绝不静默截断**。
  */
 const PROPFIND_INFINITY_MAX = 20000;
+
+/**
+ * PROPFIND 请求体的上限。
+ *
+ * 正常的 PROPFIND body 只有几百字节（<D:propfind><D:prop>…</D:prop></D:propfind>）。
+ * 64 KiB 足够容纳任何真实客户端的属性清单，同时挡住「POST 几 MB 把 isolate
+ * 内存吃光」的形态 —— 与其它读 body 的路由保持一致（smtp/slave 同理）。
+ */
+const PROPFIND_MAX_BODY = 64 * 1024;
 
 /** 拼一个已解码的 DAV 路径：父路径 + 子项名（父为 '/' 时不重复斜杠）。 */
 function joinDecoded(parent: string, name: string): string {
@@ -341,6 +351,34 @@ function davResponseXml(args: {
  * 用正则而不是 XML 解析器：请求体很小（几百字节），而 Workers 里没有
  * DOMParser。属性名只允许 XML 名字字符，不会误吞其它内容。
  */
+/**
+ * 从 PROPFIND 请求体里抽出 `xmlns:PREFIX="URI"` 声明。
+ *
+ * ⚠️ 必须做这一步：我们把客户端点名的属性原样回显（`<ns1:Win32FileAttributes/>`），
+ * 但响应文档的根元素只声明了 `xmlns:D="DAV:"`。没声明的前缀是**不合法的 XML**，
+ * Windows 会把整个 207 判为解析失败 —— 那就从「属性缺失」变成了「文档坏了」，
+ * 挂载照样不可用，只是换了个原因。
+ *
+ * 只接受安全字符集（NCName 的前缀 + 不含引号的 URI），避免把请求体原样
+ * 拼进响应导致 XML 注入。
+ */
+function parseNamespaceDecls(body: string | null | undefined): Array<[string, string]> {
+  if (!body) return [];
+  const out: Array<[string, string]> = [];
+  const seen = new Set<string>();
+  const re = /xmlns:([A-Za-z_][\w.-]*)\s*=\s*(["'])([^"'<>\s]{1,512})\2/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(body)) !== null) {
+    const prefix = m[1]!;
+    if (prefix === 'D' || prefix === 'd' || prefix === 'xml' || prefix === 'xmlns') continue;
+    if (seen.has(prefix)) continue;
+    seen.add(prefix);
+    out.push([prefix, m[3]!]);
+    if (out.length >= 16) break;
+  }
+  return out;
+}
+
 function parseRequestedProps(body: string | null | undefined): string[] | undefined {
   if (!body) return undefined;
   const propBlock = /<([A-Za-z_][\w.-]*:)?prop\b[^>]*>([\s\S]*?)<\/\1?prop>/i.exec(body);
@@ -358,8 +396,8 @@ function parseRequestedProps(body: string | null | undefined): string[] | undefi
   return out.length > 0 ? out : undefined;
 }
 
-function multistatus(responses: string[]): string {
-  return `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">${responses.join('')}</D:multistatus>`;
+function multistatus(responses: string[], extraNs = ''): string {
+  return `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"${extraNs}>${responses.join('')}</D:multistatus>`;
 }
 
 // ---------------------------------------------------------------------------
@@ -419,7 +457,16 @@ davRoutes.on('PROPFIND', '*', async (c) => {
 
   // 客户端点名的属性（Windows 11 会带一堆 MS 扩展）。不支持的要在 404
   // propstat 里明确回报，否则 Explorer 分不清「没值」和「不支持」。
-  const requestedProps = parseRequestedProps(await c.req.text().catch(() => ''));
+  //
+  // ⚠️ 请求体必须有大小上限：PROPFIND 的 body 通常只有几百字节，但没有任何
+  // 协议约束它不能是几 MB —— 和其它读 body 的路由一样用 readBytesLimited，
+  // 否则一个 POST 就能把 isolate 的内存吃光。
+  const propfindBody = await readBodyLimited(c.req.raw, PROPFIND_MAX_BODY).catch(() => '');
+  const requestedProps = parseRequestedProps(propfindBody);
+  // 把客户端用到的命名空间前缀声明到响应根元素上，否则回显的
+  // `<ns1:Win32FileAttributes/>` 是未绑定前缀，整个 207 变成非法 XML。
+  const nsDecls = parseNamespaceDecls(propfindBody);
+  const extraNs = nsDecls.map(([pfx, uri]) => ` xmlns:${pfx}="${escapeXml(uri)}"`).join('');
 
   const fs = new FileSystemService(ctx);
   let file: FileRow;
@@ -563,7 +610,7 @@ davRoutes.on('PROPFIND', '*', async (c) => {
     }
   }
 
-  const xml = multistatus(responses);
+  const xml = multistatus(responses, extraNs);
   // Windows WebClient 拒绝分块（Transfer-Encoding: chunked）的 WebDAV 响应，
   // 必须带显式 Content-Length；Workers 对字符串体通常会自动算，这里再显式保底。
   return c.body(xml, 207, {
