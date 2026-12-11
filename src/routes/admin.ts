@@ -61,6 +61,7 @@ import {
 } from '../lib/errors';
 import { invalidateSettings } from '../settings/provider';
 import { AuditRepo } from '../db/audit';
+import { logAudit } from '../services/audit';
 import { SUPPORTED_POLICY_TYPES, getStorageDriver, isNodeBoundPolicyType, isPolicyTypeSupported, isSelectablePolicyType } from '../storage';
 import { loadNodeById } from '../db/nodes';
 import { validateLoadBalanceSettings } from '../storage/loadBalance';
@@ -410,8 +411,9 @@ adminRoutes.patch('/settings', async (c) => {
   // 归档被覆盖的旧值 —— 只记录**真的变了**的键（没变的不产生噪声）。
   // 归档是增强能力：失败不影响保存结果，所以整体 try/catch 且不 await
   // 太久（用 ctx 的 waitUntil 更好，但这些值很小、KV put 很快）。
+  let changed: [string, string][] = [];
   try {
-    const changed = Object.entries(saved).filter(([k, v]) => oldValues.get(k) !== v);
+    changed = Object.entries(saved).filter(([k, v]) => oldValues.get(k) !== v) as [string, string][];
     if (changed.length) {
       const { archivePut } = await import('../services/archive');
       for (const [key, newValue] of changed) {
@@ -426,6 +428,31 @@ adminRoutes.patch('/settings', async (c) => {
     }
   } catch {
     // 归档失败绝不影响设置保存本身
+  }
+
+  // 安全类开关单独记一条审计：归档表能查「旧值是什么」，但事件流里看不出来
+  // 「谁把信任锚拧松了」。这几个键共同点是——一旦打开，攻击者不需要任何
+  // 额外的漏洞就能拿到账号：
+  //   oauth_auto_provision_external_redirect  授权码可被送到任意 https 外站
+  //   oidc_allow_unsigned_id_token            跳过 IdP 验签（本版已禁止登录/建号，
+  //                                           但仍会记录未验签尝试）
+  //   oidc_auto_link_by_email                 凭 IdP 声明的邮箱接管本地已有账号
+  //   email_active / oauth_*                   账号来源与可信度语义
+  // 只记 key 与前后值（都是 "0"/"1"/短字符串，不含密钥）。
+  const SECURITY_SETTINGS = new Set([
+    'oauth_auto_provision_external_redirect',
+    'oidc_allow_unsigned_id_token',
+    'oidc_auto_link_by_email',
+    'email_active',
+    'register_enabled',
+  ]);
+  for (const [key, newValue] of changed) {
+    if (!SECURITY_SETTINGS.has(key)) continue;
+    logAudit(ctx, 'settings_security_change', ctx.user?.id ?? null, {
+      key,
+      from: oldValues.get(key) ?? '',
+      to: newValue,
+    });
   }
 
   return ok(c, saved);

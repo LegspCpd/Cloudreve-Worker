@@ -172,7 +172,12 @@ export async function handleCallback(
   // --- 2. 用 JWKS 验签 id_token，并校验 iss/aud/exp/iat/nonce ---
   // 原来只解 payload 看 nonce，userinfo 里一个 email_verified:true 就能
   // 接管任意本地账号（含管理员）。信任锚必须是 IdP 私钥签过的 id_token。
-  const allowUnsigned = ctx.settings.getBool('oidc_allow_unsigned_id_token', false);
+  // 双闸门：运行时开关 + 部署级 env。后台把开关打开还不够，必须部署时显式
+  // 配 ALLOW_INSECURE_OIDC=1 才生效 —— 否则一个被盗的管理员会话就能把
+  // 「谁都能声称自己是任意 sub」这件事在线打开。
+  const allowUnsigned =
+    ctx.settings.getBool('oidc_allow_unsigned_id_token', false) &&
+    (ctx.env.ALLOW_INSECURE_OIDC ?? '').trim() === '1';
   // 未验签模式：只在「本地开发 / 自签 IdP」有用，绝不能用来登录既有账号。
   // 一旦进入这个模式，下面会硬性禁止绑定登录、管理员账号与邮箱自动关联。
   let unsignedMode = false;

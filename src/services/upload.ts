@@ -47,9 +47,10 @@ import {
 } from '../lib/errors';
 import { randomString, timingSafeEqual, uuidv4 } from '../lib/crypto';
 import {
-  encryptStream, importCtrKey, randomEncryptMetadata,
+  encryptStream, newEncryptMetadata, randomEncryptMetadata, resolveFileKey,
   deriveFileMasterKey, wrapEncryptMetadata,
 } from '../lib/encCrypto';
+import { aeadCipherLength, encryptAeadStream } from '../lib/encAead';
 import { extOf } from './savepath';
 import { isRelayEnabled, type UploadedPart, type UploadSession } from '../storage/types';
 import { publish } from './events';
@@ -859,13 +860,26 @@ export class UploadService {
     const shouldEncrypt =
       !!prevEntity?.enc_meta || (policy.settings?.encryption === true && !editPolicyRelay);
     let encMetaJson: string | null = null;
-    let putBody = body;
+    let putBody = exactLengthStream(body, length);
+    let storedSize = length;
     if (shouldEncrypt) {
-      const meta = randomEncryptMetadata();
-      const wrapKey = await deriveFileMasterKey(this.ctx.env, this.ctx.settings.secretKey);
-      encMetaJson = JSON.stringify(await wrapEncryptMetadata(meta, wrapKey));
-      const { key, iv } = await importCtrKey(meta, 'encrypt');
-      putBody = encryptStream(body, key, iv);
+      // New content follows the deployment's preference (encryption_aead_v2,
+      // default on = chunked AES-256-GCM). CTR stays readable for everything
+      // written before the switch; it is only used here when v2 is turned off
+      // explicitly, because it is a stream cipher with no integrity at all -
+      // anyone who can rewrite storage bytes can flip plaintext bits silently.
+      const master = await deriveFileMasterKey(this.ctx.env, this.ctx.settings.secretKey);
+      const meta = newEncryptMetadata(String(file.id), this.ctx.settings.getBool('encryption_aead_v2', true));
+      const resolved = await resolveFileKey(meta, 'encrypt', master);
+      encMetaJson = JSON.stringify(await wrapEncryptMetadata(meta, master));
+      if (resolved.kind === 'aead') {
+        putBody = encryptAeadStream(putBody, resolved.key, resolved.meta);
+        // AEAD frames carry 20 bytes of overhead per 64KiB block, so the stored
+        // object is longer than the plaintext the client declared.
+        storedSize = aeadCipherLength(length);
+      } else {
+        putBody = encryptStream(putBody, resolved.key, resolved.iv);
+      }
     }
 
     const entity = await this.ctx.entities.create({
@@ -878,12 +892,13 @@ export class UploadService {
     });
 
     // Content-Length 是客户端说的，不能信：声明小值、实际发大流，就能
-    // 绕过配额记账（容量按 length 预占，实际写入却是整条流）。包一层精确
-    // 长度断言，多了立刻中断、少了整条请求失败，绝不留「记账与实际不符」的实体。
+    // 绕过配额记账（容量按 length 预占，实际写入却是整条流）。长度断言包在
+    // 加密之前（plaintext 已被 exactLengthStream 包住），否则 AEAD 的帧开销
+    // 会让「收到多少字节」永远对不上声明值。
     await driver.put(
-      { savePath, fileName: file.name, size: length, mimeType, overwrite: false },
-      exactLengthStream(putBody, length),
-      length,
+      { savePath, fileName: file.name, size: storedSize, mimeType, overwrite: false },
+      putBody,
+      storedSize,
     );
 
     await this.ctx.entities.linkFile(file.id, entity.id);

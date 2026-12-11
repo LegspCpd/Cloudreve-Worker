@@ -763,15 +763,24 @@ async function verifyCaptchaInner(
  * 被高频打时只会返回 skipped。
  */
 siteRoutes.post('/cron/tick', async (c) => {
-  // 共享密钥（可选）：EdgeOne 的定时器配不了请求头，用 `?token=`；能带头的外部
-  // 调度器用 `X-Cron-Secret`。不配时保持开放 —— 既有部署、以及「EdgeOne 与 CF
-  // 同时触发」的用法都依赖它，硬加必填会直接停掉定时任务。
+  // Shared secret, **required**: an open endpoint that triggers cleanup,
+  // backups and node sync is an unauthenticated attack surface. EdgeOne's
+  // scheduler cannot send headers, so its URL carries `?token=`; header-capable
+  // schedulers use `X-Cron-Secret`. Cloudflare's scheduled handler bypasses
+  // this route entirely (src/index.ts calls runCronTasks directly), so CF crons
+  // keep working whether or not the secret is set.
   const expected = (c.env.CRON_SECRET ?? '').trim();
-  if (expected) {
-    const given = (c.req.header('X-Cron-Secret') ?? c.req.query('token') ?? '').trim();
-    if (!timingSafeEqual(given, expected)) {
-      return fail(c, new AppError(403, 'Invalid cron secret'));
-    }
+  const given = (c.req.header('X-Cron-Secret') ?? c.req.query('token') ?? '').trim();
+  if (!expected || !timingSafeEqual(given, expected)) {
+    return fail(
+      c,
+      new AppError(
+        403,
+        expected
+          ? 'Invalid cron secret'
+          : 'CRON_SECRET is not configured on this deployment - cron/tick is disabled. Set it and put ?token=<secret> into the EdgeOne schedule URL.',
+      ),
+    );
   }
 
   // 节流仍是 KV 读后写，这里**故意**不改成数据库原子计数：

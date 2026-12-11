@@ -97,10 +97,20 @@ export interface Env {
    * `/api/v4/site/cron/tick` 的共享密钥（可选）。
    *
    * EdgeOne 的定时器配不了请求头，所以用 `?token=<secret>`；能带头的外部
-   * 调度器用 `X-Cron-Secret`。**不配时端点保持开放**（兼容既有部署，靠
-   * 10 分钟节流 + DB 租约兜底）。配了就必须带对，否则 403。
+   * 调度器用 `X-Cron-Secret`。**不配时端点一律 403**（公开可触发的清理/备份/
+   * 节点同步等于未授权攻击面）。Cloudflare 的 scheduled 事件直接调 runCronTasks，
+   * 不经过这个 HTTP 端点，所以 CF 定时任务不受影响。
    */
   CRON_SECRET?: string;
+  /**
+   * 填 `1` 才承认设置里的 `oidc_allow_unsigned_id_token`。
+   *
+   * 「跳过 IdP 验签」是部署级危险开关，只给本地开发 / 自签 IdP 用。放在 env 里
+   * 是为了让它**不能**从管理后台在线打开：后台会话一旦被盗，攻击者拿到的也
+   * 只是「改设置」权限，而不是「让任何人都能声称自己是任意 sub」的能力。
+   * 未验签身份在本版依然不能登录既有绑定、不能建号（见 services/oidc.ts）。
+   */
+  ALLOW_INSECURE_OIDC?: string;
   /**
    * 前置代理注入客户端 IP 的请求头名（如 `X-Real-IP` / `X-Client-IP`）。
    *

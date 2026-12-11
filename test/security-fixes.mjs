@@ -156,8 +156,9 @@ check('R16 writeToUri 拒绝多余字节', read('src/services/workflow.ts').incl
 // 17 第四轮：公开面收敛
 const siteSrc = read('src/routes/site.ts');
 check('R17 /cron/tick 支持共享密钥', siteSrc.includes('CRON_SECRET') && siteSrc.includes('timingSafeEqual'));
+check('R17 cron tick 未配密钥直接拒绝', siteSrc.includes('CRON_SECRET is not configured'));
 check('R17 cron tick 并发由 DB 租约兜底（注释在案）', siteSrc.includes('DB 租约挡住'));
-check('R17 从节点未配 allowed_users 有告警', read('src/routes/slave.ts').includes('warnUnscopedNode'));
+check('R17 从节点未配 allowed_users 默认拒绝', read('src/routes/slave.ts').includes('Default-deny') && !read('src/routes/slave.ts').includes('warnUnscopedNode'));
 check('R17 DAV 锁上限 1 小时', /const LOCK_MAX_TTL = 3600;/.test(read('src/routes/dav.ts')));
 check('R17 cron 清理过期 DAV 锁', read('src/services/cron.ts').includes("key LIKE 'dav_lock:%'"));
 check('R17 收尾失败登记可回收实体', read('src/services/upload.ts').includes('markRecyclable') && read('src/db/repo.ts').includes('recyclable'));
@@ -210,6 +211,42 @@ check(
     read('src/services/media/cover.ts').includes('parseFlac'),
 );
 check('R18 音乐封面白名单含 flac', read('src/services/download.ts').includes("'flac'"));
+
+// 19 第五轮：账户枚举 / cron 默认关闭 / OAuth scope 子集 / CORS 反射
+const oauthSrc = read('src/services/oauth.ts');
+check('R19 密码重置对未知邮箱静默成功', read('src/services/user.ts').includes('Account-enumeration guard'));
+check('R19 cron/tick 未配密钥时 403', siteSrc.includes('cron/tick is disabled'));
+check('R19 OAuth 授权校验 scope 为登记集子集（无 auto_provisioned 豁免）', !oauthSrc.includes("auto_provisioned && !validateScopes"));
+check('R19 文件内容 CORS 不再回裸 *', !read('src/routes/file.ts').includes("headers.set('Access-Control-Allow-Origin', '*')"));
+check('R19 内容 CORS 仅反射部署自身源', read('src/routes/file.ts').includes('contentCorsOrigin'));
+check(
+  'R19 安全类设置改动进审计',
+  read('src/routes/admin.ts').includes('settings_security_change') &&
+    read('src/services/audit.ts').includes('settings_security_change: 74'),
+);
+check(
+  'R19 覆盖写的新内容跟随 encryption_aead_v2',
+  /newEncryptMetadata\(String\(file\.id\), this\.ctx\.settings\.getBool\('encryption_aead_v2', true\)\)/.test(
+    read('src/services/upload.ts'),
+  ),
+);
+check(
+  'R19 覆盖写按密文长度落盘、长度断言在加密前',
+  read('src/services/upload.ts').includes('storedSize = aeadCipherLength(length)') &&
+    read('src/services/upload.ts').includes('let putBody = exactLengthStream(body, length)'),
+);
+const fileSrc = read('src/routes/file.ts');
+check('R19 WOPI 会话 TTL 有上限', fileSrc.includes('WOPI_SESSION_MAX_TTL'));
+check('R19 预览会话可撤销', fileSrc.includes("fileRoutes.delete('/viewerSession/:id'"));
+check(
+  'R19 userinfo 的 email_verified 不再是常量 true',
+  oauthSrc.includes("out.email_verified = this.ctx.settings.emailActive === true && user.status === 'active'"),
+);
+check(
+  'R19 OIDC 未验签需部署级 env 双闸门',
+  read('src/services/oidc.ts').includes('ALLOW_INSECURE_OIDC') &&
+    read('src/env.ts').includes('ALLOW_INSECURE_OIDC?: string'),
+);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);

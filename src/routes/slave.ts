@@ -12,8 +12,10 @@
  *
  *   1. **会话绑定**：`complete` / `failed` 只接受本节点发起的会话
  *      （会话里记了 nodeId），不能替别的节点收尾；user_id 仍要求与会话属主一致。
- *   2. **用户范围**：节点可配 `allowed_users`（JSON 数组）。配了之后，
- *      `prepare` / `create` 只能操作集合内的用户，越界直接拒绝。
+ *   2. **用户范围**：节点必须在 capabilities 里配 `allowed_users`（JSON 数组），
+ *      `prepare` / `create` 只能操作集合内的用户，越界直接拒绝。**默认拒绝**：
+ *      未配置时密钥无法代表任何用户（历史行为是放行全站 + 一次性 warn，
+ *      密钥泄漏即等于全站沦陷）。需要旧的全局范围时显式配 `["*"]`。
  *   3. **审计**：每次从机操作都记 audit（节点 id + 目标用户 + 端点），
  *      密钥泄漏后至少能查出被用来做了什么。
  *
@@ -108,30 +110,12 @@ function bodyOf<T = Record<string, unknown>>(c: Context<AppBindings>): T {
 }
 
 /**
- * 以「节点声明的用户」的身份建一个 AppContext。
+ * 节点可操作的用户范围，默认拒绝。
  *
- * 用户不存在 / 被软删时抛参数错误 —— 节点拿一个不存在的 user_id 来建文件，
- * 只会造出孤儿行。
+ * 未配 `capabilities.allowed_users` 时一律 403：这条规则以前是「未配 = 全站
+ * 放行 + 一次性 warn」，密钥一旦泄漏就等于替任意用户建上传会话、落文件。
+ * 要保留旧的全局范围必须在数组里显式写 `"*"`。
  */
-/**
- * 节点可操作的用户范围。
- *
- * 空 / 未配置 = 不限（与上游一致，保证已有部署不被打断）；配了数组则只允许
- * 这些用户 —— 想让节点密钥泄漏的影响面可控，这是最直接的一刀。
- */
-const unscopedWarned = new Set<number>();
-
-/** 未配 allowed_users 的节点对全站有效。每个节点只喊一次，别把日志刷满。 */
-function warnUnscopedNode(nodeId: number | undefined): void {
-  const key = nodeId ?? 0;
-  if (unscopedWarned.has(key)) return;
-  unscopedWarned.add(key);
-  console.warn(
-    `[slave] node ${key} has no capabilities.allowed_users: its key can operate on ANY user. ` +
-      'Set allowed_users to limit the blast radius of a leaked node key.',
-  );
-}
-
 function assertUserInNodeScope(c: Context<AppBindings>, userId: number): void {
   const node = c.get('slaveNode');
   const raw = (node?.capabilities ?? '') as string;
@@ -140,15 +124,22 @@ function assertUserInNodeScope(c: Context<AppBindings>, userId: number): void {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     allowed = parsed?.allowed_users ?? null;
   } catch {
-    // capabilities 不是 JSON（上游某些版本是别的格式）：视为未配置
-    return;
+    // capabilities 不是 JSON（上游某些版本是别的格式）：同样视为未配置
+    allowed = null;
   }
-  if (!Array.isArray(allowed) || allowed.length === 0) {
-    warnUnscopedNode(node?.id);
-    return;
+  // Default-deny: a node key without capabilities.allowed_users used to be able
+  // to operate on ANY user, so a leaked key compromised every account the
+  // protocol can reach. Operators must opt in explicitly - list user ids, or
+  // put "*" in the array to accept the old global scope knowingly.
+  const list = Array.isArray(allowed) ? allowed : [];
+  if (list.map(String).includes('*')) return;
+  const ids = list.map((v) => Number(v)).filter((v) => Number.isInteger(v) && v > 0);
+  if (ids.length === 0) {
+    throw new AppError(
+      CodeNoPermissionErr,
+      'Node capabilities contain no usable allowed_users - set it to a user id list (or ["*"] to knowingly accept the global scope) before this key can act on behalf of users',
+    );
   }
-  const ids = allowed.map((v) => Number(v)).filter((v) => Number.isInteger(v) && v > 0);
-  if (ids.length === 0) return;
   if (!ids.includes(userId)) {
     throw new AppError(
       CodeNoPermissionErr,
@@ -157,6 +148,12 @@ function assertUserInNodeScope(c: Context<AppBindings>, userId: number): void {
   }
 }
 
+/**
+ * 以「节点声明的用户」的身份建一个 AppContext。
+ *
+ * 用户不存在 / 被软删时抛参数错误 —— 节点拿一个不存在的 user_id 来建文件，
+ * 只会造出孤儿行。
+ */
 async function ctxForNode(c: Context<AppBindings>, userId: number): Promise<AppContext> {
   assertUserInNodeScope(c, userId);
   const settings = await loadSettings(c.env);

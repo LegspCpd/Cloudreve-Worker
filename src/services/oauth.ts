@@ -368,8 +368,10 @@ export class OAuthService {
     }
 
     const requestedScopes = args.scope.split(' ').filter(Boolean);
-    // 自动注册的客户端不做 scope 子集校验（桌面端请求的 scope 组合由闭源端定死）
-    if (!app.props.auto_provisioned && !validateScopes(requestedScopes, app.scopes)) {
+    // Scope subset check for **every** client, auto-provisioned included: their
+    // registration set is AUTO_SCOPES, so a tampered / upgraded client cannot
+    // pull scopes outside what the deployment intends to expose.
+    if (!validateScopes(requestedScopes, app.scopes)) {
       throw new AppError(CodeParamErr, 'Invalid scope requested');
     }
     if (!requestedScopes.includes(SCOPE_OPENID)) {
@@ -458,7 +460,7 @@ export class OAuthService {
     if (!app.props.auto_provisioned && !timingSafeEqual(app.secret, args.client_secret)) {
       throw new AppError(CodeCredentialInvalid, 'Invalid client secret');
     }
-    if (!app.props.auto_provisioned && !validateScopes(authCode.scopes, app.scopes)) {
+    if (!validateScopes(authCode.scopes, app.scopes)) {
       throw new AppError(CodeParamErr, 'Invalid scope');
     }
 
@@ -569,7 +571,12 @@ export class OAuthService {
         out.updated_at = Math.floor(user.updated_at.getTime() / 1000);
       } else if (scope === SCOPE_EMAIL) {
         out.email = user.email;
-        out.email_verified = true;
+        // Do not hard-code true. This deployment only ever verifies an address
+        // through the activation mail; with email activation off, nothing is
+        // verified at all (and OAuth/OIDC-provisioned accounts never were).
+        // Relying parties that gate on email_verified would otherwise treat
+        // every address as proven.
+        out.email_verified = this.ctx.settings.emailActive === true && user.status === 'active';
       }
     }
     return out;

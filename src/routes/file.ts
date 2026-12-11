@@ -650,6 +650,29 @@ function contentRangeLength(contentRange: string): number | null {
 }
 
 /**
+ * 内容响应的跨域策略：只对部署自己的源（siteURL 列表 + FRONTEND_URL）反射
+ * Origin，其余一律不给 CORS 头。第三方站点的 <img>/<video>/直链嵌入**不需要**
+ * CORS 头也能展示；需要跨域 JS fetch 才需要 —— 那正是「签名 URL 泄漏后被
+ * 其它页面读取」的路径，不该用 `*` 把它放大。分离部署的前端（FRONTEND_URL）
+ * 与反代同源场景不受影响。
+ */
+function contentCorsOrigin(c: AppRequest, ctx: AppContext): string | null {
+  const origin = c.req.header('Origin');
+  if (!origin) return null;
+  const allowed = new Set<string>();
+  for (const raw of [ctx.settings.siteUrl, c.env.FRONTEND_URL ?? '']) {
+    for (const u of raw.split(',').map((x) => x.trim()).filter(Boolean)) {
+      try {
+        allowed.add(new URL(u).origin);
+      } catch {
+        // 非法配置项跳过
+      }
+    }
+  }
+  return allowed.has(origin) ? origin : null;
+}
+
+/**
  * 实体内容分发（代理下载）。
  * 需要 URL 签名；支持 Range，便于视频拖动。
  */
@@ -714,8 +737,12 @@ const serveContent = async (c: AppRequest) => {
     } else {
       headers.set('Content-Length', String(content.size));
     }
-    // 与原版一致：内容接口允许跨域
-    headers.set('Access-Control-Allow-Origin', '*');
+    // 跨域策略见 contentCorsOrigin：反射部署自身源，其它不给 CORS 头
+    const corsOrigin = contentCorsOrigin(c, ctx);
+    if (corsOrigin) {
+      headers.set('Access-Control-Allow-Origin', corsOrigin);
+      headers.append('Vary', 'Origin');
+    }
     headers.set('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Content-Disposition');
 
     // 强制下载（上游 IsDownloadQuery="download"，非空即真 → attachment 头）。
@@ -739,13 +766,18 @@ const serveContent = async (c: AppRequest) => {
     // 本站默认的错误信封是「HTTP 200 + 业务码」，播放器和下载器识别不了，
     // 会当成「这段没拿到」无限重试。
     if (e instanceof RangeNotSatisfiable) {
+      const corsOrigin = contentCorsOrigin(c, ctx);
+      const corsHeaders: Record<string, string> = {
+        'Accept-Ranges': 'bytes',
+        'Content-Range': `bytes */${e.totalSize}`,
+      };
+      if (corsOrigin) {
+        corsHeaders['Access-Control-Allow-Origin'] = corsOrigin;
+        corsHeaders['Vary'] = 'Origin';
+      }
       return new Response(null, {
         status: 416,
-        headers: {
-          'Accept-Ranges': 'bytes',
-          'Content-Range': `bytes */${e.totalSize}`,
-          'Access-Control-Allow-Origin': '*',
-        },
+        headers: corsHeaders,
       });
     }
     return fail(c, e);
@@ -757,15 +789,17 @@ fileRoutes.on('HEAD', '/content/:id/:speed/:name', serveContent);
 
 /** CORS 预检 */
 fileRoutes.options('/content/*', (c) => {
-  return new Response(null, {
-    status: 204,
-    headers: {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
-      'Access-Control-Allow-Headers': '*',
-      'Access-Control-Max-Age': '86400',
-    },
-  });
+  const corsOrigin = contentCorsOrigin(c, ctxOf(c));
+  const headers: Record<string, string> = {
+    'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+    'Access-Control-Allow-Headers': '*',
+    'Access-Control-Max-Age': '86400',
+  };
+  if (corsOrigin) {
+    headers['Access-Control-Allow-Origin'] = corsOrigin;
+    headers['Vary'] = 'Origin';
+  }
+  return new Response(null, { status: 204, headers });
 });
 
 /** 覆盖文件内容（PUT 原始字节流） */
@@ -1509,10 +1543,18 @@ fileRoutes.get('/events', async (c) => {
 // 在线查看器会话 + WOPI host
 // ---------------------------------------------------------------------------
 
-/** WOPI 会话缓存键前缀。TTL 读设置 `viewer_session_timeout`（上游默认 10h）。 */
+/**
+ * WOPI 会话缓存键前缀。TTL 读设置 `viewer_session_timeout`（上游默认 10h）。
+ *
+ * 这个会话令牌会以 `?access_token=` 出现在 WOPISrc 里 —— Office 套件只接受
+ * query 形式 —— 于是它会进浏览器历史、可能进 Referer 与平台侧访问日志。
+ * 上游默认 10h 保留（编辑器要在会话期内一直能回调），但**夹一个 12h 上限**：
+ * 配置成几天等于把一份长期有效的凭据写进日志。
+ */
 const WOPI_SESSION_PREFIX = 'wopi_session:';
+const WOPI_SESSION_MAX_TTL = 12 * 3600;
 const WOPI_SESSION_TTL = (ctx: AppContext): number =>
-  Math.max(300, ctx.settings.getInt('viewer_session_timeout', 36000));
+  Math.min(WOPI_SESSION_MAX_TTL, Math.max(300, ctx.settings.getInt('viewer_session_timeout', 36000)));
 
 interface WopiSessionCache {
   uid: number;
@@ -1656,6 +1698,33 @@ const viewerSessionHandler = async (c: AppRequest) => {
 // 前端用 PUT，上游也是 PUT；POST 只是兼容旧调用方。
 fileRoutes.put('/viewerSession', viewerSessionHandler);
 fileRoutes.post('/viewerSession', viewerSessionHandler);
+
+/**
+ * 撤销预览会话。
+ *
+ * 会话令牌本身就是预览凭据（query 里带着它就能读写这一份文件），编辑器关掉
+ * 之后没有任何理由让它活到 TTL 结束。前端不调也不会出问题，但至少给管理员
+ * 和「关窗口就撤权」的实现留了个明确的出口；只有会话属主能撤。
+ */
+fileRoutes.delete('/viewerSession/:id', async (c) => {
+  const ctx = ctxOf(c);
+  if (!guard(c)) return fail(c, Err.loginRequired());
+  const id = c.req.param('id') ?? '';
+  if (!id) return fail(c, Err.param('session id is required'));
+  const key = WOPI_SESSION_PREFIX + id;
+  const kv = kvFor(ctx.env, 'upload');
+  const raw = await kv.get(key);
+  if (raw) {
+    try {
+      const session = JSON.parse(raw) as WopiSessionCache;
+      if (session.uid !== ctx.requireUser().id) return fail(c, Err.noPermission());
+    } catch {
+      // 坏数据/解析失败：按可删处理，留着也只是死键
+    }
+    await kv.delete(key);
+  }
+  return ok(c, {});
+});
 
 /** WOPI 会话校验。合法时返回会话与文件行；否则 null。 */
 async function wopiSessionOf(

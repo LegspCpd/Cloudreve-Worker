@@ -82,8 +82,9 @@ Workers & Pages → Create → 选你 fork 的仓库，只填两格：
 | `ENCRYPTION_MASTER_KEY` | 否 | 文件密钥信封的独立主密钥。不配时用站点 `secret_key` 派生；配了就不要随意更换（`ENCRYPTION_MASTER_KEY_PREVIOUS` 用于过渡） |
 | `BACKUP_ENCRYPTION_KEY` | **备份必填** | 备份快照独立加密密钥，不配就不生成备份（拒绝把 settings 里的密钥/密码明文写进 R2） |
 | `REMOTE_DOWNLOAD_ALLOW_SLAVE_DOMAIN` | 否 | 未设 | 设 `1` 才允许把**域名** URL 的离线下载分派给从节点。默认只分派 IP 字面量（域名可能在节点侧解析到内网，Worker 侧拦不住）。开启前确认节点自身出网隔离到位 |
-| `CRON_SECRET` | 否 | 未设（开放） | `/api/v4/site/cron/tick` 的共享密钥。配了之后必须带 `?token=<secret>`（EdgeOne 定时器配不了请求头）或 `X-Cron-Secret`，否则 403 |
+| `CRON_SECRET` | **建议必配** | `/api/v4/site/cron/tick` 的共享密钥。**不配时该端点直接 403，定时清理 / 备份 / 节点同步全部停摆**。配好后在 EdgeOne 定时器的 URL 上带 `?token=<secret>`（定时器配不了请求头），或在外部调度器用 `X-Cron-Secret` 头。Cloudflare 的定时触发走内部通道，不经过这个端点，不受影响 |
 | `TRUSTED_IP_HEADER` | 否 | 未设 | 自建反代注入真实客户端 IP 的头名，比如 `X-Real-IP`。**只在 Worker 前面确实有你自己控制的反代时配** —— 这个头客户端能伪造，配错等于允许换 IP 绕过登录限速 |
+| `ALLOW_INSECURE_OIDC` | 否 | 未设 | 设 `1` 才承认后台的 `oidc_allow_unsigned_id_token`。双闸门是故意的：那个开关等于「谁都能声称自己是任意 sub」，不能让人用被盗的管理员会话在线打开。未验签身份即使开着也**不能**登录已有绑定、不能建号 |
 | `KV_PURGE_AFTER_DEPLOY` | 否 | `scripts/deploy.mjs` 默认在**部署成功后**清缓存；设 `0` 则完全跳过。绝不在部署前清（部署失败会留下空缓存 + 旧代码） |
 
 `KV_COUNT` 那个坑再说一遍：填在「设置 → 变量和机密」是运行时变量，而绑定数量构建时就得定下来，构建读不到它，结果静默变回 1，站点还不报错。正确位置是 Workers Builds 的环境变量，或者仓库根目录放个 `KV_COUNT` 文件。
@@ -168,7 +169,7 @@ node agent/cloudreve-node-agent.mjs --root /data/cloudreve --port 8666 --secret 
 
 **节点密钥要当管理员口令对待。** 拿到它就能在允许范围内替用户收发文件，所以：
 
-- **必配 `capabilities.allowed_users`**（节点编辑页的能力 JSON 里）。不配等于全站有效，密钥一泄漏就是任意用户可写；配了数组之后，节点只能操作列表里的用户，超出范围会拒绝并写 `slave_scope_denied` 审计。
+- **必配 `capabilities.allowed_users`**（节点编辑页的能力 JSON 里）。**不配就是拒绝**：节点密钥将无法代表任何用户（以前是「不配 = 全站有效」，密钥一泄漏就是任意用户可写）。写成用户 id 数组后只能操作列表里的用户，越界会拒绝并写 `slave_scope_denied` 审计；要保留旧的全局范围必须在数组里显式写 `"*"`。
 - 轮换：从机换 `--secret` → 后台节点页把密钥改成新的 → 点测试。旧密钥立刻失效，不需要重启 Worker。
 - 别把 `--secret` 写进 systemd 单元文件明文（用 `EnvironmentFile` + `chmod 600`），也别让它出现在 shell history 里。
 - 审计页搜 `slave_upload_*` / `slave_scope_denied`，异常时段有记录就说明密钥可能外泄了。
@@ -263,7 +264,7 @@ MT管理器、Alist / OpenList、rclone、Cyberduck 都验证过，账号密码�
 | 格式 | 谁在用 | 有完整性校验吗 |
 |---|---|---|
 | `aes-256-ctr`（v1） | **浏览器上传**（官方前端在客户端加密）、所有存量文件 | **没有**。密文被改，解密端无法察觉 |
-| `aes-256-gcm-chunked`（v2） | 服务端自己产生的加密写入（压缩到网盘、离线下载落盘、从节点转存） | 有。每 64KiB 一块 AES-GCM，块序号 + 文件 ID 进 AAD，Range 只解密覆盖块，篡改立即报错 |
+| `aes-256-gcm-chunked`（v2） | 服务端自己产生的加密写入（压缩到网盘、离线下载落盘、从节点转存、**WebDAV PUT / 在线编辑保存的覆盖写**） | 有。每 64KiB 一块 AES-GCM，块序号 + 文件 ID 进 AAD，Range 只解密覆盖块，篡改立即报错 |
 
 也就是说：**普通文件上传目前拿到的仍是 v1（CTR），没有 AEAD 保护**。要改这一点必须端到端改造官方前端的客户端加密（上传侧生成 v2 帧、下载侧按帧解密），不是服务端单方面能开的开关。`encryption_aead_v2` 只控制服务端生成的那部分写入，别把它当成「上传已全程 AEAD」。
 
@@ -383,6 +384,14 @@ Workers Builds 会在仓库有新提交时自动重新部署。你是 fork 的�
 | 人机验证 | Turnstile / reCAPTCHA / hCaptcha / Cap 是真实调用；`tcaptcha` 与上游一致走内置 SVG（上游也是 `base64Captcha.VerifyCaptcha`，没接腾讯天御） |
 | WebDAV 挂载分享 | 支持。账号 URI 填 `cloudreve://<分享hashid>:<密码>@share/`，密码存在 userinfo 里；可写分享能上传/改名/删除，只读分享的写操作回 403 |
 | WOPI / 在线编辑 | 会话、PutFile、锁、另存为都有；复杂协作要用真实 OnlyOffice / Collabora 跑一遍才算验收 |
+
+另外三条容易被当成 bug 的行为，先说清楚：
+
+| 行为 | 为什么 |
+|---|---|
+| 内容接口的 CORS 只给部署自己的源 | `/api/v4/file/content/*` 以前回 `Access-Control-Allow-Origin: *`，等于让任意网站在浏览器里读用户泄漏的签名 URL。现在只反射 `siteURL` 列表与 `FRONTEND_URL` 里的源；`<img>` / `<video>` / 直链嵌入**不需要** CORS 头也能显示，受影响的只有跨域 JS fetch |
+| WOPI 的 `?access_token=` 是独立会话令牌，不是登录令牌 | 它是随机的、绑了属主 + 文件 + 动作，TTL 跟随 `viewer_session_timeout` 但**封顶 12 小时**；`DELETE /api/v4/file/viewerSession/:id` 可随时撤销。Office 只接受 query 形式，所以它必然出现在访问日志和浏览器历史里 —— 这也是不该把它配成几天有效期的原因 |
+| 对外 OIDC userinfo 的 `email_verified` 不恒为 true | 只有「站点开了邮箱激活 + 账号状态为 active」才返回 true。邮箱激活关掉时注册根本不做验证，OAuth / OIDC 自动建的号与管理后台建的号也从未验证过 |
 
 从节点协议：无状态上传（prepare / complete / failed / create）与 `GET slave/credential/:id`（OneDrive access token，**只发本节点名下的策略**）已实现。文件读写走 `nodeRelay` + `nodeRpc` 的自建 JSON 协议，不是上游 gob 编码的 `initSlaveFileRouter`，两边不能混用。
 

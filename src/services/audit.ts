@@ -95,6 +95,8 @@ export const AUDIT_LOG_TYPES = {
   oidc_unsigned_mode: 72,
   /** 从节点拉取存储策略的 OAuth 访问令牌（密钥泄漏后能查出被取了哪些） */
   slave_credential_issued: 73,
+  /** 安全类开关（OAuth 外站回调、OIDC 未验签、邮箱自动关联…）被改动 */
+  settings_security_change: 74,
 } as const;
 
 export type AuditLogTypeName = keyof typeof AUDIT_LOG_TYPES;

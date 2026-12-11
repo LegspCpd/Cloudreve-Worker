@@ -804,7 +804,12 @@ export class UserService {
    */
   async sendResetEmail(email: string): Promise<void> {
     const user = await this.ctx.users.byEmail(email.trim().toLowerCase());
-    if (!user) throw new AppError(40021, 'User not found');
+    // Account-enumeration guard: an unknown email answers exactly like a known
+    // one (the route returns ok either way) and simply sends nothing. Banned /
+    // inactive keep their distinct codes - the frontend must tell those apart,
+    // and they only reveal "this email is registered", which is already
+    // implied by any successful password reset mail.
+    if (!user) return;
 
     if (user.status === 'manual_banned' || user.status === 'sys_banned') {
       throw new AppError(CodeUserBaned, 'This user is banned');
