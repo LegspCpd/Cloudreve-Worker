@@ -289,8 +289,17 @@ export class AppContext {
       if (fence.valid()) await coloCachePutJson(`grouppol:${u.group_users}`, policies, 600);
       return policies;
     }
-    if (!user) return [await this.resolvePolicy(null)];
-    return policies;
+    // 组没绑任何策略（或绑的全被删了）。这里要和 resolvePolicy 的默认链保持
+    // 一致：站点存在默认策略时，组内的上传也该走它 —— 原来这里直接返回空集，
+    // 于是「后台明明有策略、组没显式绑定」的部署连文件都传不了（40035），
+    // 与 resolvePolicy 的行为互相矛盾。
+    try {
+      return [await this.resolvePolicy(null)];
+    } catch (e) {
+      // 只吞「没有策略」这一种；登录态等其它错误照旧往上抛。
+      if (e instanceof AppError && e.code === 40035) return [];
+      throw e;
+    }
   }
 
   /** 校验 policyId 属于当前用户组的策略集；不属于抛 40035。 */
@@ -321,7 +330,14 @@ export class AppContext {
     // 组没绑任何存储策略（或绑定的全被删了）：必须抛明确业务错误，
     // 否则调用方拿到 undefined 再读 policy.max_size 会 50001 内部错误。
     if (!allowed.length) {
-      throw new AppError(40035, 'No available storage policy for your group');
+      // 文案要覆盖两种完全不同的现场：①站点一条策略都没有（管理员还没配）；
+      // ②站点有策略，但当前用户组没绑（也是管理员要动的）。只说「组没策略」
+      // 会让①的管理员去翻组设置，找不到问题在哪。
+      throw new AppError(
+        40035,
+        'No storage policy is available for this account: the site has no usable storage policy, or your group has none bound. ' +
+          'Ask an administrator to add a storage policy and assign it to your group',
+      );
     }
     return allowed[0]!;
   }

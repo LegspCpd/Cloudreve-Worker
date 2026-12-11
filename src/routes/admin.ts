@@ -217,7 +217,10 @@ adminRoutes.get('/summary', async (c) => {
   const version = { version: BACKEND_VERSION, pro: false, commit: 'edge' };
   // siteURL 设置值是**逗号分隔的 URL 列表**（前端 SiteUrlWarning 用
   // urls.join(",") 提交、上游 siteUrlPreProcessor 按逗号切分），逐段拆开。
-  const siteUrls = ctx.settings.siteUrl
+  // 这里只回**已配置的**值，不能用 settings.siteUrl —— 那个 getter 在未配置时
+  // 会回落到请求域名，前端拿它跟当前域名一比就「看起来已经配好了」，
+  // 站点地址警告再也不会出现。
+  const siteUrls = (ctx.settings.get('siteURL', '') || ctx.env.SITE_URL || '')
     .split(',')
     .map((u) => u.trim())
     .filter(Boolean);

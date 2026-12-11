@@ -32,6 +32,7 @@ import {
   CodeUserCannotActivate,
   CodeUserNotActivated,
   Err,
+  describeError,
 } from '../lib/errors';
 import { checkPassword, digestPassword } from '../lib/crypto';
 import { md5 } from '../lib/md5';
@@ -60,8 +61,31 @@ function avatarVersion(ref: string): string {
   return h.toString(16).padStart(8, '0');
 }
 
-/** 默认可信的头像外链域名（QQ 互联）。设置项 avatar_external_hosts 可覆盖。 */
-const DEFAULT_AVATAR_HOSTS = 'qlogo.cn,qq.com,gtimg.cn';
+/** 已告警过的外链头像域名 / 取不到的头像引用（每个进程每个值只吵一次）。 */
+const warnedAvatarKeys = new Set<string>();
+
+/** 限量的去重告警：头像接口是每页都调的，同一个原因不能刷满日志。 */
+function warnAvatarOnce(key: string, message: string): void {
+  if (warnedAvatarKeys.has(key) || warnedAvatarKeys.size > 100) return;
+  warnedAvatarKeys.add(key);
+  console.warn(message);
+}
+
+/**
+ * 默认可信的头像外链域名。设置项 `avatar_external_hosts` 可覆盖。
+ *
+ * 这里只放「本来就是给人当头像用」的域名：
+ *   - qlogo.cn / qq.com / gtimg.cn：QQ 互联
+ *   - avatars.githubusercontent.com：GitHub / OIDC（GitHub）登录
+ *   - googleusercontent.com：Google 账号（lh3.googleusercontent.com）
+ *   - gravatar.com：gravatar 自家 CDN（secure./s. 子域）
+ *   - cdn.discordapp.com / pbs.twimg.com：Discord / X 登录
+ *
+ * 漏掉某个 IdP 的域名时，该 IdP 的用户会「头像变默认图」，而管理员很难从
+ * 表面看出是白名单拦的 —— 所以命中失败时 buildAvatarUrl 会打一条 warn。
+ */
+const DEFAULT_AVATAR_HOSTS =
+  'qlogo.cn,qq.com,gtimg.cn,avatars.githubusercontent.com,googleusercontent.com,gravatar.com,cdn.discordapp.com,pbs.twimg.com';
 
 /**
  * 外链头像是否来自可信域名。
@@ -1050,17 +1074,32 @@ export class UserService {
   buildAvatarUrl(user: UserRow): string {
     const avatar = user.avatar ?? '';
     if (isLocalAvatarRef(avatar)) {
+      // siteURL 为空时 provider 会回落到本次请求的来源（见 SettingsProvider.requestOrigin）；
+      // 极端情况下两者都拿不到，才退化成相对路径 —— 同源前端仍能用。
       const base = this.ctx.settings.siteUrl.replace(/\/+$/, '');
       // 带版本参数：头像接口的地址固定是 /user/avatar/:id，换头像后 URL 不变，
       // 浏览器/CND 会继续用旧图。版本取自 avatar 引用（新上传的 key 带时间戳），
       // 换一次就换一个 URL，缓存问题自然消失。
       return `${base}/api/v4/user/avatar/${this.ctx.codec.encodeUserID(user.id)}?v=${avatarVersion(avatar)}`;
     }
+    if (!avatar) return this.buildGravatarUrl(user);
+    const hosts = this.ctx.settings.get('avatar_external_hosts', DEFAULT_AVATAR_HOSTS);
     // 第三方外链只认可信头像域名。数据库里的 avatar 可以被写库途径改成任意
     // 地址，直接原样回给前端等于给了一个「人人可见的任意 URL 跳板」（追踪像素、
     // 或者一个返回慢/坏响应的页面）。不在白名单的一律退默认图。
-    if (isTrustedExternalAvatar(avatar, this.ctx.settings.get('avatar_external_hosts', DEFAULT_AVATAR_HOSTS))) {
+    if (isTrustedExternalAvatar(avatar, hosts)) {
       return avatar;
+    }
+    // 被白名单拦下来时留一条日志：否则表现形式只有「头像变成默认图」，
+    // 管理员无从判断是存储坏了、外链挂了，还是白名单没放行这个域名。
+    try {
+      const host = new URL(avatar).hostname;
+      warnAvatarOnce(
+        `host:${host}`,
+        `[avatar] external host "${host}" is not in avatar_external_hosts; falling back to gravatar`,
+      );
+    } catch {
+      /* 非法 URL：同样只回默认图 */
     }
     return this.buildGravatarUrl(user);
   }
@@ -1134,9 +1173,12 @@ export class UserService {
       await this.ctx.env.R2.put(key, body, { httpMetadata: { contentType } });
       ref = `${AVATAR_R2_PREFIX}${key}`;
     } else {
+      // 只配了数据库、既没绑 R2 也没有任何可用策略的新站：注册、登录都正常，
+      // 只有传头像挂 —— 不写清「该配什么」，用户只会认为头像功能坏了。
       throw new AppError(
         CodeFeatureNotEnabled,
-        'No storage policy is available for this account; bind R2 or add an S3-compatible policy first',
+        'Cannot store the avatar: this deployment has no storage policy available and R2 is not bound. ' +
+          'Create a storage policy in the admin panel (or bind an R2 bucket) first',
       );
     }
 
@@ -1178,11 +1220,21 @@ export class UserService {
     const user = await this.ctx.users.byId(uid);
     if (!user?.avatar) return null;
 
+    // 「头像上传成功、之后读不出来」是最难自己诊断的一类故障（用户只看到
+    // 默认图）。所有「引用在、对象取不到」的分支都留一条去重的 warn，带上
+    // 具体原因和引用，至少让管理员能从日志里看出是绑定的 R2 解绑了、策略被
+    // 删了，还是对象被清理了。
+    const unreadable = (reason: string): null => {
+      warnAvatarOnce(`get:${reason}:${user.avatar}`, `[avatar] can't read ${user.avatar} for user ${uid}: ${reason}`);
+      return null;
+    };
+
     if (user.avatar.startsWith(AVATAR_R2_PREFIX)) {
       const key = user.avatar.slice(AVATAR_R2_PREFIX.length);
-      if (!this.ctx.env.R2 || !isAvatarKeyForUser(key, uid)) return null;
+      if (!isAvatarKeyForUser(key, uid)) return unreadable('reference points outside the user avatar prefix');
+      if (!this.ctx.env.R2) return unreadable('R2 is no longer bound to this deployment');
       const obj = await this.ctx.env.R2.get(key);
-      if (!obj) return null;
+      if (!obj) return unreadable('object missing from R2');
       return { body: obj.body, contentType: imageContentType(obj.httpMetadata?.contentType) };
     }
 
@@ -1191,11 +1243,22 @@ export class UserService {
       // **该用户自己的头像目录**下：avatar 字段可被写库途径改动，只按前缀取
       // 对象等于「拿到同策略上任意对象的读权限」。同时也挡住 `..` / 空段。
       const parsed = parseAvatarRef(user.avatar);
-      if (!parsed || !isAvatarKeyForUser(parsed.key, uid)) return null;
+      if (!parsed) return unreadable('malformed policy reference');
+      if (!isAvatarKeyForUser(parsed.key, uid)) {
+        return unreadable('reference points outside the user avatar prefix');
+      }
       const policy = await this.ctx.policies.byId(parsed.policyId).catch(() => null);
-      if (!policy) return null;
-      const obj = await this.ctx.driverFor(policy).get(parsed.key, null).catch(() => null);
-      if (!obj) return null;
+      if (!policy) return unreadable(`storage policy ${parsed.policyId} no longer exists`);
+      const obj = await this.ctx.driverFor(policy)
+        .get(parsed.key, null)
+        .catch((e: unknown) => {
+          warnAvatarOnce(
+            `get:driver:${user.avatar}`,
+            `[avatar] storage driver error reading ${parsed.key}: ${describeError(e)}`,
+          );
+          return null;
+        });
+      if (!obj) return unreadable('object missing from the storage policy');
       return { body: obj.body, contentType: imageContentType(obj.contentType) };
     }
 

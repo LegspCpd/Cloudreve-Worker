@@ -130,6 +130,15 @@ export function appContext(): MiddlewareHandler<AppBindings> {
     }
     const settingsMs = performance.now() - startedAt;
 
+    // siteURL / SITE_URL 都没配时，用本次请求的来源兜底（见 provider.siteUrl）。
+    // 不这么做，直链分享、头像地址、OAuth 回调都会拼成 `/api/v4/...` 这种
+    // 只有同源浏览器能凑合用的半截路径。
+    try {
+      settings.requestOrigin = new URL(c.req.url).origin;
+    } catch {
+      /* 非标准 URL（理论上不会出现）：保持空，由调用方自己处理 */
+    }
+
     // 生成型设置被清空时自愈（只多做两次 Map 命中，没有额外网络开销）：
     //   - `secret_key` 空 → JWT 用空密钥签，任何人都能伪造管理员 token；
     //   - `hash_id_salt` 空 → hashid 退化成无盐混淆，ID 可被离线枚举。

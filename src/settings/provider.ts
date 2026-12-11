@@ -95,6 +95,21 @@ export interface FtsConfig {
 export class SettingsProvider {
   private cache: Map<string, string> | null = null;
 
+  /**
+   * 本次请求的来源（`https://host[:port]`），由 `appContext` 中间件在设置
+   * 加载后写入。只在 `siteURL` 与 `SITE_URL` **都为空**时兜底。
+   *
+   * 为什么要兜底：siteURL 是后台手填项，不是必填，默认值为空串。空的时候
+   * 拼出来的直链 / 头像地址是 `/api/v4/...` 这样的半截路径（甚至 `/` 开头
+   * 都算好的，早期实现直接是 `/api/...`），浏览器里通常还能凑合，但
+   * WebView、桌面壳、以及把链接贴到别处的场景就全是坏地址。用请求自身的
+   * 来源兜底虽然不是「配置正确」，至少不会产出不能用的绝对地址。
+   *
+   * 必须是**实例字段**：SettingsProvider 每个请求新建一份（见 loadSettings），
+   * 不会跨请求串味。
+   */
+  requestOrigin = '';
+
   constructor(
     private readonly env: Env,
     private readonly loaded: Map<string, string>,
@@ -152,7 +167,9 @@ export class SettingsProvider {
       .split(',')
       .map((u) => u.trim())
       .filter(Boolean)[0];
-    return configured || this.env.SITE_URL || '';
+    // 兜底顺序：后台设置 → 环境变量 → 本次请求的来源。最后一项保证未配置
+    // 站点地址的部署也不会拼出 `/api/v4/...` 这种半截绝对地址（见 requestOrigin）。
+    return configured || this.env.SITE_URL || this.requestOrigin || '';
   }
   get siteScript(): string {
     return this.get('siteScript', '');

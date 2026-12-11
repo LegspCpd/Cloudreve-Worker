@@ -156,8 +156,11 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   avatar_size_l: '200',
   gravatar_server: 'https://www.gravatar.com/',
   // 允许直接下发给浏览器的第三方头像域名（逗号分隔，子域自动匹配）。
-  // 第三方登录（QQ 互联）写进 users.avatar 的外链必须命中这里，否则退默认图。
-  avatar_external_hosts: 'qlogo.cn,qq.com,gtimg.cn',
+  // 第三方登录（QQ 互联 / GitHub / Google / Discord / X）写进 users.avatar 的
+  // 外链必须命中这里，否则一律退默认图。**清空这一项 = 回到这里的默认值**，
+  // 但改成一份更窄的名单会让名单外的用户「头像集体变默认图」。
+  avatar_external_hosts:
+    'qlogo.cn,qq.com,gtimg.cn,avatars.githubusercontent.com,googleusercontent.com,gravatar.com,cdn.discordapp.com,pbs.twimg.com',
 
   // --- 缩略图（边缘版不做服务端生成，这两项只影响 /site/config/explorer 上报的尺寸）---
   thumb_width: '400',

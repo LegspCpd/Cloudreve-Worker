@@ -147,12 +147,17 @@ userRoutes.get('/avatar/:id', async (c) => {
     if (!user) return fail(c, Err.userNotFound());
     return c.redirect(new UserService(ctx).buildGravatarUrl(user), 302);
   }
+  // 缓存策略分两档：
+  //   - URL 带版本参数（服务端下发的 `?v=`，或官方前端换头像后追加的
+  //     `?nocache=1&key=<代数>`）→ 地址本身随头像变化，可以放心长缓存；
+  //   - 没有版本参数（前端某些位置直接写 `/user/avatar/:id`）→ 地址在换头像
+  //     后不变，长缓存会让用户看到最长 5 分钟的旧图，收到 60 秒。
+  const params = new URL(c.req.url).searchParams;
+  const versioned = params.has('v') || params.has('key') || params.has('nocache');
   return new Response(avatar.body, {
     headers: {
       'Content-Type': avatar.contentType,
-      // 头像是固定地址（/user/avatar/:id），换头像时 URL 不变 —— 长缓存会让
-      // 用户上传完仍看到旧图。5 分钟是「能缓存」与「换完基本立刻可见」的折中。
-      'Cache-Control': 'private, max-age=300',
+      'Cache-Control': versioned ? 'private, max-age=86400' : 'private, max-age=60',
     },
   });
 });

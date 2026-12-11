@@ -66,7 +66,7 @@ Workers & Pages → Create → 选你 fork 的仓库，只填两格：
 | 变量 | 必填 | 说明 |
 |---|---|---|
 | `DATABASE_URL` | 是 | Neon 连接串，主库，唯一可写的那个 |
-| `SITE_URL` | 建议 | 站点对外地址，比如 `https://pan.example.com`。分享短链和下载直链靠它拼；不设就回落到后台的 siteURL |
+| `SITE_URL` | 建议 | 站点对外地址，比如 `https://pan.example.com`。分享短链、下载直链、OAuth 回调都要靠它拼绝对地址；不设就回落到后台的 siteURL，两者都没配时用**本次请求的域名**兜底（能用，但多域名部署下拼出来的地址随访问域名变，所以还是显式配一个更稳） |
 | `JWT_SECRET` | 否 | 令牌签名密钥，32 位以上随机串。不设会自动生成一个入库 |
 | `ADMIN_EMAIL` | 否 | 兜底管理员邮箱，得和 `ADMIN_PASSWORD` 一起配 |
 | `ADMIN_PASSWORD` | 否 | 兜底管理员密码，建议存成 Secret |
@@ -401,11 +401,14 @@ Workers Builds 会在仓库有新提交时自动重新部署。你是 fork 的�
 |---|---|
 | 打开是「后端已就绪」纯文本页 | 前端没构建成功。看构建日志里 fetch-frontend 那步，重新部署一次 |
 | 登录完立刻被登出、刷新令牌失败 | 检查 `DATABASE_URL` 通不通；配了多库的话确认没误开 `DB_FAILOVER` |
-| 上传报 `No policy selected` | 用户组没绑存储策略 |
+| 上传报 `No policy selected` | 用户组没绑存储策略。组未绑时会回落到站点默认策略；如果站点**一条策略都没有**，先去后台建一条（或绑 R2），否则注册能成、上传和头像全挂 |
+| 头像变成默认灰图 | 三个原因，日志里搜 `[avatar]` 能直接看到是哪个：① 外链头像域名不在 `avatar_external_hosts`（默认放行 qlogo.cn / qq.com / gtimg.cn / avatars.githubusercontent.com / googleusercontent.com / gravatar.com 等，管理员自定义的窄名单会把名单外的 IdP 用户全打成默认图）；② 本地头像对象读不到（存储策略被删、R2 解绑、对象被清理）；③ 站点没配 siteURL 拼出了残缺地址 —— 现在会用请求域名兜底 |
+| 换完头像其它页面还是旧图 | 官方前端部分位置直接请求 `/user/avatar/:id`（不带版本参数）。这类地址现在缓存 60 秒（带 `?v=` / `?key=` 的版本化地址缓存一天） |
 | 大文件传不上 | Workers 请求体有上限，大文件得走分片；顺带看下存储策略的分片配置 |
 | 报 `Invalid siteURL` | 站点地址每段都要带 `https://` |
 | Windows 挂载 WebDAV 说「位置不可用」 | `wrangler.toml` 的 `run_worker_first` 里**必须有 `/dav/*`**，不然静态层对 PROPFIND / PUT 直接回 405 |
-| 定时任务没跑 | Cloudflare → Worker → 触发器，看 Cron 在不在，或者手动触发一次 |
+| 定时任务没跑 | Cloudflare → Worker → 触发器，看 Cron 在不在，或者手动触发一次。EdgeOne 这类 HTTP 调度走 `/api/v4/site/cron/tick`，**没配 `CRON_SECRET` 时该端点直接 403**，调度 URL 上要带 `?token=<secret>` |
+| 从节点上传突然全 403，提示 `allowed_users` | 不是节点坏了：安全修复后「未配置 = 拒绝」。给节点的 `capabilities` 补 `allowed_users: [用户id...]`，或显式写 `["*"]` 恢复旧的全局范围 |
 | 想清空重来 | 删掉 Neon 项目重建再改 `DATABASE_URL`，或者跑 `npm run kv:purge` 清缓存 |
 | 构建从一两分钟变八九分钟 | 前端没走预构建包、退回源码现构建了。先确认构建命令是 `npm install` 不是 `npm run build`，再看构建日志有没有「✅ 前端就绪（Release 预构建包）」这行 |
 
