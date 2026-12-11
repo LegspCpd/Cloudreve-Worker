@@ -157,8 +157,12 @@ html_handling = "none"
 # 「连接失败」。列了精确路径后由 Worker 自己处理（内部再 301 到 /dav/）。
 # `/` 与 `/index.html` 也交给 Worker：静态层会把 HTML 缓存成 HIT，部署后
 # 浏览器仍拿到旧 index.html（引用已下线的 chunk）。Worker 接管后统一给
-# HTML 返回 Cache-Control: no-store，保证每次导航都拿当前版本的壳。
-run_worker_first = ["/", "/index.html", "/api/*", "/s/*", "/f/*", "/d/*", "/dav", "/dav/*", "/manifest.json", "/assets/*"]
+# HTML 返回短缓存 + 强 ETag（见 src/index.ts 的 HTML_CACHE_CONTROL）。
+# `/locales/*` 也交给 Worker：静态层给语言包的响应头是
+# `max-age=0, must-revalidate`，等于每次打开都为 common.json / application.json
+# 各发一次条件请求。Worker 接管后改成小时级缓存（见 src/index.ts 的
+# STATIC_LONG_CACHE），代价是每次多一次 Worker 调用（内部再 fetch ASSETS）。
+run_worker_first = ["/", "/index.html", "/api/*", "/s/*", "/f/*", "/d/*", "/dav", "/dav/*", "/manifest.json", "/assets/*", "/locales/*"]
 
 # ---------------------------------------------------------------------------
 # 定时任务（每小时整点）。需要同步在 src/index.ts 的 scheduled() 里处理，已实现。

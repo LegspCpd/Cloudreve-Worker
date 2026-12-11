@@ -109,9 +109,24 @@ if (artifacts.length) {
 
 // ---------------------------------------------------------------------------
 // error: CI / action definitions (privilege surface)
+//
+// One exception: Dependabot's action bumps. They rewrite a pinned SHA and its
+// trailing version comment and touch nothing else, so they cannot widen the
+// privilege surface — which is exactly what this rule is guarding. The
+// exception is narrow on purpose: the PR must contain only workflow files,
+// dependabot.yml and the package manifests. A bot PR that also edits source
+// code gets the normal treatment.
 // ---------------------------------------------------------------------------
 const workflowFiles = touchList((p) => WORKFLOW_PREFIXES.some((x) => p.startsWith(x)));
-if (workflowFiles.length && !labels.has('ci-approved') && !internal) {
+const depBot = (pr.user?.login ?? '') === 'dependabot[bot]';
+const onlyDependencyFiles = touched.every(
+  (p) =>
+    WORKFLOW_PREFIXES.some((x) => p.startsWith(x)) ||
+    p === '.github/dependabot.yml' ||
+    p === 'package.json' ||
+    p === 'package-lock.json',
+);
+if (workflowFiles.length && !labels.has('ci-approved') && !internal && !(depBot && onlyDependencyFiles)) {
   add(
     'error',
     'workflow',

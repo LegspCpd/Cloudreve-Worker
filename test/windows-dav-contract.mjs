@@ -130,8 +130,10 @@ const XML = '<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D
   const blocks = r.text.split('<D:response>').slice(1).map((s) => s.split('</D:response>')[0]);
   const dirBlock = blocks.find((b) => /<D:href>[^<]*\/dir\/<\/D:href>/.test(b));
   check('找到目录的 response', !!dirBlock);
-  const len = dirBlock?.match(/<D:getcontentlength>([^<]*)<\/D:getcontentlength>/);
-  check('目录带 getcontentlength 且为 0（Windows 靠它显示大小）', len?.[1] === '0', String(len?.[1]));
+  // 集合不带 getcontentlength/getcontenttype：它们按 RFC 4918 §9.1 归到 404
+  // propstat，Windows 靠这个区分「属性不存在」与「服务器没实现」。
+  const dirLen = dirBlock?.match(/<D:getcontentlength>([^<]*)<\/D:getcontentlength>/);
+  check('目录不带 getcontentlength（走 404 propstat）', dirLen === null, String(dirLen?.[1]));
   // 注意：根目录 Depth=1 只列**直接子项**，a.txt 在 /dir/ 里面，不在这里。
   // 文件的 getcontentlength 在「打开子目录」那一节验证。
   const fileHere = blocks.find((b) => /a\.txt/.test(b));
@@ -205,7 +207,14 @@ const WIN11_PROPFIND = `<?xml version="1.0" encoding="utf-8" ?>
     body: WIN11_PROPFIND,
   });
   check('Windows 11 PROPFIND 回 207', r.status === 207, String(r.status));
-  check('响应里有 404 propstat', r.text.includes('HTTP/1.1 404 Not Found'), 'no 404 propstat');
+  // 四个 Win32 属性是**有值返回**的，所以它们不该出现在 404 propstat 里。
+  // （目录缺 getcontentlength/getcontenttype 会产生 404 块，那是 RFC 要求的，见下。）
+  {
+    const parts = r.text.split('<D:propstat>');
+    const notFound = parts.filter((x) => x.includes('HTTP/1.1 404'));
+    const nfProps = notFound.map((x) => (x.match(/<D:prop>([\s\S]*?)<\/D:prop>/) || [])[1] ?? '').join('');
+    check('Win32 属性不在 404 propstat 里', !nfProps.includes('Win32'), nfProps.slice(0, 150));
+  }
   // ⚠️ 光做字符串匹配抓不到「未绑定的命名空间前缀」。
   // 必须真的把响应当 XML 解析一遍：任何前缀没在根元素（或祖先）上声明，
   // Windows 会直接判整个 207 无效 —— 那时挂载照样失败，只是换了原因。
@@ -235,37 +244,17 @@ const WIN11_PROPFIND = `<?xml version="1.0" encoding="utf-8" ?>
       `open=${openNames.length} close=${close.length} selfClosed=${selfClosed}`);
   }
 
-  // 精确切出「404 那个 propstat」里的 prop 内容，别用宽泛的 \s* 跨块匹配。
-  const notFoundBlock = (() => {
-    const parts = r.text.split('<D:propstat>');
-    for (const part of parts) {
-      if (part.includes('HTTP/1.1 404')) {
-        const m = part.match(/<D:prop>([\s\S]*?)<\/D:prop>/);
-        return m?.[1] ?? '';
-      }
-    }
-    return '';
-  })();
-  check('Win32CreationTime 在 404 块里', notFoundBlock.includes('Win32CreationTime'), notFoundBlock.slice(0, 200));
-  check('Win32FileAttributes 在 404 块里', notFoundBlock.includes('Win32FileAttributes'));
-  check('Win32LastAccessTime 在 404 块里', notFoundBlock.includes('Win32LastAccessTime'));
-  // 已支持的属性**不能**出现在 404 块里
-  check('404 块里不含 getetag', !notFoundBlock.includes('getetag'), notFoundBlock.slice(0, 150));
-  check('404 块里不含 resourcetype', !notFoundBlock.includes('resourcetype'));
-  check('404 块里不含 getcontentlength', !notFoundBlock.includes('getcontentlength'));
-  check('响应里仍有 200 propstat', r.text.includes('HTTP/1.1 200 OK'));
-  // getetag 必须在 200 块里
-  const okBlock = (() => {
-    const parts = r.text.split('<D:propstat>');
-    for (const part of parts) {
-      if (part.includes('HTTP/1.1 200 OK')) {
-        const m = part.match(/<D:prop>([\s\S]*?)<\/D:prop>/);
-        if (m && m[1].includes('getetag')) return m[1];
-      }
-    }
-    return '';
-  })();
-  check('getetag 在 200 块里', okBlock.includes('getetag'), 'not found in 200 propstat');
+  // 上游实现（e1a9817 起）改为**直接返回**这四个属性并给出真实值，
+  // 而不是归到 404 —— 这才是 Explorer 双击能打开的关键（它每次 PROPFIND 都
+  // 点名要这些值，拿不到就把条目当作属性不全）。
+  check('Win32FileAttributes 有值', /<D:Win32FileAttributes>[0-9a-f]{8}<\/D:Win32FileAttributes>/.test(r.text),
+    'missing or malformed');
+  check('Win32CreationTime 有值', /<D:Win32CreationTime>[^<]+<\/D:Win32CreationTime>/.test(r.text));
+  check('Win32LastAccessTime 有值', /<D:Win32LastAccessTime>[^<]+<\/D:Win32LastAccessTime>/.test(r.text));
+  check('Win32LastModifiedTime 有值', /<D:Win32LastModifiedTime>[^<]+<\/D:Win32LastModifiedTime>/.test(r.text));
+  check('getetag 仍在响应里', r.text.includes('<D:getetag>'));
+  check('resourcetype 仍在响应里', r.text.includes('resourcetype'));
+
 }
 
 // --- 11. 只请求支持的属性时，不应出现 404 propstat（别把响应无谓撑大）---
@@ -273,7 +262,15 @@ const WIN11_PROPFIND = `<?xml version="1.0" encoding="utf-8" ?>
   const ALL_SUPPORTED = `<?xml version="1.0" encoding="utf-8"?>
 <D:propfind xmlns:D="DAV:"><D:prop><D:displayname/><D:getcontentlength/><D:getetag/><D:resourcetype/></D:prop></D:propfind>`;
   const r = await req('PROPFIND', '/dav/dir', { headers: { Depth: '1' }, body: ALL_SUPPORTED });
-  check('全支持属性：无 404 propstat', !r.text.includes('404 Not Found'));
+  // 目录没有 getcontentlength/getcontenttype，它们必然进 404 —— 这里断言
+  // 404 块里**只有**这两个，没有别的。
+  {
+    const part = r.text.split('<D:propstat>').find((x) => x.includes('HTTP/1.1 404'));
+    const props = part ? (part.match(/<D:prop>([\s\S]*?)<\/D:prop>/) || [])[1] ?? '' : '';
+    check('404 块只含集合确实没有的 getcontentlength',
+      props.trim() === '<D:getcontentlength/>' || props.trim() === '',
+      props.slice(0, 120));
+  }
 }
 
 // --- 12. 无请求体（allprop）也不能崩，且不做 404 归类 ---

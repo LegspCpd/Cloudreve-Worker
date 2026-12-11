@@ -1,0 +1,22 @@
+# Paths Semgrep should not scan.
+#
+# The registry rules are written for application code. Applied to test fixtures,
+# generated bundles and lockfiles they mostly report the fixtures themselves:
+# fake tokens, http:// URLs in test servers, spawn() in harness scripts.
+#
+# .github/workflows is excluded too -- workflow YAML is covered by CodeQL's
+# `actions` pack and zizmor, which understand the Actions model instead of
+# pattern-matching it.
+
+test/
+scripts/
+package-lock.json
+frontend/
+_frontend-src/
+_fe_tmp/
+dist/
+dist-server/
+cloud-functions/
+edgeone-publish/
+node_modules/
+.github/workflows/

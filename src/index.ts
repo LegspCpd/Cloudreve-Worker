@@ -467,15 +467,27 @@ app.on(['HEAD'], '/d/:slug/', directShortLinkHandler);
 /**
  * HTML 壳的缓存策略。
  *
- * 30 秒：连续导航（点开文件、返回列表）直接吃浏览器缓存，HTML 与首屏 JS
- * 并行发起，省掉一次完整往返。客户端每隔 30s 会带 If-None-Match 回来验证，
- * 内容没变只回 304 —— 站点设置（图标、标题）改动最多延迟一个窗口生效，
- * 这在「刷新页面才看到新配置」的原版行为里是可接受的。
+ * 60 秒：每次导航都要先拿到 HTML 才能开始下载首屏 JS，所以「有没有命中」
+ * 等于多一个还是少一个往返。原来给 30 秒，正常浏览一两分钟就过期。上限卡在
+ * 60 秒不是性能考虑，而是部署一致性：换前端后旧壳引用的 chunk 已经 404，
+ * 用户要靠页面里的 __edge_self_heal 整页重载拿新壳，窗口越长这段「坏页」
+ * 持续越久（test/html-cache-contract.mjs 锁着这条）。
  *
  * stale-while-revalidate 让过期后先用手上的旧壳渲染、后台再验证，避免边缘
  * 节点抖动时用户干等；s-maxage 给 CDN 层，浏览器不认它。
  */
-const HTML_CACHE_CONTROL = 'public, max-age=30, s-maxage=30, stale-while-revalidate=290';
+const HTML_CACHE_CONTROL = 'public, max-age=60, s-maxage=60, stale-while-revalidate=290';
+
+/**
+ * 不带内容哈希的静态资源（语言包、字体、图标、manifest）。
+ *
+ * 静态层对这类文件默认 `max-age=0, must-revalidate`，于是每次打开都要为
+ * `locales/zh-CN/common.json`、`application.json` 各发一次条件请求 —— 两个
+ * 额外往返，换回来的通常只是 304。它们只在发布新前端时变化，给一小时并
+ * 允许后台刷新：过期后仍能秒开，更新最多延迟一小时。
+ */
+const STATIC_LONG_CACHE = /^\/(locales\/|static\/|fonts\/|favicon\.|manifest\.|robots\.txt|sitemap\.|apple-touch-icon)/;
+const STATIC_LONG_CONTROL = 'public, max-age=3600, stale-while-revalidate=86400';
 
 /**
  * HTML 内容指纹（两个 32 位滚动哈希拼接）。
@@ -542,6 +554,12 @@ async function serveFrontend(c: Context<AppBindings>): Promise<Response> {
       cached.headers.set('Cache-Control', HTML_CACHE_CONTROL);
       cached.headers.set('ETag', etag);
       return cached;
+    }
+    // 语言包/字体/图标：覆盖静态层的 must-revalidate，见 STATIC_LONG_CACHE。
+    if (STATIC_LONG_CACHE.test(new URL(c.req.url).pathname)) {
+      const longCached = new Response(res.body, res);
+      longCached.headers.set('Cache-Control', STATIC_LONG_CONTROL);
+      return longCached;
     }
     return res;
   }

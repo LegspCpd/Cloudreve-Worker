@@ -572,6 +572,97 @@ try {
   }
 
   // -------------------------------------------------------------------------
+  console.log('\n[10] Windows 属性扩展（MRxDAV 点名的 Win32 属性与 404 propstat）');
+  {
+    resetStore();
+    resetKv();
+    const app2 = makeApp();
+    seedFolder('/win');
+    seedFile('/win/doc.txt', 'hello windows');
+
+    // Windows 资源管理器的真实 PROPFIND 请求体（含四个 MS 扩展属性）
+    const WIN_BODY = `<?xml version="1.0" encoding="utf-8"?>
+<D:propfind xmlns:D="DAV:"><D:prop>
+<D:displayname/><D:resourcetype/><D:getcontentlength/><D:getcontenttype/><D:getlastmodified/>
+<D:creationdate/><D:getetag/><D:supportedlock/><D:lockdiscovery/>
+<D:Win32FileAttributes/><D:Win32CreationTime/><D:Win32LastAccessTime/><D:Win32LastModifiedTime/>
+</D:prop></D:propfind>`;
+
+    {
+      const { status, text } = await req(app2, 'PROPFIND', '/dav/win', {
+        headers: { Depth: '0', 'Content-Type': 'application/xml' },
+        body: WIN_BODY,
+      });
+      eq('PROPFIND 目录 → 207', status, 207);
+      check('回 Win32FileAttributes', text.includes('<D:Win32FileAttributes>00000010</D:Win32FileAttributes>'));
+      check('回 Win32CreationTime', text.includes('<D:Win32CreationTime>'));
+      check('回 Win32LastModifiedTime', text.includes('<D:Win32LastModifiedTime>'));
+      // 集合没有 getcontentlength/getcontenttype：RFC 要求它们进 404 propstat，
+      // Windows 就是靠这个分辨「属性不存在」和「服务器没实现」的。
+      check('集合的内容属性进 404 propstat', text.includes('<D:prop><D:getcontentlength/><D:getcontenttype/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status>'));
+      check('Win32 属性不在 404 propstat', !/<D:status>HTTP\/1.1 404 Not Found<\/D:status>[\s\S]*Win32/.test(text));
+      check('RFC1123 日期', /<D:getlastmodified>\w{3}, \d{2} \w{3} \d{4} \d{2}:\d{2}:\d{2} GMT<\/D:getlastmodified>/.test(text));
+    }
+    {
+      const { status, text } = await req(app2, 'PROPFIND', '/dav/win/doc.txt', {
+        headers: { Depth: '0' },
+        body: WIN_BODY,
+      });
+      eq('PROPFIND 文件 → 207', status, 207);
+      check('文件属性带归档位', text.includes('<D:Win32FileAttributes>00000020</D:Win32FileAttributes>'));
+      check('文件带 getcontentlength', text.includes('<D:getcontentlength>13</D:getcontentlength>'));
+    }
+    {
+      // 客户端要一个我们不支持的属性：必须出现在 404 propstat 里
+      const { status, text } = await req(app2, 'PROPFIND', '/dav/win', {
+        headers: { Depth: '0' },
+        body: `<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:getetag/><D:nosuchprop/></D:prop></D:propfind>`,
+      });
+      eq('含未知属性仍 207', status, 207);
+      check('getetag 在 200 propstat', text.includes('<D:getetag>'));
+      check('未知属性进 404 propstat', text.includes('<D:propstat><D:prop><D:nosuchprop/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status>'));
+    }
+    {
+      // allprop
+      const { status, text } = await req(app2, 'PROPFIND', '/dav/win/doc.txt', {
+        headers: { Depth: '0' },
+        body: `<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>`,
+      });
+      eq('allprop → 207', status, 207);
+      check('allprop 含核心属性', text.includes('<D:getcontentlength>13</D:getcontentlength>'));
+      check('allprop 不夹带 MS 扩展', !text.includes('Win32'));
+    }
+    {
+      // propname
+      const { status, text } = await req(app2, 'PROPFIND', '/dav/win/doc.txt', {
+        headers: { Depth: '0' },
+        body: `<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:propname/></D:propfind>`,
+      });
+      eq('propname → 207', status, 207);
+      check('propname 只有元素名', text.includes('<D:getetag/>') && !text.includes('<D:getetag>"'));
+    }
+    {
+      // 未实现的方法必须 405（不能落进 SPA 兜底回 200 HTML）
+      const { status, res } = await req(app2, 'REPORT', '/dav/win');
+      eq('REPORT（未实现）→ 405', status, 405);
+      check('405 带 Allow', (res.headers.get('allow') ?? '').includes('PROPFIND'));
+    }
+    {
+      // 小文件 GET：整块缓冲，响应必须带真实 Content-Length（Windows 不收分块体）
+      const r = await req(app2, 'GET', '/dav/win/doc.txt');
+      eq('GET 文件 → 200', r.status, 200);
+      eq('Content-Length 与实体一致', r.res.headers.get('content-length'), '13');
+      eq('实体内容', r.text, 'hello windows');
+    }
+    {
+      // 不带请求体的 PROPFIND 按 allprop 处理（rclone 就这么发）
+      const { status, text } = await req(app2, 'PROPFIND', '/dav/win', { headers: { Depth: '1' } });
+      eq('空请求体 → 207', status, 207);
+      check('空请求体含核心属性', text.includes('<D:getcontentlength>'));
+    }
+  }
+
+  // -------------------------------------------------------------------------
   console.log(`\n${failed === 0 ? '全部通过' : `${failed} 项不通过`}（${passed} 项通过，${failed} 项失败）`);
   process.exitCode = failed === 0 ? 0 : 1;
 } catch (err) {

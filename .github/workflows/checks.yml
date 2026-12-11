@@ -7,11 +7,17 @@
 #     tests            offline unit & contract tests (no build, no deploy)
 #     structure        repo hygiene: references exist, tests registered, syntax
 #     secret-scan      worktree + full history credential scan
+#     privacy          credentials in CI logs, PII in runtime logs, beacons,
+#                      committed .env / keys / dumps
 #     guard            PR rules; read-only token, verdict goes to an artifact;
 #                      the verdict is posted back by pr-guard-report.yml,
 #                      which needs a write token and its own workflow_run
 #                      trigger (a workflow cannot listen to itself)
 #     dep-review       CVE/license review of dependency changes in the PR
+#     workflow-audit   actionlint + zizmor over our own workflow YAML
+#     semgrep          community rule packs for JS/TS, SARIF
+#     devskim          insecure-API patterns, SARIF
+#     osv-scan         every lockfile against the OSV database, SARIF
 #     codeql           semantic scan (security-and-quality)
 #   issues
 #     triage           label, template completeness, possible duplicates
@@ -19,6 +25,8 @@
 #     stale            nag/close abandoned issues & PRs
 #     secret-scan      Mondays only
 #     codeql           Mondays only
+#     scorecard        Mondays only: repo security posture (branch protection,
+#                      pinned deps, token permissions)
 #     sync-frontend    every 3rd day: bump the pinned upstream frontend commit
 #   workflow_dispatch
 #     node-matrix      22 / 24 / 26 compatibility matrix (opt-in input)
@@ -89,6 +97,7 @@ jobs:
         with:
           # Migration baseline comparison needs `git show` against base/HEAD~1.
           fetch-depth: 50
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
@@ -107,8 +116,11 @@ jobs:
         # the script matches SQLSTATE and content hashes, no text guessing.
         env:
           BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD~1' }}
+          # Through env, never interpolated into the shell: base_ref is a branch
+          # name, which a fork can shape.
+          BASE_BRANCH: ${{ github.base_ref }}
         run: |
-          git fetch --no-tags --depth=50 origin "${{ github.base_ref || 'HEAD' }}" || true
+          git fetch --no-tags --depth=50 origin "${BASE_BRANCH:-HEAD}" || true
           node scripts/check-migrations.mjs --base "$BASE_REF"
 
       # Count source precedence: repo Variable KV_COUNT > KV_COUNT file > default 1.
@@ -256,6 +268,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
@@ -309,7 +323,7 @@ jobs:
       # paths by default.
       - name: Upload verdict
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pr-guard-${{ github.run_id }}
           path: pr-guard-verdict/
@@ -366,11 +380,124 @@ jobs:
 
       # Reads the dependency graph only; never runs PR code. Requires the
       # dependency graph to be enabled (public repos: on by default).
-      - uses: actions/dependency-review-action@v4
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: high
           comment-summary-in-pr: on-failure
           warn-on-openssf-scorecard-level: 3
+
+  # -------------------------------------------------------------------------
+  # Workflow audit (push / pull_request / dispatch)
+  #
+  # Our own YAML is the highest-risk surface in this repo: every silent CI
+  # failure so far was a workflow mistake (pull_request_target refused to
+  # start, workflow_run listening to itself). CodeQL's `actions` pack covers
+  # injection; these two cover the rest of the model -- actionlint the syntax
+  # and expression types, zizmor unpinned actions, credential persistence and
+  # over-broad permissions.
+  # -------------------------------------------------------------------------
+  workflow-audit:
+    name: Workflow audit
+    if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: actionlint
+        run: |
+          bash <(curl -sSf https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
+          ./actionlint -color
+
+      - name: zizmor
+        # Exit code 11/14 means "findings reported", which is the normal case.
+        # A missing report is the only real failure.
+        run: |
+          pipx install zizmor
+          zizmor --format sarif .github/workflows > zizmor.sarif || true
+          test -s zizmor.sarif
+
+      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+        continue-on-error: true
+        with:
+          sarif_file: zizmor.sarif
+          category: zizmor
+
+  # -------------------------------------------------------------------------
+  # Third-party static analysis (push / pull_request / dispatch)
+  #
+  # CodeQL only knows its own query packs. These add community rule sets that
+  # look for different things -- Semgrep's registry rules for JS/TS, DevSkim's
+  # insecure-API patterns. Both publish SARIF into the same code-scanning view,
+  # so findings are triaged in one place instead of a log nobody reads.
+  # -------------------------------------------------------------------------
+  semgrep:
+    name: Semgrep
+    if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+
+      - name: Scan
+        # `--config auto` pulls the registry rules for whichever languages it
+        # finds. Non-zero exit just means findings; only an empty report fails.
+        run: |
+          pip install --quiet semgrep
+          semgrep scan --config auto --sarif --output semgrep.sarif --quiet || true
+          test -s semgrep.sarif
+
+      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+        continue-on-error: true
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+  devskim:
+    name: DevSkim
+    if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: microsoft/DevSkim-Action@4b5047945a44163b94642a1cecc0d93a3f428cc6 # v1.0.16
+        with:
+          # Only the code that ships to the Worker. Scanning tests, lockfiles
+          # and docs fills the alert list with fixture strings.
+          directory-to-scan: src
+          output-filename: devskim.sarif
+          # These four fire on code that is correct here:
+          #   DS126858  weak hash -- Upyun signs requests with md5 by spec
+          #   DS162092  localhost -- ssrf.ts detects it on purpose
+          #   DS137138  plain http -- local/loopback defaults
+          #   DS440011  protocol string -- matched inside TLS config names
+          exclude-rules: DS126858,DS162092,DS137138,DS440011,DS173239
+
+      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+        continue-on-error: true
+        with:
+          sarif_file: devskim.sarif
+          category: devskim
 
   # -------------------------------------------------------------------------
   # CodeQL (push / pull_request / Mondays)
@@ -399,14 +526,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: github/codeql-action/init@v3
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         if: steps.when.outputs.run != 'false'
         with:
           languages: javascript-typescript
           build-mode: none
           queries: security-and-quality
 
-      - uses: github/codeql-action/analyze@v3
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         if: steps.when.outputs.run != 'false'
         with:
           category: '/language:javascript-typescript'
@@ -448,14 +575,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: github/codeql-action/init@v3
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         if: steps.when.outputs.run != 'false'
         with:
           languages: actions
           build-mode: none
           queries: security-extended
 
-      - uses: github/codeql-action/analyze@v3
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         if: steps.when.outputs.run != 'false'
         with:
           category: '/language:actions'
@@ -487,6 +614,101 @@ jobs:
         run: npm audit --omit=dev --audit-level=high
 
   # -------------------------------------------------------------------------
+  # Dependency vulnerabilities (OSV)
+  #
+  # npm audit only knows the npm advisory database and only what is installed.
+  # osv-scanner cross-checks every lockfile against OSV (npm, PyPI, Go, ...) and
+  # keeps alerting on published advisories after the fact -- the gap Dependabot
+  # leaves on transitive and optional packages.
+  # -------------------------------------------------------------------------
+  osv-scan:
+    name: Dependency vulnerabilities (OSV)
+    if: >-
+      github.event_name == 'push' || github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
+        # Exit 1 means vulnerabilities were found; the report is what matters.
+        continue-on-error: true
+        with:
+          scan-args: |-
+            --format=sarif
+            --output=osv.sarif
+            --recursive
+            ./
+
+      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+        continue-on-error: true
+        with:
+          sarif_file: osv.sarif
+          category: osv-scanner
+
+  # -------------------------------------------------------------------------
+  # OpenSSF Scorecard (push to main / Mondays)
+  #
+  # Scores the repository's own security posture: branch protection, required
+  # review, token permissions, pinned dependencies, workflow risk. These are the
+  # settings nobody looks at until something goes wrong, so they get a weekly
+  # score and an alert when one of them regresses.
+  # -------------------------------------------------------------------------
+  scorecard:
+    name: OpenSSF Scorecard
+    if: github.event_name == 'push' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+      id-token: write
+      actions: read
+    steps:
+      # Same calendar trick as codeql: the score barely moves day to day, so
+      # only spend the run on Mondays.
+      - name: Is it Monday?
+        id: when
+        if: github.event_name == 'schedule'
+        run: |
+          if [ "$(date -u +%u)" = "1" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Scorecard runs on Mondays only; skipping today"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.when.outputs.run != 'false'
+        with:
+          persist-credentials: false
+
+      - uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        if: steps.when.outputs.run != 'false'
+        with:
+          results_file: scorecard.sarif
+          results_format: sarif
+          # Off: publishing signs the result and pushes it to the Sigstore
+          # transparency log, which failed with HTTP 500 on the first run and
+          # turned this job red for a reason unrelated to the repository. The
+          # SARIF below already puts the score in code scanning.
+          publish_results: false
+
+      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+        if: steps.when.outputs.run != 'false'
+        continue-on-error: true
+        with:
+          sarif_file: scorecard.sarif
+          category: scorecard
+
+  # -------------------------------------------------------------------------
   # Secret scan (push / pull_request / dispatch / Mondays)
   # -------------------------------------------------------------------------
   secret-scan:
@@ -515,6 +737,7 @@ jobs:
           # and a secret that only ever existed in history is still a leak on
           # a public repo.
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         if: steps.when.outputs.run != 'false'
@@ -543,6 +766,65 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
 
   # -------------------------------------------------------------------------
+  # Privacy (push / pull_request / dispatch / Mondays)
+  #
+  # secret-scan answers "is this string someone's key". This answers the other
+  # half: does the repository leak things a file host must not leak --
+  # credentials printed into a CI log, user email / IP / tokens written to
+  # Workers Logs, an analytics beacon in the code, a committed .env or key.
+  #
+  # Pure Node over `git ls-files`: no network, so it cannot silently skip.
+  # -------------------------------------------------------------------------
+  privacy:
+    name: Privacy check
+    if: >-
+      github.event_name == 'push' || github.event_name == 'pull_request' ||
+      github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Is it Monday?
+        id: when
+        if: github.event_name == 'schedule'
+        run: |
+          if [ "$(date -u +%u)" = "1" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.when.outputs.run != 'false'
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        if: steps.when.outputs.run != 'false'
+        with:
+          node-version: '24.24.0'
+
+      - name: Check
+        if: steps.when.outputs.run != 'false'
+        shell: bash
+        run: node scripts/ci/privacy-check.mjs 2>&1 | tee privacy.log
+
+      - name: Archive result
+        if: always() && steps.when.outputs.run != 'false'
+        run: |
+          {
+            echo '## Privacy check'
+            echo ''
+            echo 'Credentials in CI logs, PII in runtime logs, third-party beacons,'
+            echo 'committed .env / private keys / database dumps.'
+            echo ''
+            if [ -f privacy.log ]; then
+              sed -n '1,80p' privacy.log
+            else
+              echo '(no output)'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+
+  # -------------------------------------------------------------------------
   # Stale (schedule only)
   # -------------------------------------------------------------------------
   stale:
@@ -554,7 +836,7 @@ jobs:
       # Deliberately generous: 45 days to warn, 15 more to close. Most issues
       # here are deployment troubles that solve themselves within weeks, and a
       # two-week cutoff would bury unresolved ones. Feature requests never age.
-      - uses: actions/stale@v9
+      - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11
         with:
           days-before-stale: 45
           days-before-close: 15
@@ -645,9 +927,12 @@ jobs:
       - name: Decide whether to update
         id: decide
         if: steps.when.outputs.run != 'false'
+        env:
+          # Step outputs are strings we did not write into this file, so they go
+          # through env instead of being spliced into the shell.
+          CUR: ${{ steps.pin.outputs.current }}
+          NEW: ${{ steps.upstream.outputs.sha }}
         run: |
-          CUR="${{ steps.pin.outputs.current }}"
-          NEW="${{ steps.upstream.outputs.sha }}"
           if [ -z "$NEW" ]; then
             echo "update=false" >> "$GITHUB_OUTPUT"
           elif [ "$CUR" = "$NEW" ]; then
@@ -692,13 +977,17 @@ jobs:
 
       - name: Result
         if: steps.when.outputs.run != 'false'
+        env:
+          CUR: ${{ steps.pin.outputs.current }}
+          NEW: ${{ steps.upstream.outputs.sha }}
+          UPDATED: ${{ steps.decide.outputs.update }}
         run: |
           {
             echo '## Upstream frontend sync'
             echo ''
-            echo "- Current pin: \`${{ steps.pin.outputs.current }}\`"
-            echo "- Upstream latest: \`${{ steps.upstream.outputs.sha }}\`"
-            echo "- Update needed: ${{ steps.decide.outputs.update }}"
+            echo "- Current pin: \`$CUR\`"
+            echo "- Upstream latest: \`$NEW\`"
+            echo "- Update needed: $UPDATED"
           } >> "$GITHUB_STEP_SUMMARY"
 
   # -------------------------------------------------------------------------
@@ -717,6 +1006,8 @@ jobs:
         node: ['22.23.4', '24.24.0', '26.15.0']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:

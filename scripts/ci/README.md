@@ -7,6 +7,7 @@ Used by `.github/workflows/checks.yml` (one workflow, jobs split by event type).
 | `pr-guard.mjs` | `checks.yml` job `guard` (`pull_request`) | PR rule evaluation; read-only token, verdict goes to an artifact |
 | `pr-guard-report.mjs` | `checks.yml` job `guard-report` (`workflow_run`) | posts the verdict back to the PR (sticky comment + labels) with a write token |
 | `repo-checks.mjs` | `checks.yml` job `structure` (`pull_request` / push) | reference existence, test registration, syntax, action pinning, source anti-patterns, workflow triggers GitHub refuses to start |
+| `privacy-check.mjs` | `checks.yml` job `privacy` (push / `pull_request` / Mondays) | credentials echoed into CI logs, PII in runtime logs, outbound analytics beacons, committed `.env` / private keys / database dumps |
 | `issue-triage.mjs` | `checks.yml` job `triage` (`issues`) | kind labels, template completeness, possible duplicates |
 | `issue-verify.mjs` | `checks.yml` job `triage` (`issues`) | reads the source the report names, asks a model yes/no, answers in one short comment |
 | `lib/github.mjs` | — | minimal REST client (fetch + backoff retry + pagination) |

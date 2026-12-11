@@ -34,7 +34,8 @@ check(
   '覆盖分支不再立即彻底删除目标',
   !/if \(!overwrite\) return c\.body\(null, 412\);\s*await fs\.delete\(\[dstUri\], \{ skipSoftDelete: true \}\);/.test(code),
 );
-check('覆盖分支记录待删目标', /targetName = dstUri\.name;\s*overwriteTarget = dstUri;/.test(code));
+// 合并上游后赋值顺序变了（overwriteTarget 先于 targetName），只要求两者都出现
+check('覆盖分支记录待删目标', /overwriteTarget = dstUri;/.test(code) && /targetName = dstUri\.name;/.test(code));
 
 // --- 2. 顺序：复制在前，删除在后 ---
 {

@@ -156,6 +156,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.artifact.outputs.sha }}
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
@@ -229,6 +230,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.artifact.outputs.sha }}
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
@@ -300,6 +302,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.artifact.outputs.sha }}
+          persist-credentials: false
 
       - name: Check deploy credentials
         id: creds
@@ -344,7 +347,7 @@ jobs:
                 echo '## ⚠ EdgeOne not deployed'
                 echo ''
                 echo 'No credentials. This run only validated the build; the live artifact was NOT updated.'
-                echo 'Set `EO_ID` + `EO_KEY` (China) or `EO_GOL_ID` + `EO_GOL_KEY` (International) and re-run.'
+                echo 'Set EO_ID + EO_KEY (China) or EO_GOL_ID + EO_GOL_KEY (International) and re-run.'
               } >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
@@ -369,11 +372,19 @@ jobs:
 
       - name: Deploy to EdgeOne (International)
         id: deploy-intl
-        if: steps.creds.outputs.intl == 'true'
+        # Deploy policy (deliberate, not an accident):
+        #   1. China configured  -> China deploys first. If it succeeds, the
+        #      international deploy is SKIPPED - the user asked for China-first,
+        #      international only when China could not deploy.
+        #   2. China not configured -> China is skipped and the international
+        #      deploy runs on its own.
+        #   3. Neither configured -> both skipped (handled in "Check deploy
+        #      credentials" above, which prints the not-deployed summary).
         # The international site must not drag the whole pipeline down: a key
         # that can see the workspace but gets rejected by CAM on the deploy
         # API (sub-account without Makers permission) is a common setup state.
         # Failure degrades to a warning + summary.
+        if: steps.creds.outputs.intl == 'true' && steps.deploy-cn.outcome != 'success'
         continue-on-error: true
         env:
           EDGEONE_REGION: global
@@ -388,21 +399,19 @@ jobs:
           {
             echo '## ⚠ EdgeOne international site NOT deployed'
             echo ''
-            if [ "${{ steps.deploy-cn.outcome }}" = "success" ]; then
-              echo 'The China site deployed fine in this run - only the international site is stale.'
+            if [ "${{ steps.deploy-cn.outcome }}" = "skipped" ]; then
+              echo 'The China site is not configured (EO_ID/EO_KEY missing), so the international deploy was the only attempt this run.'
             else
-              echo 'The China deploy did not succeed either; see the China step above for its error.'
+              echo 'The China deploy failed too; see the China step above for its error.'
             fi
             echo ''
             echo 'Check the Tencent Cloud CAM policy or workspace ownership of the international key.'
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$code"
 
-      # Fallback: when the international deploy fails, call the China deploy
-      # again as the next step. In the normal case the China site already
-      # deployed earlier in this job and this is skipped; it only actually
-      # runs when the China deploy failed too (transient API errors), retrying
-      # it once against the same artifact.
+      # Retry the China deploy only when both attempts failed this run (e.g. a
+      # transient API error). With China-first gating the international step
+      # does not even run after a successful China deploy.
       - name: Fallback - retry China deploy
         if: steps.deploy-intl.outcome == 'failure' && steps.deploy-cn.outcome == 'failure'
         env:
