@@ -344,7 +344,7 @@ jobs:
                 echo '## ⚠ EdgeOne not deployed'
                 echo ''
                 echo 'No credentials. This run only validated the build; the live artifact was NOT updated.'
-                echo 'Set `EO_ID` + `EO_KEY` (China) or `EO_GOL_ID` + `EO_GOL_KEY` (International) and re-run.'
+                echo 'Set EO_ID + EO_KEY (China) or EO_GOL_ID + EO_GOL_KEY (International) and re-run.'
               } >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
