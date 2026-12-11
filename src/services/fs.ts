@@ -30,7 +30,7 @@ import {
   resolveFileKey,
 } from '../lib/encCrypto';
 import type { EncryptMetadata } from '../db/types';
-import { encryptAeadStream, decryptAeadStream } from '../lib/encAead';
+import { encryptAeadStream, decryptAeadStream, aeadCipherLength } from '../lib/encAead';
 
 /** 转移文件时按扩展名推导一个 content-type（实体表不存 mime，旧对象读回时也只能靠文件名推）。 */
 function extToMime(name: string): string {
@@ -1792,6 +1792,20 @@ export class FileSystemService {
     let body = content.body as ReadableStream<Uint8Array>;
     let nextEncMeta: string | null | undefined; // undefined = 不变
     let nextEncrypted = sourceEncrypted;
+    // 落盘的字节数 —— 与实体的 size 不是一回事，必须分开算。
+    //
+    // 语义对照（容易搞混，这里是唯一权威）：
+    //   - `entity.size`        **明文**大小。下载端据此算 Range 与 Content-Length。
+    //   - `content.size`       存储对象的**实际字节数**（AEAD 密文比明文大）。
+    //
+    // 三个分支各自的落盘长度：
+    //   密文 → 明文：解密后的流是明文，长度 == entity.size
+    //   明文 → 密文：加密后每 64KiB 多 20 字节，长度 == aeadCipherLength(entity.size)
+    //   同态搬运  ：流没变，长度 == content.size
+    //
+    // 只把 content.size 一路传下去会出现：S3 的 content-length 与流不符、
+    // OneDrive/又拍云的长度校验抛 "upload incomplete"、Range 按错长度算帧偏移。
+    let storedSize = content.size;
 
     if (sourceEncrypted && !targetEncrypted) {
       // 密文 → 明文策略：边搬边解密，清掉 enc_meta，否则下载端会拿不存在的
@@ -1805,6 +1819,9 @@ export class FileSystemService {
       body = resolved.kind === 'aead'
         ? decryptAeadStream(body, resolved.key, resolved.meta)
         : decryptStream(body, resolved.key, resolved.iv);
+      // 解密后落盘的是明文：长度按实体记录的明文大小算，不是 content.size
+      // （后者是密文对象的字节数，AEAD 下更大）。
+      storedSize = Number(workingEntity.size);
       nextEncMeta = null;
       nextEncrypted = false;
     } else if (!sourceEncrypted && targetEncrypted) {
@@ -1813,18 +1830,25 @@ export class FileSystemService {
       const meta = newEncryptMetadata(entityId, this.ctx.settings.getBool('encryption_aead_v2', true));
       const master = await deriveFileMasterKey(this.ctx.env, this.ctx.settings.secretKey);
       const resolved = await resolveFileKey(meta, 'encrypt', master);
-      body = resolved.kind === 'aead'
-        ? encryptAeadStream(body, resolved.key, resolved.meta)
-        : encryptStream(body, resolved.key, resolved.iv);
+      if (resolved.kind === 'aead') {
+        body = encryptAeadStream(body, resolved.key, resolved.meta);
+        // AEAD 每帧多 20 字节，密度对象比明文长 —— 必须按公式声明实际长度。
+        storedSize = aeadCipherLength(Number(workingEntity.size));
+      } else {
+        body = encryptStream(body, resolved.key, resolved.iv);
+        // CTR 是流加密，密文与明文等长。
+      }
       nextEncMeta = JSON.stringify(await wrapEncryptMetadata(meta, master));
       nextEncrypted = true;
     }
     // 两边都加密：密文原样搬，enc_meta 里的文件密钥继续有效，不必重新加密
 
     await newDriver.put(
-      { savePath, fileName: file.name, size: content.size, mimeType: mime, overwrite: false },
+      // size 传存储对象的字节数（加密后可能与明文不同），驱动据此声明
+      // Content-Length / 校验完整性；实体 size 仍是明文大小，另存。
+      { savePath, fileName: file.name, size: storedSize, mimeType: mime, overwrite: false },
       body,
-      content.size,
+      storedSize,
     );
 
     // 先在新后端落盘成功，再切实体指针与文件归属，最后删旧的

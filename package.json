@@ -88,6 +88,7 @@
     "test:davlock-race": "node test/davlock-race-contract.mjs",
     "test:aead-frames": "node test/aead-frames-contract.mjs",
     "test:propfind-depth": "node test/propfind-depth-contract.mjs",
+    "test:transfer-length": "node test/transfer-length-contract.mjs",
     "test:onedrive-length": "node test/onedrive-length-contract.mjs",
     "test:auth-epoch": "node scripts/test-auth-epoch.mjs",
     "test:security-parity": "node scripts/test-security-parity.mjs",
