@@ -351,10 +351,19 @@ userRoutes.put('/setting/avatar', async (c) => {
   // 上游 routers/router.go:1286：改用户设置（含改密码/2FA）要 UserInfo.Write
   if (!ctx.hasScopes(['UserInfo.Write'])) return fail(c, Err.scopeInsufficient('UserInfo.Write'));
   const contentType = c.req.header('Content-Type') ?? 'application/octet-stream';
+  const body = await readBytesLimited(c.req.raw, AVATAR_BODY_LIMIT);
+  // 空 body = 官方前端「使用 Gravatar」按钮（`sendUploadAvatar()` 不带图片）。
+  // 以前这里按「不是图片」直接 400 "Avatar must be an image"，那个按钮根本用不了。
+  if (body.buffer.byteLength === 0) {
+    try {
+      return ok(c, { avatar: await new UserService(ctx).setGravatar() });
+    } catch (e) {
+      return fail(c, e);
+    }
+  }
   if (!contentType.startsWith('image/')) {
     return fail(c, Err.param('Avatar must be an image'));
   }
-  const body = await readBytesLimited(c.req.raw, AVATAR_BODY_LIMIT);
   try {
     const avatar = await new UserService(ctx).uploadAvatar(body.buffer as ArrayBuffer, contentType);
     // 回传新地址（带版本参数）：前端可以立即替换 <img>，不用等 /user/me 或旧缓存过期。

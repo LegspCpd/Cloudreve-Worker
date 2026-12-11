@@ -59,6 +59,15 @@ import { kvFor } from '../lib/kvRouter';
 /** 头像对象键前缀：所有本地头像都落在 `avatar/<uid>/<时间戳>.<ext>`。 */
 const AVATAR_R2_PREFIX = 'r2://';
 const AVATAR_POLICY_PREFIX = 'policy://';
+/**
+ * 「这个用户主动选了 Gravatar」的标记。
+ *
+ * 官方前端的「使用 Gravatar」按钮发的是**空 body** 的 PUT（`sendUploadAvatar()`），
+ * 上游的语义就是「清掉自传头像、改用 gravatar」。这里用一个显式标记表示
+ * 这个选择，而不是把 avatar 置空 —— 置空会掉到站点的全局默认策略上，
+ * 用户明明点了 Gravatar 却拿到内置首字母头像。
+ */
+const AVATAR_GRAVATAR_REF = 'gravatar://';
 
 /** `getAvatar` 的三种结果，见方法注释。 */
 export type AvatarResource =
@@ -1132,6 +1141,7 @@ export class UserService {
    */
   buildAvatarUrl(user: UserRow): string {
     const avatar = user.avatar ?? '';
+    if (avatar === AVATAR_GRAVATAR_REF) return this.buildGravatarUrl(user);
     if (isLocalAvatarRef(avatar)) {
       // siteURL 为空时 provider 会回落到本次请求的来源（见 SettingsProvider.requestOrigin）；
       // 极端情况下两者都拿不到，才退化成相对路径 —— 同源前端仍能用。
@@ -1271,6 +1281,25 @@ export class UserService {
     return this.buildAvatarUrl({ ...user, avatar: ref });
   }
 
+  /**
+   * 「使用 Gravatar」。
+   *
+   * 官方前端这个按钮发的是空 body 的 PUT（不是清空头像），上游语义是
+   * 「删掉自传头像、改用 gravatar 服务」。这里记一个显式标记，这样：
+   *   - 用户点了就真的走 gravatar，不受站点全局兜底开关影响；
+   *   - 没点过的用户仍然用内置首字母头像（大陆连不上 gravatar）。
+   */
+  async setGravatar(): Promise<string> {
+    const user = this.ctx.requireUser();
+    const previous = user.avatar;
+    await this.ctx.users.updateProfile(user.id, { avatar: AVATAR_GRAVATAR_REF });
+    if (previous && previous !== AVATAR_GRAVATAR_REF) {
+      await this.deleteAvatarObject(previous, user.id).catch(() => undefined);
+    }
+    logAudit(this.ctx, 'change_avatar', user.id, { gravatar: true });
+    return this.buildGravatarUrl(user);
+  }
+
   /** 删除一份本地头像对象（换头像后清旧的；外链头像不动）。 */
   private async deleteAvatarObject(ref: string, uid: number): Promise<void> {
     if (ref.startsWith(AVATAR_R2_PREFIX)) {
@@ -1304,6 +1333,11 @@ export class UserService {
     if (uid === null) return null;
     const user = await this.ctx.users.byId(uid);
     if (!user?.avatar) return null;
+
+    // 用户主动选了 Gravatar：直接转过去（这个选择优先于全局开关）。
+    if (user.avatar === AVATAR_GRAVATAR_REF) {
+      return { kind: 'redirect', url: this.buildGravatarUrl(user) };
+    }
 
     // 「头像上传成功、之后读不出来」是最难自己诊断的一类故障（用户只看到
     // 默认图）。所有「引用在、对象取不到」的分支都留一条去重的 warn，带上
