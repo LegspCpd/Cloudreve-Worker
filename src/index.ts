@@ -467,20 +467,16 @@ app.on(['HEAD'], '/d/:slug/', directShortLinkHandler);
 /**
  * HTML 壳的缓存策略。
  *
- * 5 分钟：这是打开速度最直接的杠杆。每次导航都要先拿到 HTML 才能开始下载
- * 首屏 JS，所以「有没有命中浏览器缓存」等于多一个还是少一个完整往返
- * （大陆到边缘 150~300ms）。原来给 30 秒，正常浏览几分钟就过期，几乎每次
- * 打开都要回源验证一遍。
- *
- * 代价是站点设置（图标、标题、页脚）改动最多延迟一个窗口生效。管理员改完
- * 想立刻看到，强刷一次即可；部署换前端时旧壳引用的旧 chunk 已 404，页面里的
- * __edge_self_heal 会清 SW 并整页重载拿新壳，所以这个窗口不会把用户卡在
- * 坏页面上。
+ * 60 秒：每次导航都要先拿到 HTML 才能开始下载首屏 JS，所以「有没有命中」
+ * 等于多一个还是少一个往返。原来给 30 秒，正常浏览一两分钟就过期。上限卡在
+ * 60 秒不是性能考虑，而是部署一致性：换前端后旧壳引用的 chunk 已经 404，
+ * 用户要靠页面里的 __edge_self_heal 整页重载拿新壳，窗口越长这段「坏页」
+ * 持续越久（test/html-cache-contract.mjs 锁着这条）。
  *
  * stale-while-revalidate 让过期后先用手上的旧壳渲染、后台再验证，避免边缘
  * 节点抖动时用户干等；s-maxage 给 CDN 层，浏览器不认它。
  */
-const HTML_CACHE_CONTROL = 'public, max-age=300, s-maxage=300, stale-while-revalidate=600';
+const HTML_CACHE_CONTROL = 'public, max-age=60, s-maxage=60, stale-while-revalidate=290';
 
 /**
  * 不带内容哈希的静态资源（语言包、字体、图标、manifest）。

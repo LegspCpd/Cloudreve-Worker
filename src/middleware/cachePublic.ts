@@ -134,6 +134,13 @@ export function cachePublicAnonStore(): MiddlewareHandler<Bindings> {
     if (res.body && !res.bodyUsed) {
       const headers = new Headers(res.headers);
       headers.set('X-Edge-Cache', result);
+      // 匿名站点配置与页脚脚本：内容跟具体用户无关，边缘已经存了一份，浏览器
+      // 也存一份能省掉每次导航的一个请求（否则 jsonResponse 的 no-store 让
+      // 每次打开都重新发）。30s 内改站点标题/图标不会立刻出现在新标签页。
+      // 分享目录列表不在此列：撤销分享要立刻生效。
+      if (CONFIG_RE.test(c.req.path) || c.req.path === FOOTER_PATH) {
+        headers.set('Cache-Control', `public, max-age=30, stale-while-revalidate=120`);
+      }
       c.res = new Response(res.body, { status: res.status, headers });
     }
   };
