@@ -990,10 +990,18 @@ export class PolicyRepo {
 
   /** 默认策略：id 最小的一条。原版用一个 is_default 设置，这里简化为取最小 id。 */
   async defaultPolicy(): Promise<StoragePolicyRow | null> {
+    // 站点默认策略（id 最小的那条）是热路径：用户组没显式绑定策略时，
+    // 列目录、上传、头像迁移每个请求都要问一次。原来是裸查询，跨区一次
+    // 往返 ≈250ms，正好落在「组没绑策略」的部署上，表现为整个网盘慢一拍。
+    // 60s 足够（策略 CRUD 会经 touchPolicyCache 主动清）。
+    const cached = await coloCacheGetJson<Record<string, unknown>>('policy:default', 60);
+    if (cached) return normalizePolicy(cached);
     const rows = (await this.sql`
       SELECT * FROM storage_policies WHERE deleted_at IS NULL ORDER BY id ASC LIMIT 1
     `) as Record<string, unknown>[];
-    return rows[0] ? normalizePolicy(rows[0]) : null;
+    const out = rows[0] ? normalizePolicy(rows[0]) : null;
+    if (out) await coloCachePutJson('policy:default', out, 120);
+    return out;
   }
 
   async create(args: {
@@ -1046,6 +1054,8 @@ export class PolicyRepo {
         SELECT id AS group_id FROM groups WHERE storage_policy_id = ${id}
       `) as Array<{ group_id: number | string }>;
       const { coloCacheDelete } = await import('../lib/coloCache');
+      // 默认策略（id 最小的那条）可能正是被改的这条。
+      await coloCacheDelete('policy:default');
       for (const r of rows) {
         const gid = Number(r.group_id);
         if (!Number.isFinite(gid)) continue;
