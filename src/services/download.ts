@@ -127,7 +127,7 @@ const EMPTY_CONTENT_URL = 'data:text/plain;charset=utf-8,';
  */
 function parseRangeStartEnd(range: string, totalSize: number): { start: number; end: number } | null {
   const m = /^bytes=(\d*)-(\d*)$/i.exec(range.trim());
-  if (!m) return null;
+  if (!m) return null; // 语法不认识 → 调用方按「忽略 Range」处理，见 rangeIsUnsupported()
   const [, startStr, endStr] = m;
   if (!startStr && !endStr) return null;
   if (!startStr) {
@@ -145,6 +145,21 @@ function parseRangeStartEnd(range: string, totalSize: number): { start: number; 
     return null;
   }
   return { start, end: Math.min(end, totalSize - 1) };
+}
+
+/**
+ * 这个 Range 头是「我们根本不支持」还是「语法正确但范围不可满足」。
+ *
+ * RFC 7233 §3.1：服务器**可以**忽略 Range 直接回 200 + 完整内容；416 只留给
+ * 「语法正确但范围不可满足」。多区间（`bytes=0-99,200-299`）我们没有实现，
+ * 属于前者 —— 早期实现一律 416，多线程下载器（aria2 / IDM）的探测请求一上来
+ * 就被判成文件损坏。只有形如 `bytes=a-b` 但 a/b 越界、或空对象要 suffix 的，
+ * 才是真正的 416。
+ */
+function rangeIsUnsupported(range: string): boolean {
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(range.trim());
+  if (!m) return true; // 多区间、其它单位、乱码
+  return !m[1] && !m[2]; // `bytes=-` 空区间
 }
 
 export class DownloadService {
@@ -419,7 +434,23 @@ export class DownloadService {
       // 「起始块对齐位置 → end」这一段密文，解密后丢掉前导字节即可。
       // 这样大文件的拖动播放不会把整个对象拉进内存（旧实现是整段解密再切片）。
       const win = parseRangeStartEnd(range, totalSize);
-      if (!win) throw new RangeNotSatisfiable(totalSize);
+      if (!win) {
+        // 不认识的 Range（多区间等）→ 按 RFC 7233 §3.1 忽略它，回 200 + 完整内容。
+        // 只有「语法对但范围不可满足」才是 416。
+        if (rangeIsUnsupported(range)) {
+          const content = await driver.get(entity.source, null);
+          if (!content) throw new AppError(CodeFileNotFound, 'Object not found in storage backend');
+          if (!content.body) return content;
+          return {
+            ...content,
+            body: fileKey.kind === 'aead'
+              ? decryptAeadStream(content.body as ReadableStream<Uint8Array>, fileKey.key, fileKey.meta)
+              : decryptStream(content.body as ReadableStream<Uint8Array>, fileKey.key, fileKey.iv),
+            size: totalSize,
+          };
+        }
+        throw new RangeNotSatisfiable(totalSize);
+      }
 
       if (fileKey.kind === 'aead') {
         // 分块 AEAD：密文帧每块多 20 字节，**存 Range 必须用帧偏移算**，
