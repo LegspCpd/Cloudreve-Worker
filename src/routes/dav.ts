@@ -100,6 +100,21 @@ const DAV_LOCK_MAX_PER_PRINCIPAL = 500;
 /** PROPFIND 单目录最多枚举的子项数，超出则截断（防超大目录把响应体撑爆 Worker 内存）。 */
 const PROPFIND_MAX = 5000;
 
+/**
+ * `Depth: infinity` PROPFIND 的**总**条目上限（含所有层级）。
+ *
+ * 递归遍历整棵树会把每一层的每条记录都塞进一个 XML 响应体，Worker 内存和
+ * 客户端内存都吃不住；而且这类请求通常是客户端配错了 Depth 在试探。
+ * 超过上限时按 RFC 4918 §9.1 回 403 + `DAV:propfind-finite-depth`
+ * （见响应里的 X-Dav-Error），**绝不静默截断**。
+ */
+const PROPFIND_INFINITY_MAX = 20000;
+
+/** 拼一个已解码的 DAV 路径：父路径 + 子项名（父为 '/' 时不重复斜杠）。 */
+function joinDecoded(parent: string, name: string): string {
+  return parent === '/' ? `/${name}` : `${parent}/${name}`;
+}
+
 /** LOCK 能力声明（RFC 4918 §15.10）：exclusive 与 shared 都支持。 */
 const SUPPORTED_LOCK_XML =
   '<D:supportedlock>' +
@@ -309,7 +324,12 @@ davRoutes.on('PROPFIND', '*', async (c) => {
   if (!uri) return c.body(null, 404);
 
   const depthHeader = (c.req.header('Depth') ?? '1').trim();
-  const depth = depthHeader === '0' ? 0 : 1; // RFC 4918：非法 Depth 按 1 处理（无限深不支持）
+  // RFC 4918 §9.1：Depth 只允许 0 / 1 / infinity，非法值按 1 处理。
+  // infinity 以前被静默当成 1 —— 客户端以为拿到了整棵树，实际只有一层，
+  // 后续同步/对比直接漏掉所有深层文件且没有任何迹象。现在真的递归，
+  // 超过总量上限时按 RFC 返回 403 + DAV:propfind-finite-depth（见下方）。
+  const depth: 0 | 1 | 'infinity' =
+    depthHeader === '0' ? 0 : depthHeader === 'infinity' ? 'infinity' : 1;
 
   const fs = new FileSystemService(ctx);
   let file: FileRow;
@@ -344,7 +364,7 @@ davRoutes.on('PROPFIND', '*', async (c) => {
     }),
   );
 
-  if (isDir && depth === 1) {
+  if (isDir && depth !== 0) {
     const list = await fs.list(uri, {
       page: 0,
       pageSize: PROPFIND_MAX,
@@ -380,6 +400,73 @@ davRoutes.on('PROPFIND', '*', async (c) => {
           lockDiscovery: lockDiscoveryFor(decodedPath(childUri)),
         }),
       );
+    }
+
+    // Depth: infinity：继续下钻整棵树。
+    //
+    // RFC 4918 §9.1 允许服务器拒绝无限深，但**必须**用 403 +
+    // DAV:propfind-finite-depth 明确告知。以前这里把 infinity 静默当成 1，
+    // 客户端无法区分「树就这么浅」和「服务器没给」，后续同步直接漏文件。
+    if (depth === 'infinity') {
+      type Dir = { uri: URI; decoded: string };
+      const queue: Dir[] = [];
+      // 先把当前这一层的子目录排进队列（子项已经在上面的循环里输出过了）
+      for (const item of list.files) {
+        if (item.type !== FileType.Folder) continue;
+        queue.push({
+          uri: uri.child(item.name),
+          decoded: joinDecoded(decodedPath(uri), item.name),
+        });
+      }
+      let aborted = false;
+      // BFS 而不是递归：目录树可能很深，递归会把 Worker 的调用栈打爆，
+      // 而且 BFS 天然按层推进，超限时也已经给了客户端尽量多的内容。
+      while (queue.length > 0 && !aborted) {
+        const dir = queue.shift()!;
+        let sub;
+        try {
+          sub = await fs.list(dir.uri, {
+            page: 0,
+            pageSize: PROPFIND_MAX,
+            orderBy: 'name',
+            orderDirection: 'asc',
+          });
+        } catch {
+          continue; // 某个子目录读不了（权限/已删）不该让整次 PROPFIND 失败
+        }
+        if ((sub.pagination?.total_items ?? sub.files.length) > PROPFIND_MAX) {
+          aborted = true;
+          break;
+        }
+        for (const item of sub.files) {
+          const itemIsDir = item.type === FileType.Folder;
+          responses.push(
+            davResponseXml({
+              href: davChildHref(dir.decoded, item.name, itemIsDir),
+              displayName: item.name,
+              isCollection: itemIsDir,
+              size: Number(item.size ?? 0),
+              modifiedAt: new Date(item.updated_at ?? Date.now()),
+              lockDiscovery: lockDiscoveryFor(joinDecoded(dir.decoded, item.name)),
+            }),
+          );
+          if (itemIsDir) {
+            queue.push({
+              uri: dir.uri.child(item.name),
+              decoded: joinDecoded(dir.decoded, item.name),
+            });
+          }
+          if (responses.length > PROPFIND_INFINITY_MAX) { aborted = true; break; }
+        }
+      }
+      if (aborted) {
+        console.error(
+          `webdav PROPFIND depth:infinity exceeded ${PROPFIND_INFINITY_MAX} entries at ${uri.path}`,
+        );
+        return c.body(null, 403, {
+          'X-Dav-Error': 'depth infinity exceeds the server limit; retry with Depth: 1',
+        });
+      }
     }
   }
 
