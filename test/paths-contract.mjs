@@ -40,9 +40,9 @@ for (const [input, want] of [
 // 2) 结构性转义必须保留 —— 这是本次修的核心
 for (const [input, want] of [
   ['a%2Fb/c', 'a%2Fb/c'],
-  ['a%2fb/c', 'a%2Fb/c'],
+  ['a%2fb/c', 'a%2fb/c'],   // 大小写原样保留（归一会让对象键与文件名不一致）
   ['a/..%2F..%2Fetc', 'a/..%2F..%2Fetc'],
-  ['%2e%2e/%2e%2e', '%2E%2E/%2E%2E'],
+  ['%2e%2e/%2e%2e', '%2e%2e/%2e%2e'],
   ['a%5Cb', 'a%5Cb'],
 ]) {
   const got = safeDecodePath(input);

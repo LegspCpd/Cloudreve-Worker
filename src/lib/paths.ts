@@ -32,9 +32,9 @@ export function safeDecodePath(path: string): string {
       // 与库里的路径结构对不上，按名字寻址的驱动（OneDrive/Graph）写入与
       // 读取落在不同位置。`%2E`（`.`）同理会让 `%2E%2E` 变成 `..`。
       //
-      // 做法：把结构性转义临时替换成不会出现在 URL 编码里的私有区字符，
-      // 解码后原样换回它的大写百分号形式。这样既保留「真名含 % 能还原」
-      // 的初衷（`50%25off` → `50%off`），又不改变路径结构。
+      // 做法：把结构性转义切出来原样保留（不参与解码），其余部分照常解码。
+      // 既保留「真名含 % 能还原」的初衷（`50%25off` → `50%off`），
+      // 又不改变路径结构，也不改变字面量的大小写。
       const parts: string[] = [];
       let rest = seg;
       let guard = 0;
@@ -43,7 +43,13 @@ export function safeDecodePath(path: string): string {
         const m = STRUCTURAL_ESCAPES.exec(rest);
         if (!m) break;
         parts.push(decodeSafe(rest.slice(0, m.index)));
-        parts.push(m[0].toUpperCase()); // %2F / %2E / %5C 原样保留
+        // ⚠️ 原样保留大小写，不要 toUpperCase()。
+        //
+        // 「不解码」的语义是保持字节不变；一旦归一化成 %2F，字面名为
+        // `x%2fy.txt` 的文件就会以 `x%2Fy.txt` 去寻址，而库里存的是小写
+        // ——对象落在与文件行不同的键上，读写两侧再次错位（正是本函数要修的
+        // 那类问题）。只跳过解码，不碰原始大小写。
+        parts.push(m[0]);
         rest = rest.slice(m.index + m[0].length);
         if (++guard > 64) break; // 防御：异常长的输入不至于死循环
       }
