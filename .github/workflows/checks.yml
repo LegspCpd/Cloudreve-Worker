@@ -12,6 +12,10 @@
 #                      which needs a write token and its own workflow_run
 #                      trigger (a workflow cannot listen to itself)
 #     dep-review       CVE/license review of dependency changes in the PR
+#     workflow-audit   actionlint + zizmor over our own workflow YAML
+#     semgrep          community rule packs for JS/TS, SARIF
+#     devskim          insecure-API patterns, SARIF
+#     osv-scan         every lockfile against the OSV database, SARIF
 #     codeql           semantic scan (security-and-quality)
 #   issues
 #     triage           label, template completeness, possible duplicates
@@ -19,6 +23,8 @@
 #     stale            nag/close abandoned issues & PRs
 #     secret-scan      Mondays only
 #     codeql           Mondays only
+#     scorecard        Mondays only: repo security posture (branch protection,
+#                      pinned deps, token permissions)
 #     sync-frontend    every 3rd day: bump the pinned upstream frontend commit
 #   workflow_dispatch
 #     node-matrix      22 / 24 / 26 compatibility matrix (opt-in input)
@@ -361,6 +367,110 @@ jobs:
           warn-on-openssf-scorecard-level: 3
 
   # -------------------------------------------------------------------------
+  # Workflow audit (push / pull_request / dispatch)
+  #
+  # Our own YAML is the highest-risk surface in this repo: every silent CI
+  # failure so far was a workflow mistake (pull_request_target refused to
+  # start, workflow_run listening to itself). CodeQL's `actions` pack covers
+  # injection; these two cover the rest of the model -- actionlint the syntax
+  # and expression types, zizmor unpinned actions, credential persistence and
+  # over-broad permissions.
+  # -------------------------------------------------------------------------
+  workflow-audit:
+    name: Workflow audit
+    if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: actionlint
+        run: |
+          bash <(curl -sSf https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
+          ./actionlint -color
+
+      - name: zizmor
+        # Exit code 11/14 means "findings reported", which is the normal case.
+        # A missing report is the only real failure.
+        run: |
+          pipx install zizmor
+          zizmor --format sarif .github/workflows > zizmor.sarif || true
+          test -s zizmor.sarif
+
+      - uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: zizmor.sarif
+          category: zizmor
+
+  # -------------------------------------------------------------------------
+  # Third-party static analysis (push / pull_request / dispatch)
+  #
+  # CodeQL only knows its own query packs. These add community rule sets that
+  # look for different things -- Semgrep's registry rules for JS/TS, DevSkim's
+  # insecure-API patterns. Both publish SARIF into the same code-scanning view,
+  # so findings are triaged in one place instead of a log nobody reads.
+  # -------------------------------------------------------------------------
+  semgrep:
+    name: Semgrep
+    if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Scan
+        # `--config auto` pulls the registry rules for whichever languages it
+        # finds. Non-zero exit just means findings; only an empty report fails.
+        run: |
+          pip install --quiet semgrep
+          semgrep scan --config auto --sarif --output semgrep.sarif --quiet || true
+          test -s semgrep.sarif
+
+      - uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+  devskim:
+    name: DevSkim
+    if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: microsoft/DevSkim-Action@4b5047945a44163b94642a1cecc0d93a3f428cc6 # v1.0.16
+        with:
+          output-filename: devskim.sarif
+
+      - uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: devskim.sarif
+          category: devskim
+
+  # -------------------------------------------------------------------------
   # CodeQL (push / pull_request / Mondays)
   # -------------------------------------------------------------------------
   codeql:
@@ -473,6 +583,98 @@ jobs:
         # Dev dependencies are excluded: they never ship to the Worker, and
         # esbuild/vite advisories would otherwise turn this red every week.
         run: npm audit --omit=dev --audit-level=high
+
+  # -------------------------------------------------------------------------
+  # Dependency vulnerabilities (OSV)
+  #
+  # npm audit only knows the npm advisory database and only what is installed.
+  # osv-scanner cross-checks every lockfile against OSV (npm, PyPI, Go, ...) and
+  # keeps alerting on published advisories after the fact -- the gap Dependabot
+  # leaves on transitive and optional packages.
+  # -------------------------------------------------------------------------
+  osv-scan:
+    name: Dependency vulnerabilities (OSV)
+    if: >-
+      github.event_name == 'push' || github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
+        # Exit 1 means vulnerabilities were found; the report is what matters.
+        continue-on-error: true
+        with:
+          scan-args: |-
+            --format=sarif
+            --output=osv.sarif
+            --recursive
+            ./
+
+      - uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: osv.sarif
+          category: osv-scanner
+
+  # -------------------------------------------------------------------------
+  # OpenSSF Scorecard (push to main / Mondays)
+  #
+  # Scores the repository's own security posture: branch protection, required
+  # review, token permissions, pinned dependencies, workflow risk. These are the
+  # settings nobody looks at until something goes wrong, so they get a weekly
+  # score and an alert when one of them regresses.
+  # -------------------------------------------------------------------------
+  scorecard:
+    name: OpenSSF Scorecard
+    if: github.event_name == 'push' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+      id-token: write
+      actions: read
+    steps:
+      # Same calendar trick as codeql: the score barely moves day to day, so
+      # only spend the run on Mondays.
+      - name: Is it Monday?
+        id: when
+        if: github.event_name == 'schedule'
+        run: |
+          if [ "$(date -u +%u)" = "1" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Scorecard runs on Mondays only; skipping today"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.when.outputs.run != 'false'
+        with:
+          persist-credentials: false
+
+      - uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        if: steps.when.outputs.run != 'false'
+        with:
+          results_file: scorecard.sarif
+          results_format: sarif
+          # Public repo: publish so the score is visible on the OpenSSF site.
+          publish_results: true
+
+      - uses: github/codeql-action/upload-sarif@v3
+        if: steps.when.outputs.run != 'false'
+        continue-on-error: true
+        with:
+          sarif_file: scorecard.sarif
+          category: scorecard
 
   # -------------------------------------------------------------------------
   # Secret scan (push / pull_request / dispatch / Mondays)
