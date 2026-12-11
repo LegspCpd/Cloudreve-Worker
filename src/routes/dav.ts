@@ -712,15 +712,24 @@ davRoutes.on(['COPY', 'MOVE'], '*', async (c) => {
     //   dst 不存在 → dst.parent() 是落点，最后一段是新名字
     let targetParent: URI;
     let targetName = srcUri.name;
+    // 覆盖模式下「待删除的旧目标」：**先复制成功再删**，见下面那段的说明。
+    let overwriteTarget: URI | null = null;
     if (dst && isFolderRow(fs, dst)) {
       targetParent = dstUri;
     } else if (dst) {
       if (!overwrite) return c.body(null, 412);
-      await fs.delete([dstUri], { skipSoftDelete: true });
+      // ⚠️ 不能在这里直接 skipSoftDelete 删掉目标。
+      //
+      // skipSoftDelete 是**彻底删除**：释放实体引用、删物理对象、退配额，
+      // 不可恢复。而紧接着的 moveOrCopy 完全可能失败（容量不足 507、
+      // 存储驱动报错、名称冲突 412）—— 那时目标文件已被永久删除，
+      // 用户既没得到新文件，也没了旧文件。
+      //
+      // 正确顺序：先写到「临时名字」，成功后再删目标、把临时名改成目标名。
+      // 这样任何一步失败，目标文件都原封不动。
       targetParent = dstUri.parent();
-      // 覆盖时落点就是 Destination 自己（不是源文件名）：把 a.txt 覆盖成 b.txt
-      // 的结果必须是 b.txt，否则「另存为」会静默变成同目录多出一个 a.txt。
       targetName = dstUri.name;
+      overwriteTarget = dstUri;
     } else {
       targetParent = dstUri.parent();
       targetName = dstUri.name;
@@ -738,10 +747,28 @@ davRoutes.on(['COPY', 'MOVE'], '*', async (c) => {
       return c.body(null, dstExists ? 204 : 201);
     }
 
+    // 覆盖模式：目标占着最终名字，先复制到临时名，成功后再换。
+    const finalName = overwriteTarget ? `${targetName}.cr-overwrite-${Date.now()}` : targetName;
     // `destName` 一步到位。之前是「先按原名落、再 rename 成目标名」，同目录
     // COPY 另存为新名字时前半步会撞到源文件自己（`(parent, name)` 唯一），
     // 直接 412 —— 也就是「复制一份」永远失败。
-    await fs.moveOrCopy([srcUri], targetParent, isCopy, targetName);
+    await fs.moveOrCopy([srcUri], targetParent, isCopy, finalName);
+
+    if (overwriteTarget) {
+      // 复制已经成功落到临时名，现在才删除旧目标并改名 —— 顺序反了就会
+      // 在复制失败时丢掉用户的文件（见上面 overwriteTarget 的说明）。
+      try {
+        await fs.delete([overwriteTarget], { skipSoftDelete: true });
+        await fs.rename(targetParent.child(finalName), targetName);
+      } catch (e) {
+        // 删旧目标或改名失败：临时副本还在，别把它留成垃圾。
+        // 清理失败不影响上报原始错误（先记录）。
+        await fs.delete([targetParent.child(finalName)], { skipSoftDelete: true }).catch((cleanupErr) => {
+          console.error('webdav overwrite cleanup failed', cleanupErr);
+        });
+        throw e;
+      }
+    }
 
     if (!isCopy) {
       await moveLockRoots(c, decodedPath(srcUri), decodedPath(targetParent.child(targetName)));
