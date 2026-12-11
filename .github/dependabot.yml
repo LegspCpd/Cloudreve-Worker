@@ -15,6 +15,12 @@ updates:
       time: "03:10"
       timezone: UTC
     open-pull-requests-limit: 4
+    # Wait a week before offering a freshly published version. Nearly every
+    # malicious npm package is yanked within hours of publication; a cooldown
+    # turns that into "never suggested" instead of "reviewed by whoever merges
+    # the bot PR first".
+    cooldown:
+      default-days: 7
     # Major bumps are ignored on purpose: this project pins the frontend
     # upstream commit and the Worker compatibility date, so a React or Hono
     # major needs a human decision, not an autopilot PR.
@@ -39,6 +45,10 @@ updates:
       time: "03:20"
       timezone: UTC
     open-pull-requests-limit: 2
+    # Same reasoning as npm: a compromised action release is usually reverted
+    # within days, and this repo pins by SHA so it can afford to wait.
+    cooldown:
+      default-days: 7
     # Actions are pinned to commit SHAs, and a major bump there is not a
     # mechanical edit: upload-artifact 4 -> 7 changes behaviour, and the first
     # grouped PR mixed two different SHAs of download-artifact. Minor and patch

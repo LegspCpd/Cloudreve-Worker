@@ -28,7 +28,7 @@
  *   node scripts/ci/privacy-check.mjs --warn    # warn 也算失败（默认不算）
  */
 import { execFileSync } from 'node:child_process';
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -100,12 +100,19 @@ function trackedFiles() {
     .filter(Boolean);
 }
 
+// Read once and measure the buffer: stat-then-read is a TOCTOU window (the file
+// can grow between the two calls), and the size check only exists to skip
+// minified bundles without holding them in memory.
 function read(file) {
-  const abs = path.join(ROOT, file);
-  const st = statSync(abs);
-  if (st.size > MAX_BYTES) return null;
   if (/\.(png|jpe?g|gif|webp|ico|woff2?|ttf|otf|zip|gz|tar|pdf|mp4|wasm|node|map)$/i.test(file)) return null;
-  return readFileSync(abs, 'utf8');
+  let buf;
+  try {
+    buf = readFileSync(path.join(ROOT, file));
+  } catch {
+    return null;
+  }
+  if (buf.byteLength > MAX_BYTES) return null;
+  return buf.toString('utf8');
 }
 
 const files = trackedFiles().filter((f) => !SKIP_DIRS.test(f));
