@@ -120,7 +120,11 @@ check('R7 解密窗口显式带 firstBlock', aead.includes('firstBlock'));
 // 8/9 OIDC
 const oidcSrc = read('src/services/oidc.ts');
 check('R8 未验签模式不能登录已有绑定', oidcSrc.includes('cannot be used to sign in to an existing linked account'));
-check('R8 未验签模式不能抢首管理员', oidcSrc.includes('!unsignedMode && (await ctx.users.claimFirstAdmin'));
+check(
+  'R8 未验签模式不能抢首管理员',
+  oidcSrc.includes('cannot create accounts') &&
+    !oidcSrc.includes('!unsignedMode && (await ctx.users.claimFirstAdmin'),
+);
 check('R9 响应体流式限长', read('src/lib/oidcHttp.ts').includes('getReader()'));
 
 // 10 限速：可信 IP 分桶 + 失败保守拒绝

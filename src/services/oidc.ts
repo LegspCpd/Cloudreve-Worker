@@ -316,7 +316,9 @@ export async function handleCallback(
 
   // 首管理员名额必须走原子栅栏；只判 isEmpty() 时并发回调会同时看到空站点，
   // 结果多个第三方账号直接进 Admin 组（密码注册路径早就修过，这里漏了）。
-  const groupId = (!unsignedMode && (await ctx.users.claimFirstAdmin(email).catch(() => false)))
+  // 未验签模式在第 6 步就已经抛错，所以这里不必再判 unsignedMode（CodeQL
+  // js/trivial-conditional 报的正是那个恒真条件）。
+  const groupId = (await ctx.users.claimFirstAdmin(email).catch(() => false))
     ? 1
     : ctx.settings.defaultGroupId;
   let user: UserRow;
