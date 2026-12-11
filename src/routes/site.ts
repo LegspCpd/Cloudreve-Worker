@@ -342,7 +342,7 @@ siteRoutes.get('/archive-status', async (c) => {
   }
 
   // 只读探测：列几页，确认读写真的通（绑定存在但权限/状态异常时也能发现）。
-  let archiveCountNum = 0;
+  let archiveCountNum: { count: number; capped: boolean } = { count: 0, capped: false };
   let unfinished: unknown[] = [];
   try {
     archiveCountNum = await archiveCount(env);
@@ -366,7 +366,9 @@ siteRoutes.get('/archive-status', async (c) => {
     archive_enabled: true,
     wal_enabled: true,
     readable: true,
-    archive_entries: archiveCountNum,
+    archive_entries: archiveCountNum.count,
+    // 数不准时明确告诉管理员，而不是让他以为归档恰好停在这一条数上。
+    archive_entries_capped: archiveCountNum.capped,
     unfinished_operations: unfinished,
     hint:
       unfinished.length === 0
