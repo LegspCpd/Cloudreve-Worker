@@ -6,9 +6,11 @@ Used by `.github/workflows/checks.yml` (one workflow, jobs split by event type).
 | --- | --- | --- |
 | `pr-guard.mjs` | `checks.yml` job `guard` (`pull_request`) | PR rule evaluation; read-only token, verdict goes to an artifact |
 | `pr-guard-report.mjs` | `checks.yml` job `guard-report` (`workflow_run`) | posts the verdict back to the PR (sticky comment + labels) with a write token |
-| `repo-checks.mjs` | `checks.yml` job `structure` (`pull_request` / push) | reference existence, test registration, syntax, action pinning |
+| `repo-checks.mjs` | `checks.yml` job `structure` (`pull_request` / push) | reference existence, test registration, syntax, action pinning, source anti-patterns, workflow triggers GitHub refuses to start |
 | `issue-triage.mjs` | `checks.yml` job `triage` (`issues`) | kind labels, template completeness, possible duplicates |
+| `issue-verify.mjs` | `checks.yml` job `triage` (`issues`) | reads the source the report names, asks a model yes/no, answers in one short comment |
 | `lib/github.mjs` | — | minimal REST client (fetch + backoff retry + pagination) |
+| `lib/ai.mjs` | — | one JSON answer from models.github.ai using the workflow token (`models: read`) |
 
 The PR guard is two-step because GitHub blocks `pull_request_target` on public
 repos by default since 2026-12-02 (startup_failure with zero jobs, and no REST
@@ -18,11 +20,23 @@ base branch, never the PR's scripts. The reporter runs on `workflow_run`, which
 gets a write token, and only reads the verdict artifact. Rule changes therefore
 take effect on the **base branch**: merge to main first.
 
+## Model calls
+
+`lib/ai.mjs` is the only place that talks to a model. Failure is always
+`{ ok: false }`, and both callers treat that as "no verdict":
+
+- `issue-verify` posts **nothing** — a confident wrong answer on a public issue
+  costs more than silence, and the step summary records the failure;
+- the guard drops the advisory section and keeps judging by rules.
+
+Only the diff / report text is sent; nothing from a branch is executed.
+
 ## Run locally
 
 ```bash
 npm run check:repo                      # structure self-check, a few seconds
 node scripts/ci/pr-guard.mjs --dry      # needs GITHUB_EVENT_PATH pointing at a PR event JSON
+node scripts/ci/issue-verify.mjs --dry  # needs GITHUB_EVENT_PATH with an `issues` event
 ```
 
 `--dry` prints the verdict without commenting or labelling.

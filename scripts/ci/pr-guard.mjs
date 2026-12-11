@@ -282,6 +282,55 @@ if (messy.length) {
 }
 
 // ---------------------------------------------------------------------------
+// warn (advisory): what the change itself looks wrong about
+//
+// The rules above are mechanical. This one reads the diff and asks a model to
+// point at concrete defects ("this throws before the await", "this deletes the
+// row the loop still uses"). Findings are warnings, never errors: a model is
+// not the merge gate, and a false positive must not block a correct PR. The
+// diff text is the only PR content used - nothing from the branch is executed.
+// ---------------------------------------------------------------------------
+const AI_TEXT_CAP = 6000;
+const AI_SKIP = /^(package-lock\.json|frontend\/|cloud-functions\/|.*\.map$|.*\.min\.js$)/;
+const aiPatch = files
+  .filter((f) => !AI_SKIP.test(f.filename))
+  .map((f) => `--- ${f.filename} (${f.status}, +${f.additions}/-${f.deletions})\n${(f.patch ?? '').slice(0, 1500)}`)
+  .join('\n\n')
+  .slice(0, AI_TEXT_CAP);
+
+if (aiPatch.length > 200) {
+  const { askJson } = await import('./lib/ai.mjs');
+  const verdict = await askJson(
+    [
+      'You review a pull request diff for a Cloudflare Workers codebase (TypeScript, Hono, Postgres).',
+      'Report only defects you can point at in the diff: wrong logic, unhandled rejection,',
+      'missing await, broken error path, secret/CPU-heavy work on a hot path, SQL that can',
+      'return the wrong rows. Do not restate style preferences, do not ask for tests, do not',
+      'guess about code outside the diff. If you see nothing solid, return an empty list.',
+      'JSON only: {"issues":[{"file":"<path>","line":"<new line number or ?>",',
+      '"severity":"high|medium|low","problem":"<=20 words","fix":"<=12 words"}]}',
+    ].join(' '),
+    `PR title: ${pr.title}\n\nDiff:\n${aiPatch}`,
+    { maxTokens: 900 },
+  );
+  if (!verdict.ok) {
+    console.log(`AI review skipped: ${verdict.error}`);
+  } else {
+    const list = Array.isArray(verdict.data?.issues) ? verdict.data.issues : [];
+    for (const [i, it] of list.slice(0, 5).entries()) {
+      if (!it || typeof it.problem !== 'string') continue;
+      add(
+        'warn',
+        `ai-${i}`,
+        `Reviewer: ${it.problem}`,
+        `${it.fix ? `${it.fix} — ` : ''}\`${it.file ?? '?'}:${it.line ?? '?'}\` (${it.severity ?? 'medium'}). Advisory: check it, do not take it as an order.`,
+        it.file ? [String(it.file)] : [],
+      );
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Output: annotations → verdict file / sticky comment / label
 // ---------------------------------------------------------------------------
 const errors = findings.filter((f) => f.level === 'error');

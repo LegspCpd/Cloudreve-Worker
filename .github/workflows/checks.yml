@@ -263,7 +263,13 @@ jobs:
     name: PR guard
     if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      pull-requests: read
+      # Only for the advisory diff review. The job still never checks out the
+      # PR head: files come from the REST API, and nothing is executed.
+      models: read
     steps:
       - name: Fetch guard scripts (base branch only)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -301,7 +307,13 @@ jobs:
     name: Issue triage
     if: github.event_name == 'issues'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      issues: write
+      # models: read is what lets the job call models.github.ai with the built-in
+      # token - no extra secret, no third-party key to rotate.
+      models: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -315,6 +327,14 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/ci/issue-triage.mjs
+
+      # Second opinion on the report itself: read the source it names, decide
+      # yes/no, answer in one short comment (or stay silent when the model is
+      # unavailable - a confident wrong answer is worse than none).
+      - name: Verify the claim against the source
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/ci/issue-verify.mjs
 
   # -------------------------------------------------------------------------
   # Dependency review (pull_request)
