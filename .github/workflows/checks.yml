@@ -95,6 +95,7 @@ jobs:
         with:
           # Migration baseline comparison needs `git show` against base/HEAD~1.
           fetch-depth: 50
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
@@ -253,6 +254,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
@@ -363,7 +366,7 @@ jobs:
 
       # Reads the dependency graph only; never runs PR code. Requires the
       # dependency graph to be enabled (public repos: on by default).
-      - uses: actions/dependency-review-action@v4
+      - uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4.9.0
         with:
           fail-on-severity: high
           comment-summary-in-pr: on-failure
@@ -720,6 +723,7 @@ jobs:
           # and a secret that only ever existed in history is still a leak on
           # a public repo.
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         if: steps.when.outputs.run != 'false'
@@ -759,7 +763,7 @@ jobs:
       # Deliberately generous: 45 days to warn, 15 more to close. Most issues
       # here are deployment troubles that solve themselves within weeks, and a
       # two-week cutoff would bury unresolved ones. Feature requests never age.
-      - uses: actions/stale@v9
+      - uses: actions/stale@5bef64f19d7facfb25b37b414482c7164d639639 # v9.1.0
         with:
           days-before-stale: 45
           days-before-close: 15
@@ -850,9 +854,12 @@ jobs:
       - name: Decide whether to update
         id: decide
         if: steps.when.outputs.run != 'false'
+        env:
+          # Step outputs are strings we did not write into this file, so they go
+          # through env instead of being spliced into the shell.
+          CUR: ${{ steps.pin.outputs.current }}
+          NEW: ${{ steps.upstream.outputs.sha }}
         run: |
-          CUR="${{ steps.pin.outputs.current }}"
-          NEW="${{ steps.upstream.outputs.sha }}"
           if [ -z "$NEW" ]; then
             echo "update=false" >> "$GITHUB_OUTPUT"
           elif [ "$CUR" = "$NEW" ]; then
@@ -897,13 +904,17 @@ jobs:
 
       - name: Result
         if: steps.when.outputs.run != 'false'
+        env:
+          CUR: ${{ steps.pin.outputs.current }}
+          NEW: ${{ steps.upstream.outputs.sha }}
+          UPDATED: ${{ steps.decide.outputs.update }}
         run: |
           {
             echo '## Upstream frontend sync'
             echo ''
-            echo "- Current pin: \`${{ steps.pin.outputs.current }}\`"
-            echo "- Upstream latest: \`${{ steps.upstream.outputs.sha }}\`"
-            echo "- Update needed: ${{ steps.decide.outputs.update }}"
+            echo "- Current pin: \`$CUR\`"
+            echo "- Upstream latest: \`$NEW\`"
+            echo "- Update needed: $UPDATED"
           } >> "$GITHUB_STEP_SUMMARY"
 
   # -------------------------------------------------------------------------
@@ -922,6 +933,8 @@ jobs:
         node: ['22.23.4', '24.24.0', '26.15.0']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
