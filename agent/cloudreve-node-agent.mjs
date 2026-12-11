@@ -482,10 +482,21 @@ async function handle(req, res) {
 
     await fsp.mkdir(path.dirname(abs), { recursive: true });
     // 预分配：先把文件撑到目标大小，后续分片按偏移写入。
-    // 用 `wx` 而不是先 existsSync 再 `w`：两次调用之间另一个请求可能已经
-    // 建好占位文件，`w` 会把它截断成 0 字节（CodeQL js/file-system-race 报的
-    // 就是这个 TOCTOU）。`wx` 让内核做这一次判断，冲突直接 EEXIST。
-    const fh = await fsp.open(abs, existed ? 'w' : 'wx');
+    //
+    // 不用「existsSync 然后 open('w')」：两次调用之间另一个请求可能已经建好
+    // 占位文件，`w` 会把它的内容截成 0 字节（CodeQL js/file-system-race）。
+    // 先用 `wx` 让内核做「不存在才创建」的判断，EEXIST 时再按 overwrite
+    // 语义决定：允许覆盖才用 `w`，否则把冲突抛给调用方。
+    let fh;
+    try {
+      fh = await fsp.open(abs, 'wx');
+    } catch (e) {
+      if (e && e.code === 'EEXIST' && body.overwrite === true) {
+        fh = await fsp.open(abs, 'w');
+      } else {
+        throw e;
+      }
+    }
     try {
       await fh.truncate(Math.max(size, 0));
     } finally {

@@ -72,7 +72,7 @@ const SettingForm = ({
         )}
         <div onClick={handleProClick}>{children}</div>
       </Grid2>
-      {secondary && secondary}
+      {secondary}
       {pro && <ProDialog open={proOpen} onClose={() => setProOpen(false)} />}
     </>
   );

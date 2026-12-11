@@ -98,7 +98,7 @@ const ctx = (rows) => ({
   for (let i = 0; i < 60; i++) {
     const p = await lb.pickSlavePolicy(ctx([S3(1), S3(2), S3(3)]), lbPolicy);
     seen.add(p.id);
-    ok(seen.has(p.id), `pick: random 落在集合内（${p.id}）`) && void 0;
+    ok(seen.has(p.id), `pick: random 落在集合内（${p.id}）`);
     if (![1, 2, 3].includes(p.id)) {
       ok(false, `pick: random 越界 ${p.id}`);
       break;

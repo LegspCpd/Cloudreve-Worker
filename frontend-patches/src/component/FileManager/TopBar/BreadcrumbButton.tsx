@@ -153,7 +153,7 @@ export const useBreadcrumbButtons = ({
 
           return "";
         default:
-          "Root";
+          return "Root";
       }
     }
 

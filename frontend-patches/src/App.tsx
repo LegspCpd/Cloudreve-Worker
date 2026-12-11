@@ -144,8 +144,7 @@ export const useGeneratedTheme = (preferedDark?: boolean, subTheme?: boolean) =>
   const themes = useAppSelector((state) => state.siteConfig.basic.config.themes);
   const defaultTheme = useAppSelector((state) => state.siteConfig.basic.config.default_theme);
   const preferredTheme = useAppSelector((state) => state.globalState.preferredTheme);
-  let darkMode = useAppSelector((state) => state.globalState.darkMode);
-  darkMode = darkMode;
+  const darkMode = useAppSelector((state) => state.globalState.darkMode);
   const prefersDarkMode = useMediaQuery("(prefers-color-scheme: dark)");
   const mode =
     preferedDark !== undefined
