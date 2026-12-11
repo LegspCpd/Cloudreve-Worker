@@ -50,6 +50,7 @@ import {
   CodePolicyNotAllowed,
 } from '../lib/errors';
 import { DAV_PREFIX, davChildHref, davHref, resolveDavTarget, safeDecode } from '../lib/davPath';
+import { readBytesLimited } from '../lib/bodyLimit';
 import {
   acquireDavLock,
   loadDavLocks,
@@ -99,6 +100,19 @@ const DAV_LOCK_MAX_PER_PRINCIPAL = 500;
 
 /** PROPFIND 单目录最多枚举的子项数，超出则截断（防超大目录把响应体撑爆 Worker 内存）。 */
 const PROPFIND_MAX = 5000;
+
+/** PROPFIND 请求体上限（Windows 的 propfind 约 400 字节，64KB 只是防滥用）。 */
+const DAV_PROPFIND_BODY_MAX = 64 * 1024;
+
+/**
+ * GET/HEAD 允许「先读进内存再回」的单次上限。
+ *
+ * Windows WebClient 不接受分块（`Transfer-Encoding: chunked`）的响应体，而我们
+ * 回一条流时 Workers 就是分块发出去的 —— 这正是「能列目录、双击文件报错」的
+ * 经典成因（错误码 0x800700DF / 0x80070020）。小文件整块读入后响应就带真实
+ * Content-Length；大文件仍然流式（Workers 内存有限，几十 MB 的读入会打爆隔离区）。
+ */
+const DAV_BUFFER_MAX = 4 * 1024 * 1024;
 
 /** LOCK 能力声明（RFC 4918 §15.10）：exclusive 与 shared 都支持。 */
 const SUPPORTED_LOCK_XML =
@@ -225,9 +239,93 @@ function httpDate(d: Date): string {
   return d.toUTCString();
 }
 
-/** 生成单条 <D:response>。isCollection 决定 resourcetype。 */
-function davResponseXml(args: {
-  href: string;
+/**
+ * PROPFIND 请求体（RFC 4918 §9.1）的解析结果。
+ *
+ * 以前整段请求体被忽略、固定回一套核心属性。这在本机测试里看不出来，但
+ * Windows 资源管理器会点名要四个 Microsoft 扩展属性（Win32FileAttributes /
+ * Win32CreationTime / Win32LastAccessTime / Win32LastModifiedTime）：要不到
+ * 就把条目当成「属性不全」，表现是能列出名字、双击却打不开；要不到时按
+ * RFC 还必须出现在 404 propstat 里，否则客户端只能一直等。
+ */
+interface DavPropQuery {
+  /** `<D:allprop/>`：要全部属性 */
+  allprop: boolean;
+  /** `<D:propname/>`：只要属性名 */
+  propname: boolean;
+  /** 显式列出的属性名（保留客户端大小写，去命名空间前缀） */
+  names: string[];
+}
+
+/** `Content-Range: bytes 0-99/12345` → 100（字节数）；`*` 或畸形 → null。 */
+function rangeLength(contentRange: string): number | null {
+  const m = /bytes\s+(\d+)-(\d+)\//i.exec(contentRange);
+  if (!m) return null;
+  const start = Number(m[1]);
+  const end = Number(m[2]);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return null;
+  return end - start + 1;
+}
+
+/** `allprop` / 没有请求体时返回的属性集（只含 DAV: 核心属性，不加 MS 扩展）。 */
+const DAV_DEFAULT_PROPS = [
+  'displayname',
+  'getlastmodified',
+  'getetag',
+  'resourcetype',
+  'getcontentlength',
+  'getcontenttype',
+  'creationdate',
+  'supportedlock',
+  'lockdiscovery',
+] as const;
+
+/** 小写名 → 规范大小写（`propname` 请求要原样回元素名，XML 是大小写敏感的）。 */
+const DAV_PROP_CANON: Record<string, string> = {
+  displayname: 'displayname',
+  getlastmodified: 'getlastmodified',
+  getetag: 'getetag',
+  resourcetype: 'resourcetype',
+  getcontentlength: 'getcontentlength',
+  getcontenttype: 'getcontenttype',
+  creationdate: 'creationdate',
+  supportedlock: 'supportedlock',
+  lockdiscovery: 'lockdiscovery',
+  win32fileattributes: 'Win32FileAttributes',
+  win32creationtime: 'Win32CreationTime',
+  win32lastaccesstime: 'Win32LastAccessTime',
+  win32lastmodifiedtime: 'Win32LastModifiedTime',
+};
+
+const PROP_NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+
+/**
+ * 解析 `<D:propfind>`。只提取属性名，不建 DOM：请求体很小（Windows 约 400 字节），
+ * 但它是**客户端可控**的，所以调用方按 64KB 截断后才进来。
+ */
+function parsePropQuery(xml: string): DavPropQuery {
+  const empty: DavPropQuery = { allprop: false, propname: false, names: [] };
+  if (!xml) return { ...empty, allprop: true };
+  if (/<(?:\w+:)?allprop\b/i.test(xml)) return { ...empty, allprop: true };
+  if (/<(?:\w+:)?propname\b/i.test(xml)) return { ...empty, propname: true };
+  const block = /<(?:\w+:)?prop\b[^>]*>([\s\S]*?)<\/(?:\w+:)?prop>/i.exec(xml);
+  if (!block) return { ...empty, allprop: true };
+  const names: string[] = [];
+  const re = /<(?:\w+:)?([A-Za-z0-9_.-]+)\s*\/?>/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(block[1]!))) {
+    if (PROP_NAME_RE.test(m[1]!)) names.push(m[1]!);
+  }
+  return { allprop: false, propname: false, names };
+}
+
+/** Win32 属性位（`FILE_ATTRIBUTE_*`）：目录 / 归档 / 隐藏。 */
+const WIN32_ATTR_DIRECTORY = 0x10;
+const WIN32_ATTR_ARCHIVE = 0x20;
+const WIN32_ATTR_HIDDEN = 0x02;
+
+/** 生成某一资源的全部属性片段，key 用小写名。 */
+function davPropFragments(args: {
   displayName: string;
   isCollection: boolean;
   size: number;
@@ -235,26 +333,92 @@ function davResponseXml(args: {
   contentType?: string;
   /** 已序列化的 <D:lockdiscovery>（RFC 4918 §15.8），没有活动锁时给空元素。 */
   lockDiscovery?: string;
-}): string {
+}): Record<string, string> {
   // getetag：Windows 的 WebClient(MRxDAV) 依赖它做资源身份/缓存判定，缺失会导致
   // 文件打不开、列表显示陈旧内容，甚至挂载后无法进入目录。
   const etag = `"${args.size}-${Math.floor(args.modifiedAt.getTime() / 1000)}"`;
-  const props = [
-    `<D:displayname>${escapeXml(args.displayName)}</D:displayname>`,
-    `<D:getlastmodified>${httpDate(args.modifiedAt)}</D:getlastmodified>`,
-    `<D:getetag>${etag}</D:getetag>`,
-    args.isCollection ? '<D:resourcetype><D:collection/></D:resourcetype>' : '<D:resourcetype/>',
-    args.isCollection ? '' : `<D:getcontentlength>${args.size}</D:getcontentlength>`,
-    args.isCollection
-      ? ''
-      : `<D:getcontenttype>${escapeXml(args.contentType ?? 'application/octet-stream')}</D:getcontenttype>`,
-    `<D:creationdate>${args.modifiedAt.toISOString()}</D:creationdate>`,
-    SUPPORTED_LOCK_XML,
-    args.lockDiscovery ?? '<D:lockdiscovery/>',
-  ]
-    .filter(Boolean)
-    .join('');
-  return `<D:response><D:href>${escapeXml(args.href)}</D:href><D:propstat><D:prop>${props}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`;
+  const modified = httpDate(args.modifiedAt);
+  let attributes = args.isCollection ? WIN32_ATTR_DIRECTORY : WIN32_ATTR_ARCHIVE;
+  if (args.displayName.startsWith('.')) attributes |= WIN32_ATTR_HIDDEN;
+
+  const frags: Record<string, string> = {
+    displayname: `<D:displayname>${escapeXml(args.displayName)}</D:displayname>`,
+    getlastmodified: `<D:getlastmodified>${modified}</D:getlastmodified>`,
+    getetag: `<D:getetag>${etag}</D:getetag>`,
+    resourcetype: args.isCollection
+      ? '<D:resourcetype><D:collection/></D:resourcetype>'
+      : '<D:resourcetype/>',
+    creationdate: `<D:creationdate>${args.modifiedAt.toISOString()}</D:creationdate>`,
+    supportedlock: SUPPORTED_LOCK_XML,
+    lockdiscovery: args.lockDiscovery ?? '<D:lockdiscovery/>',
+    // 四个 MS 扩展（DAV: 命名空间，Windows 就是这么问的）：
+    win32fileattributes: `<D:Win32FileAttributes>${attributes
+      .toString(16)
+      .padStart(8, '0')}</D:Win32FileAttributes>`,
+    win32creationtime: `<D:Win32CreationTime>${modified}</D:Win32CreationTime>`,
+    win32lastaccesstime: `<D:Win32LastAccessTime>${modified}</D:Win32LastAccessTime>`,
+    win32lastmodifiedtime: `<D:Win32LastModifiedTime>${modified}</D:Win32LastModifiedTime>`,
+  };
+  if (!args.isCollection) {
+    frags.getcontentlength = `<D:getcontentlength>${args.size}</D:getcontentlength>`;
+    frags.getcontenttype = `<D:getcontenttype>${escapeXml(
+      args.contentType ?? 'application/octet-stream',
+    )}</D:getcontenttype>`;
+  }
+  return frags;
+}
+
+/** 生成单条 <D:response>：按请求的属性列表分 200 / 404 两个 propstat。 */
+function davResponseXml(args: {
+  href: string;
+  displayName: string;
+  isCollection: boolean;
+  size: number;
+  modifiedAt: Date;
+  contentType?: string;
+  lockDiscovery?: string;
+  query: DavPropQuery;
+}): string {
+  const frags = davPropFragments(args);
+  // 200 propstat 取**并集**：默认核心属性 + 客户点名的我们支持的属性。
+  // RFC 允许服务器多回属性，而像 MT管理器 这类客户端不点名要 displayname 却
+  // 依赖它显示名字 —— 固定只回请求列表会把这类客户端坑死。
+  const ok: string[] = [];
+  const missing: string[] = [];
+  const included = new Set<string>();
+
+  if (args.query.propname) {
+    for (const key of Object.keys(frags)) ok.push(`<D:${DAV_PROP_CANON[key] ?? key}/>`);
+  } else {
+    for (const key of DAV_DEFAULT_PROPS) {
+      const frag = frags[key];
+      if (frag) {
+        ok.push(frag);
+        included.add(key);
+      }
+    }
+    const requestedMissing = new Set<string>();
+    for (const name of args.query.names) {
+      const key = name.toLowerCase();
+      if (included.has(key)) continue;
+      const frag = frags[key];
+      if (frag) {
+        ok.push(frag);
+        included.add(key);
+      } else if (!requestedMissing.has(key) && PROP_NAME_RE.test(name)) {
+        requestedMissing.add(key);
+        missing.push(`<D:${name}/>`);
+      }
+    }
+  }
+
+  const propstats =
+    (ok.length ? `<D:propstat><D:prop>${ok.join('')}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>` : '') +
+    (missing.length
+      ? `<D:propstat><D:prop>${missing.join('')}</D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>`
+      : '');
+
+  return `<D:response><D:href>${escapeXml(args.href)}</D:href>${propstats}</D:response>`;
 }
 
 function multistatus(responses: string[]): string {
@@ -288,6 +452,49 @@ function isFolderRow(fs: FileSystemService, file: FileRow): boolean {
   return file.type === FileType.Folder || fs.isRootFolder(file);
 }
 
+/**
+ * 把流整个读进内存（上限 `cap`），超限返回 null 让调用方继续流式回。
+ *
+ * 只有 GET 的小响应体用它，目的见 `DAV_BUFFER_MAX`：给响应一个真实
+ * Content-Length，避免 Workers 分块发送。读失败（驱动中途报错）也返回 null，
+ * 此时已经丢掉的字节不可能再拼回去，调用方只能回 500。
+ */
+async function readStreamCapped(body: ReadableStream, cap: number): Promise<Uint8Array | null> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > cap) {
+        // 超过上限：把已读到的丢掉，让调用方走流式（这里不能 cancel 后再用同一个流）
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    await reader.cancel().catch(() => undefined);
+    return null;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      /* 已 cancel */
+    }
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
 /** `<D:href>`：实现与两条硬要求见 lib/davPath.ts 的 `davHref`。 */
 function hrefFor(target: URI, isDir: boolean): string {
   return davHref(target.path, isDir);
@@ -310,6 +517,13 @@ davRoutes.on('PROPFIND', '*', async (c) => {
 
   const depthHeader = (c.req.header('Depth') ?? '1').trim();
   const depth = depthHeader === '0' ? 0 : 1; // RFC 4918：非法 Depth 按 1 处理（无限深不支持）
+
+  // 请求体是客户端可控的 XML：按 64KB 截断（Windows 那份约 400 字节），
+  // 畸形/超长一律按 allprop 处理，不能让一个 PROPFIND 把 Worker 拖住。
+  const bodyBytes = await readBytesLimited(c.req.raw, DAV_PROPFIND_BODY_MAX).catch(
+    () => new Uint8Array(),
+  );
+  const query = parsePropQuery(new TextDecoder().decode(bodyBytes));
 
   const fs = new FileSystemService(ctx);
   let file: FileRow;
@@ -335,12 +549,15 @@ davRoutes.on('PROPFIND', '*', async (c) => {
 
   responses.push(
     davResponseXml({
+      // 集合统一带尾斜杠（Windows 对不带斜杠的集合报「找不到网络路径」；
+      // 请求 /dav 与响应 /dav/ 的差异 Alist 等服务器同样存在，客户端都接受）。
       href: hrefFor(uri, isDir),
       displayName: file.name || '/',
       isCollection: isDir,
       size: Number(file.size ?? 0),
       modifiedAt: file.updated_at ?? new Date(),
       lockDiscovery: lockDiscoveryFor(decodedPath(uri)),
+      query,
     }),
   );
 
@@ -364,6 +581,7 @@ davRoutes.on('PROPFIND', '*', async (c) => {
           size: Number(item.size ?? 0),
           modifiedAt: new Date(item.updated_at ?? Date.now()),
           lockDiscovery: lockDiscoveryFor(decodedPath(childUri)),
+          query,
         }),
       );
     }
@@ -436,6 +654,14 @@ davRoutes.on(['GET', 'HEAD'], '*', async (c) => {
     // 上游存储按 206 语义应答（content-range 已带），这里同样回 206
     c.header('Content-Range', content.contentRange);
     if (c.req.method === 'HEAD') return c.body(null, 206);
+    const rangeLen = rangeLength(content.contentRange);
+    if (rangeLen !== null && rangeLen <= DAV_BUFFER_MAX) {
+      const buffered = await readStreamCapped(content.body, DAV_BUFFER_MAX);
+      if (buffered) {
+        c.header('Content-Length', String(buffered.byteLength));
+        return c.body(buffered.buffer as ArrayBuffer, 206);
+      }
+    }
     return c.body(content.body as ReadableStream, 206);
   }
 
@@ -445,6 +671,14 @@ davRoutes.on(['GET', 'HEAD'], '*', async (c) => {
   );
   if (Number.isFinite(length) && length > 0) c.header('Content-Length', String(length));
   if (c.req.method === 'HEAD') return c.body(null, 200);
+  // Windows 的 WebClient 不接受分块响应：小文件整块回，带真实 Content-Length。
+  if (Number.isFinite(length) && length > 0 && length <= DAV_BUFFER_MAX) {
+    const buffered = await readStreamCapped(content.body, DAV_BUFFER_MAX);
+    if (buffered) {
+      c.header('Content-Length', String(buffered.byteLength));
+      return c.body(buffered.buffer as ArrayBuffer, 200);
+    }
+  }
   return c.body(content.body as ReadableStream, 200);
 });
 
