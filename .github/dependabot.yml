@@ -39,6 +39,14 @@ updates:
       time: "03:20"
       timezone: UTC
     open-pull-requests-limit: 2
+    # Actions are pinned to commit SHAs, and a major bump there is not a
+    # mechanical edit: upload-artifact 4 -> 7 changes behaviour, and the first
+    # grouped PR mixed two different SHAs of download-artifact. Minor and patch
+    # stay automated; majors get read by a human, on purpose.
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - version-update:semver-major
     groups:
       actions:
         patterns:
