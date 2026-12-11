@@ -678,8 +678,11 @@ jobs:
         with:
           results_file: scorecard.sarif
           results_format: sarif
-          # Public repo: publish so the score is visible on the OpenSSF site.
-          publish_results: true
+          # Off: publishing signs the result and pushes it to the Sigstore
+          # transparency log, which failed with HTTP 500 on the first run and
+          # turned this job red for a reason unrelated to the repository. The
+          # SARIF below already puts the score in code scanning.
+          publish_results: false
 
       - uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3
         if: steps.when.outputs.run != 'false'
