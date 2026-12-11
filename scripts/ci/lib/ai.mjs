@@ -40,8 +40,15 @@ export async function askJson(system, user, { maxTokens = 800, timeoutMs = 45_00
       }),
     });
     const text = await res.text();
+    const ctype = res.headers.get('content-type') ?? '';
     if (!res.ok) {
       return { ok: false, error: `HTTP ${res.status}: ${text.slice(0, 200)}` };
+    }
+    // A 200 with a non-JSON body means something answered that is not the model
+    // API (proxy, policy block, wrong endpoint). Report the status and type so
+    // the failure is diagnosable from the job log instead of "invalid JSON".
+    if (!ctype.includes('json')) {
+      return { ok: false, error: `HTTP ${res.status} ${ctype || '(no content-type)'}: ${text.slice(0, 120)}` };
     }
     const body = JSON.parse(text);
     const content = body?.choices?.[0]?.message?.content;
