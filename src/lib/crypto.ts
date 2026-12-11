@@ -179,3 +179,6 @@ export function base64UrlToString(s: string): string {
 export function hexToByteaLiteral(hex: string): string {
   return `\\x${hex}`;
 }
+
+// probe: forces a stale EdgeOne artifact to verify the PR-side rule (issue #18)
+export const PR_ARTIFACT_RULE_PROBE = true;
