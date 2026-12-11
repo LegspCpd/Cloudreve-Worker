@@ -1480,12 +1480,15 @@ export class UserService {
     contentType: string,
     sourceLabel: string,
   ): Promise<string | null> {
-    let target: StoragePolicyRow;
+    let target: StoragePolicyRow | null = null;
     try {
       target = await this.ctx.preferredPolicy(user);
     } catch {
-      return null;
+      // 组没绑策略（前端上传器也会提示 "Currently no policy selected"）：
+      // 退到站点默认策略。换默认存储之后最常见的状态就是这里为空。
+      target = await this.ctx.policies.defaultPolicy().catch(() => null);
     }
+    if (!target) return null;
     // 源就是目标策略：不用复制，保持原引用即可。
     if (sourceLabel === `policy:${target.id}`) return null;
     const ext = contentType.includes('png')
