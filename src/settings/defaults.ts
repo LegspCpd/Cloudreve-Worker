@@ -155,6 +155,10 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   avatar_size: '4194304',
   avatar_size_l: '200',
   gravatar_server: 'https://www.gravatar.com/',
+  // 邮箱摘要算法。gravatar 官方与国内镜像（cravatar.com）现在下发的头像地址
+  // 都是 64 位十六进制 sha256；用 md5 会查不到已上传的图，只回 d=mp 默认图。
+  // 需要兼容只认 md5 的老服务时改成 'md5'。
+  avatar_gravatar_hash: 'sha256',
   // gravatar 兜底默认**关闭**：大陆网络基本连不上，开启后「没传头像的用户」
   // 会全部变成破图。关着的时候由站点自己画一个内置 SVG 头像（首字母 + 稳定配色）。
   avatar_gravatar_enabled: '0',

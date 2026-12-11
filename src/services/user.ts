@@ -34,7 +34,7 @@ import {
   Err,
   describeError,
 } from '../lib/errors';
-import { checkPassword, digestPassword } from '../lib/crypto';
+import { checkPassword, digestPassword, sha256Hex } from '../lib/crypto';
 import { md5 } from '../lib/md5';
 import { hashUserState, RevokeTokenPrefix, type Claims } from '../lib/jwt';
 import { randomString } from '../lib/crypto';
@@ -332,7 +332,7 @@ export class UserService {
     // 头像统一输出**可直接加载的地址**，不要吐内部引用（r2:// 或 policy://）。
     // 官方前端拿到非 http 开头的值只会拼站内兜底路径，遇到 policy:// 这种新格式
     // 就会拼出坏 URL；这里直接给出站内地址或外链，两端都省事。
-    const avatarUrl = user.avatar ? this.buildAvatarUrl(user) : '';
+    const avatarUrl = user.avatar ? await this.buildAvatarUrl(user) : '';
     if (avatarUrl) {
       res.avatar = avatarUrl;
     }
@@ -1139,7 +1139,7 @@ export class UserService {
    * 本地引用，读不到又会回调本函数重新拼出同一个站内地址 —— 302 指向自己，
    * 浏览器跟到底也只能显示默认头像。QQ 登录写入的外链头像正好踩中这条。
    */
-  buildAvatarUrl(user: UserRow): string {
+  async buildAvatarUrl(user: UserRow): Promise<string> {
     const avatar = user.avatar ?? '';
     if (avatar === AVATAR_GRAVATAR_REF) return this.buildGravatarUrl(user);
     if (isLocalAvatarRef(avatar)) {
@@ -1180,7 +1180,7 @@ export class UserService {
    * 只有管理员显式打开 `avatar_gravatar_enabled` 才回落到 gravatar：
    * gravatar 在中国大陆基本连不上，拿它当默认值等于「没传头像的用户全是破图」。
    */
-  defaultAvatarUrl(user: UserRow): string {
+  async defaultAvatarUrl(user: UserRow): Promise<string> {
     if (this.gravatarEnabled()) return this.buildGravatarUrl(user);
     const base = this.ctx.settings.siteUrl.replace(/\/+$/, '');
     return `${base}/api/v4/user/avatar/${this.ctx.codec.encodeUserID(user.id)}`;
@@ -1192,13 +1192,27 @@ export class UserService {
     return !!this.ctx.settings.get('gravatar_server', 'https://www.gravatar.com/').trim();
   }
 
-  /** gravatar 默认头像（管理员启用 gravatar 时才用）。 */
-  buildGravatarUrl(user: UserRow): string {
-    const server = this.ctx.settings.get('gravatar_server', 'https://www.gravatar.com/');
-    // 必须用邮箱的 MD5（gravatar 标准就是这么算的）。原来直接把邮箱拼进 URL，
-    // 而 /user/info/:id 是公开接口 —— 匿名就能批量拿到全站（含管理员）邮箱。
-    const digest = md5(user.email.trim().toLowerCase());
-    return `${server.replace(/\/+$/, '')}/avatar/${digest}?d=mp`;
+  /**
+   * gravatar / cravatar 头像地址。
+   *
+   * 邮箱摘要默认用 **SHA-256**：gravatar 官方与国内镜像（cravatar.com）
+   * 现在给出的头像地址都是 64 位十六进制的 sha256，用 md5 会查不到用户已经
+   * 上传的那张图（服务端只会回 `d=mp` 的默认图）。想回到旧行为可以把
+   * `avatar_gravatar_hash` 设成 `md5`。
+   *
+   * 摘要算的是「规范化后的邮箱」（去空白 + 小写），这是两家服务的共同要求；
+   * 原来直接把邮箱拼进 URL，而 /user/info/:id 是公开接口 —— 匿名就能批量
+   * 拿到全站（含管理员）邮箱。
+   */
+  async buildGravatarUrl(user: UserRow): Promise<string> {
+    const server = this.ctx.settings.get('gravatar_server', 'https://www.gravatar.com/').replace(/\/+$/, '');
+    const email = user.email.trim().toLowerCase();
+    const algo = this.ctx.settings.get('avatar_gravatar_hash', 'sha256').trim().toLowerCase();
+    const digest = algo === 'md5' ? md5(email) : await sha256Hex(email);
+    // s= 让服务端直接按站点配置的头像尺寸出图（默认 200），少传几 KB。
+    const size = this.ctx.settings.getInt('avatar_size_l', 200);
+    const q = size > 0 ? `?d=mp&s=${size}` : '?d=mp';
+    return `${server}/avatar/${digest}${q}`;
   }
 
   /**
@@ -1278,7 +1292,7 @@ export class UserService {
     logAudit(this.ctx, 'change_avatar', user.id);
     // 把新地址直接回给前端：不返回的话前端只能等下一次 /user/me，中间那几秒
     // 看到的还是旧图（旧地址的缓存还没过期）。
-    return this.buildAvatarUrl({ ...user, avatar: ref });
+    return await this.buildAvatarUrl({ ...user, avatar: ref });
   }
 
   /**
@@ -1297,7 +1311,7 @@ export class UserService {
       await this.deleteAvatarObject(previous, user.id).catch(() => undefined);
     }
     logAudit(this.ctx, 'change_avatar', user.id, { gravatar: true });
-    return this.buildGravatarUrl(user);
+    return await this.buildGravatarUrl(user);
   }
 
   /** 删除一份本地头像对象（换头像后清旧的；外链头像不动）。 */
@@ -1336,7 +1350,7 @@ export class UserService {
 
     // 用户主动选了 Gravatar：直接转过去（这个选择优先于全局开关）。
     if (user.avatar === AVATAR_GRAVATAR_REF) {
-      return { kind: 'redirect', url: this.buildGravatarUrl(user) };
+      return { kind: 'redirect', url: await this.buildGravatarUrl(user) };
     }
 
     // 「头像上传成功、之后读不出来」是最难自己诊断的一类故障（用户只看到

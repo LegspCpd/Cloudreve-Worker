@@ -120,7 +120,7 @@ userRoutes.get('/info/:id', async (c) => {
   const self = ctx.user?.id === uid;
   const service = new UserService(ctx);
   const res = await service.buildUserResponse(user, self);
-  if (!self) res.avatar = service.buildAvatarUrl(user);
+  if (!self) res.avatar = await service.buildAvatarUrl(user);
   return ok(c, res);
 });
 
@@ -184,7 +184,7 @@ userRoutes.get('/avatar/:id', async (c) => {
     // 管理员显式打开了 gravatar 兜底（见 settings/avatar_gravatar_enabled）。
     return new Response(null, {
       status: 302,
-      headers: { Location: service.buildGravatarUrl(user), 'Cache-Control': cacheControl },
+      headers: { Location: await service.buildGravatarUrl(user), 'Cache-Control': cacheControl },
     });
   }
   return new Response(defaultAvatarSvg(String(user.id), avatarInitial(user.nick, user.email)), {
@@ -428,12 +428,14 @@ userRoutes.get('/search', async (c) => {
     const service = new UserService(ctx);
     return ok(
         c,
-        users.map((u) => ({
-          id: ctx.codec.encodeUserID(u.id),
-          nickname: u.nick,
-          avatar: service.buildAvatarUrl(u),
-          created_at: u.created_at.toISOString(),
-        })),
+        await Promise.all(
+          users.map(async (u) => ({
+            id: ctx.codec.encodeUserID(u.id),
+            nickname: u.nick,
+            avatar: await service.buildAvatarUrl(u),
+            created_at: u.created_at.toISOString(),
+          })),
+        ),
       );
   } catch (e) {
     return fail(c, e);
