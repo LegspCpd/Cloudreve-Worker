@@ -123,7 +123,6 @@ const collect = async (roots) => {
 
 // --- 5. 符号目录不展开（只删它自己）---
 {
-  const symNodes = { 10: { id: 10, type: Folder, parent: null, is_symbolic: true } };
   const listSym = async () => [];
   const batches = [];
   for await (const b of walkForDelete(listSym, [{ id: 10, type: Folder, is_symbolic: true }])) batches.push([...b]);

@@ -342,7 +342,6 @@ adminRoutes.post('/settings', async (c) => {
   // 必须与保存侧用**同一个**集合。原来这里硬编码 ['secret_key','siteID',
   // 'hash_id_salt']，而 POST /settings 过滤用的是 SETTINGS_SECRET_KEYS —— 两处
   // 一旦漂移就会出现「存进去但读不回来」或「读回来却改不了」的错位。
-  const hidden = SETTINGS_SECRET_KEYS;
   const stored = ctx.settings.snapshot();
   const out: Record<string, string> = {};
 

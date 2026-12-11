@@ -763,8 +763,15 @@ davRoutes.on(['COPY', 'MOVE'], '*', async (c) => {
       } catch (e) {
         // 删旧目标或改名失败：临时副本还在，别把它留成垃圾。
         // 清理失败不影响上报原始错误（先记录）。
+        // ⚠️ 只记错误**类型与码**，不要把整个错误对象丢进日志。
+        // 这里的路径来自 WebDAV 请求，DAV 的 Destination 头允许带 userinfo
+        // （user:pass@host），而错误对象常常把入参带在 message 里 ——
+        // 直接 console.error(err) 会把凭据写进日志（CodeQL: clear-text
+        // logging of sensitive information）。
         await fs.delete([targetParent.child(finalName)], { skipSoftDelete: true }).catch((cleanupErr) => {
-          console.error('webdav overwrite cleanup failed', cleanupErr);
+          const name = cleanupErr instanceof Error ? cleanupErr.name : typeof cleanupErr;
+          const code = (cleanupErr as { code?: unknown })?.code;
+          console.error('webdav overwrite cleanup failed:', name, typeof code === 'number' ? code : '');
         });
         throw e;
       }

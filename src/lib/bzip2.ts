@@ -355,8 +355,9 @@ function inverseRle1(block: Uint8Array, maxOut: number): Uint8Array {
     if (need > maxOut) throw new ZipError('bzip2 content exceeds the in-memory limit');
     if (need <= out.length) return;
     let next = out.length || 1024;
+    // 第 355 行已经保证 need <= maxOut，所以倍增到 maxOut 时必然 >= need，
+    // 循环退出后无需再判一次（CodeQL: useless comparison）。
     while (next < need) next = Math.min(next * 2, maxOut);
-    if (next < need) throw new ZipError('bzip2 content exceeds the in-memory limit');
     const grown = new Uint8Array(next);
     grown.set(out.subarray(0, len));
     out = grown;

@@ -13,7 +13,7 @@
 // 跑法：npm run test:bz2-rle
 import path from 'node:path';
 import { mkdirSync } from 'node:fs';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -25,7 +25,6 @@ await build({
   bundle: true, format: 'esm', platform: 'node', target: 'node20',
   outfile: out, logLevel: 'silent',
 });
-const M = await import(pathToFileURL(out).href);
 
 let passed = 0; let failed = 0;
 const check = (label, ok, detail) => {
