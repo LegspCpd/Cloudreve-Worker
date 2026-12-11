@@ -101,7 +101,10 @@ console.log('── 归档区 KV / 写前日志 ──');
   // 所有操作都要是 no-op，且**不抛异常**
   assert.equal(await archivePut(bare, 'settings', 'x', { a: 1 }), false, 'archivePut 应返回 false');
   assert.deepEqual(await archiveList(bare, 'settings'), [], 'archiveList 应返回空数组');
-  assert.equal(await archiveCount(bare), 0);
+  // archiveCount 现在返回 { count, capped }：诊断数字必须能表达「我数不准」
+  const bareCount = await archiveCount(bare);
+  assert.equal(bareCount.count, 0);
+  assert.equal(bareCount.capped, false);
   const h = await walStart(bare, 'op', 'ref');
   assert.equal(h, null, '未绑定时 walStart 应返回 null');
   await walDone(bare, h); // 不应抛
@@ -135,7 +138,9 @@ console.log('── 归档区 KV / 写前日志 ──');
   console.log('  ✓ 同一对象的多次归档都保留（不会互相覆盖）');
 
   // 计数
-  assert.equal(await archiveCount(env, 'settings'), 2);
+  const settingsCount = await archiveCount(env, 'settings');
+  assert.equal(settingsCount.count, 2);
+  assert.equal(settingsCount.capped, false);
   console.log('  ✓ archiveCount 统计正确');
 }
 
