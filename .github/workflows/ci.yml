@@ -1,17 +1,18 @@
 name: Build & Deploy
 
-# 一条流水线按顺序做完：前端包 → 云函数产物 → 构建 → 部署。
-# 纯功能测试在 test.yml，那边不构建、不发 Release，两条流水线并行。
+# One pipeline runs end to end: frontend bundle → cloud function artifact → build → deploy.
+# Pure functional tests live in checks.yml - no build, no release there; the two run in parallel.
 #
-# 产物同步放在最前面，是为了不再有第二条流水线往 main 追加提交：
-#   EdgeOne 的函数路由在构建前从仓库读 cloud-functions/[[default]].js，
-#   所以改了 src/ 或 api/ 之后产物必须先落库。以前这件事由独立的
-#   sync-artifact.yml 做，push 完再补一条 [skip ci] 提交 —— Cloudflare
-#   的构建面板上就多出一条「与上一条同名、被跳过」的记录，而且它和
-#   Build Check 用的前端变体不一致，产物在 cloudflare / vanilla 之间横跳。
-#   现在同一个 run 里先生成、有变化就提交并 push，后面的 job 按新 SHA 检出。
+# The artifact sync comes first so that no second pipeline ever appends commits to main:
+#   EdgeOne reads the function router from cloud-functions/[[default]].js in the repo before
+#   building, so any change to src/ or api/ must land in the repo first. This used to be a
+#   separate sync-artifact.yml that pushed an extra [skip ci] commit after each push - the
+#   Cloudflare build panel then showed a duplicate, skipped run with the same name, and the
+#   artifact flip-flopped between cloudflare / vanilla variants because it disagreed with the
+#   variant Build Check used. Now the same run generates the artifact, commits it when changed,
+#   and the downstream jobs check out the new SHA.
 #
-# 需要的 Secrets / Variables 见 DEPLOY.md 第 10 节。
+# Required secrets / variables are documented in DEPLOY.md section 10.
 
 on:
   push:
@@ -19,45 +20,53 @@ on:
   pull_request:
   workflow_dispatch:
 
-# 安全：PR 事件跑的是 PR 提供的代码，统一只读；
-# 需要写仓库的 artifact job 在 job 级单独提权，且不进 PR 提交流程。
+# Security: pull_request events run PR-provided code, so the token stays read-only;
+# the artifact job that writes to the repo elevates at the job level and never runs
+# inside the PR commit flow.
 permissions:
   contents: read
 
-# 同一分支的构建排队而不是并行：两个 run 同时改 cloud-functions/ 会互相
-# 抢 push。不 cancel-in-progress —— 已经在部署的那次不能被砍断。
+# Builds on the same branch queue instead of running in parallel: two runs pushing
+# cloud-functions/ at the same time would race. No cancel-in-progress - a run that
+# is already deploying must not be killed.
 concurrency:
   group: build-deploy-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   # ---------------------------------------------------------------------------
-  # 1. 前端预构建包就绪
+  # 1. Frontend bundle readiness
   #
-  # build-frontend 的 check job 只比对「当前补丁指纹的包在不在 Release 里」：
-  #   · 在   → 十几秒结束（checkout + npm ci + 查一次 Release）
-  #   · 不在 → 真构建并上传（改动过 frontend-patches / dep-pins 的情况）
-  # 于是「没改前端就不构建」自动成立，不需要额外的 paths 判断。
+  # build-frontend's check job only compares "is the bundle for the current patch
+  # fingerprint already in the Release?":
+  #   · yes → done in seconds (checkout + npm ci + one Release lookup)
+  #   · no  → real build + upload (when frontend-patches / dep-pins changed)
+  # So "no frontend change -> no frontend build" holds automatically; no paths
+  # filter needed.
   # ---------------------------------------------------------------------------
   frontend:
     permissions:
-      contents: write # 仅 push/dispatch 执行；PR 时该 job 被跳过
+      contents: write # only runs on push/dispatch; the job is skipped for PRs
     name: Ensure frontend bundle
-    # PR 不在这里构建：fork 来的 PR 没有写权限，同仓 PR 往 Release 发资产也
-    # 不如等合并后一次发干净。PR 里下不到包就走源码构建，只是慢一点。
+    # PRs do not build here: a fork PR has no write permission, and for same-repo
+    # PRs it is cleaner to publish assets once after the merge. A PR that cannot
+    # download the bundle falls back to a source build - slower, but correct.
     if: github.event_name != 'pull_request'
     uses: ./.github/workflows/build-frontend.yml
     secrets: inherit
 
   # ---------------------------------------------------------------------------
-  # 2. 云函数产物
+  # 2. Cloud function artifact
   #
-  # push：生成后与仓库比对，有差异就提交并推回 main，输出新 SHA 给后面用。
-  # PR  ：只比对，不一致直接失败（PR 没有写权限，也不该往 main 推）。
+  # push: generate, compare with the repo, commit + push back to main when
+  #       different, and output the new SHA for the downstream jobs.
+  # PR:   compare only - a mismatch fails the job (PRs have no write access and
+  #       must not push to main).
   #
-  # 变体钉死 cloudflare：产物内联 dist/index.html，而 index.html 因前端变体
-  # 不同（自愈脚本、占位符填充）。不钉死就会跟 Build Check 用两把尺子，
-  # 产物每次都对不上。
+  # The variant is pinned to cloudflare: the artifact inlines dist/index.html,
+  # which differs per frontend variant (self-heal script, placeholder filling).
+  # Without pinning, Build Check and this job would measure with two different
+  # rulers and the artifact would never match.
   # ---------------------------------------------------------------------------
   artifact:
     name: Sync EdgeOne artifact
@@ -82,7 +91,7 @@ jobs:
           node-version: '24.24.0'
           cache: npm
 
-      - name: 安装依赖
+      - name: Install dependencies
         run: npm ci
 
       - name: Fetch frontend bundle
@@ -91,7 +100,7 @@ jobs:
       - name: Rebuild cloud function artifact
         run: node scripts/build-edgeone.mjs
 
-      - name: 同步产物
+      - name: Sync artifact
         id: commit
         run: |
           set -euo pipefail
@@ -123,10 +132,11 @@ jobs:
           exit 1
 
   # ---------------------------------------------------------------------------
-  # 3. 构建
+  # 3. Build
   #
-  # 检出 artifact job 输出的 SHA（含刚提交的产物），重新生成 dist/ 与产物、
-  # 组装成 EdgeOne 自包含部署目录，供后面的 EO 部署用。
+  # Checks out the SHA output by the artifact job (including the just-committed
+  # artifact), regenerates dist/ and the artifact, and assembles the
+  # self-contained EdgeOne deploy directory used by the EO deploy jobs.
   # ---------------------------------------------------------------------------
   build:
     name: Build
@@ -145,32 +155,33 @@ jobs:
           node-version: '24.24.0'
           cache: npm
 
-      # 键里带 fetch-frontend.mjs（内含固定的上游 COMMIT）与 frontend-patches/
-      # 的内容哈希：前端内容只因这两者变化，命中就直接复用，省掉下载或源码构建。
-      # deploy 两个 job 共用同一键，复用这里刚存好的。
-      - name: 缓存前端产物
+      # The cache key hashes fetch-frontend.mjs (which pins the upstream COMMIT)
+      # and frontend-patches/: the frontend only changes through those two, so a
+      # hit reuses the bundle and skips the download or source build. Both deploy
+      # jobs share the same key to reuse what is saved here.
+      - name: Cache frontend bundle
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: frontend
           key: frontend-${{ hashFiles('scripts/fetch-frontend.mjs', 'frontend-patches/**') }}-${{ env.OPEN_VIP == '1' && 'b' || 'a' }}
 
-      - name: 安装依赖
+      - name: Install dependencies
         run: npm ci
 
-      - name: 完整构建（前端 + Node 云函数）
+      - name: Full build (frontend + Node cloud function)
         run: node scripts/build-edgeone.mjs
 
-      - name: 组装自包含部署目录
+      - name: Assemble self-contained deploy directory
         run: node scripts/assemble-edgeone.mjs
 
-      - name: 校验产物与平台配置
+      - name: Validate artifact and platform config
         run: |
           test -s edgeone-publish/index.html
           test -s 'edgeone-publish/cloud-functions/[[default]].js'
           test -s edgeone-publish/edgeone.json
-          node -e "const c=require('./edgeone-publish/edgeone.json'); if(!c.rewrites||!c.schedules||!c.cloudFunctions) throw new Error('edgeone.json 缺平台配置'); console.log('平台配置 OK:', Object.keys(c).join(','))"
+          node -e "const c=require('./edgeone-publish/edgeone.json'); if(!c.rewrites||!c.schedules||!c.cloudFunctions) throw new Error('edgeone.json is missing platform config'); console.log('platform config OK:', Object.keys(c).join(','))"
 
-      - name: 上传部署产物
+      - name: Upload deploy artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: edgeone-publish
@@ -178,12 +189,12 @@ jobs:
           retention-days: 7
 
   # ---------------------------------------------------------------------------
-  # 4. 部署：Cloudflare
+  # 4. Deploy: Cloudflare
   # ---------------------------------------------------------------------------
   deploy-cloudflare:
     name: Deploy to Cloudflare
     runs-on: ubuntu-latest
-    needs: build
+    needs: [artifact, build]
     if: github.event_name != 'pull_request'
     env:
       OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
@@ -195,7 +206,7 @@ jobs:
       DATABASE_URL_4: ${{ secrets.DATABASE_URL_4 }}
       DATABASE_URL_5: ${{ secrets.DATABASE_URL_5 }}
       DB_FAILOVER: ${{ vars.DB_FAILOVER }}
-      # 留空即不设置，让 setup-kv.mjs 去读仓库里的 KV_COUNT 文件。
+      # Left empty on purpose: setup-kv.mjs then reads the KV_COUNT file in the repo.
       KV_COUNT: ${{ vars.KV_COUNT }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -207,16 +218,16 @@ jobs:
           node-version: '24.24.0'
           cache: npm
 
-      - name: 缓存前端产物
+      - name: Cache frontend bundle
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: frontend
           key: frontend-${{ hashFiles('scripts/fetch-frontend.mjs', 'frontend-patches/**') }}-${{ env.OPEN_VIP == '1' && 'b' || 'a' }}
 
-      - name: 安装依赖
+      - name: Install dependencies
         run: npm ci
 
-      - name: 检查是否已配置部署凭据
+      - name: Check deploy credentials
         id: creds
         run: |
           if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ]; then
@@ -231,22 +242,24 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: 真实部署（自动复用/创建 KV、R2）
+      - name: Deploy (auto reuse/create KV, R2)
         if: steps.creds.outputs.ok == 'true'
         run: node scripts/deploy.mjs
 
   # ---------------------------------------------------------------------------
-  # 5. 部署：EdgeOne
+  # 5. Deploy: EdgeOne
   #
-  # 国内站与国际站的产物完全相同，只是账号不同。凭据见 DEPLOY.md 第 10 节：
-  #   EO_ID / EO_KEY            国内站      （ID = SecretId，KEY = SecretKey）
-  #   EO_GOL_ID / EO_GOL_KEY    国际站 pages.edgeone.ai
-  # 两组都配就各发一次，只配一组就只发那个站。
+  # The China and international sites receive the exact same artifact; only the
+  # account differs. Credentials are documented in DEPLOY.md section 10:
+  #   EO_ID / EO_KEY            China        (ID = SecretId, KEY = SecretKey)
+  #   EO_GOL_ID / EO_GOL_KEY    International pages.edgeone.ai
+  # Configure both pairs and each site gets a deploy; configure one pair and
+  # only that site deploys.
   # ---------------------------------------------------------------------------
   deploy-edgeone:
     name: Deploy to EdgeOne
     runs-on: ubuntu-latest
-    needs: build
+    needs: [artifact, build]
     if: github.event_name != 'pull_request'
     env:
       OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
@@ -256,40 +269,42 @@ jobs:
       EO_GOL_KEY: ${{ secrets.EO_GOL_KEY }}
       EO_ZONE_ID: ${{ vars.EO_ZONE_ID }}
       EO_GOL_ZONE_ID: ${{ vars.EO_GOL_ZONE_ID }}
-      # 兼容控制台签发的 Token：没有 AK/SK 时用它走一次，站点看 EDGEONE_REGION。
+      # Console-issued Token fallback: used when no AK/SK pair is set; the site follows EDGEONE_REGION.
       EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
       EDGEONE_PROJECT: ${{ vars.EDGEONE_PROJECT }}
       EDGEONE_ENV: ${{ vars.EDGEONE_ENV }}
       EDGEONE_REGION: ${{ vars.EDGEONE_REGION }}
     steps:
-      # 必须 checkout：npm ci 要读 package.json / package-lock.json，
-      # deploy-edgeone.mjs 还要用 @edgeone/makers-sdk。这个 job 以前只要凭据
-      # 缺失就整段跳过，缺 checkout 的问题一直没暴露。
+      # Checkout is mandatory: npm ci reads package.json / package-lock.json and
+      # deploy-edgeone.mjs needs @edgeone/makers-sdk. This job used to skip entirely
+      # when credentials were missing, which is why the missing checkout never surfaced.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.artifact.outputs.sha }}
 
-      - name: 检查部署凭据
+      - name: Check deploy credentials
         id: creds
         run: |
-          # ID 填 SecretId、KEY 填 SecretKey。填错最常见的是把 Key 那栏写成 ID，
-          # 签名失败只会回一句 auth failure，看不出是填错了 —— 这里当场拦。
+          # ID column takes the SecretId, KEY column the SecretKey. The most
+          # common mistake is pasting the SecretId into the KEY field — the
+          # API only answers "auth failure", which is impossible to diagnose.
+          # Catch it here instead.
           bad=0
           if [ -n "$EO_ID" ] || [ -n "$EO_KEY" ]; then
             if [ -z "$EO_ID" ] || [ -z "$EO_KEY" ]; then
-              echo "::error::国内站 EO_ID / EO_KEY 只配了一个，两个都要填"
+              echo "::error::China EO_ID / EO_KEY: only one of the two is set - both are required"
               bad=1
             elif [ "$EO_ID" = "$EO_KEY" ]; then
-              echo "::error::国内站 EO_KEY 和 EO_ID 是同一个值 —— KEY 要填 SecretKey，不是 SecretId"
+              echo "::error::China EO_KEY equals EO_ID - KEY must be the SecretKey, not the SecretId"
               bad=1
             fi
           fi
           if [ -n "$EO_GOL_ID" ] || [ -n "$EO_GOL_KEY" ]; then
             if [ -z "$EO_GOL_ID" ] || [ -z "$EO_GOL_KEY" ]; then
-              echo "::error::国际站 EO_GOL_ID / EO_GOL_KEY 只配了一个，两个都要填"
+              echo "::error::International EO_GOL_ID / EO_GOL_KEY: only one of the two is set - both are required"
               bad=1
             elif [ "$EO_GOL_ID" = "$EO_GOL_KEY" ]; then
-              echo "::error::国际站 EO_GOL_KEY 和 EO_GOL_ID 是同一个值 —— KEY 要填 SecretKey，不是 SecretId"
+              echo "::error::International EO_GOL_KEY equals EO_GOL_ID - KEY must be the SecretKey, not the SecretId"
               bad=1
             fi
           fi
@@ -315,28 +330,31 @@ jobs:
             fi
           fi
 
-      - name: 下载构建产物
+      - name: Download build artifact
         if: steps.creds.outputs.cn == 'true' || steps.creds.outputs.intl == 'true' || env.EDGEONE_API_TOKEN != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: edgeone-publish
           path: edgeone-publish
 
-      - name: 安装依赖
+      - name: Install dependencies
         if: steps.creds.outputs.cn == 'true' || steps.creds.outputs.intl == 'true' || env.EDGEONE_API_TOKEN != ''
         run: npm ci
 
-      - name: 部署到 EdgeOne（中国大陆站）
+      - name: Deploy to EdgeOne (China)
+        id: deploy-cn
         if: steps.creds.outputs.cn == 'true'
         env:
           EDGEONE_REGION: china
         run: node scripts/deploy-edgeone.mjs
 
-      - name: 部署到 EdgeOne（国际站）
+      - name: Deploy to EdgeOne (International)
+        id: deploy-intl
         if: steps.creds.outputs.intl == 'true'
-        # 国际站失败不拖垮整条流水线：凭据能查到工作空间、但调部署接口被 CAM
-        # 拒的情况很常见（密钥属于子账号却没授 Makers 权限）。这里降级成警告 +
-        # summary，免得一次权限没配好让每次 push 都红。
+        # The international site must not drag the whole pipeline down: a key
+        # that can see the workspace but gets rejected by CAM on the deploy
+        # API (sub-account without Makers permission) is a common setup state.
+        # Failure degrades to a warning + summary.
         continue-on-error: true
         env:
           EDGEONE_REGION: global
@@ -347,20 +365,35 @@ jobs:
           code=0
           node scripts/deploy-edgeone.mjs || code=$?
           if [ "$code" -eq 0 ]; then exit 0; fi
-          echo "::warning::EdgeOne 国际站部署失败（exit $code）：多半是这组密钥缺 EdgeOne Makers 的 CAM 授权，或工作空间不属于该账号。"
+          echo "::warning::EdgeOne international deploy failed (exit $code) - usually the key lacks the EdgeOne Makers CAM authorization, or the workspace belongs to another account."
           {
-            echo '## ⚠ EdgeOne 国际站未部署'
+            echo '## ⚠ EdgeOne international site NOT deployed'
             echo ''
-            echo '凭据能查到工作空间，但调部署接口被拒。检查腾讯云 CAM 策略或工作空间归属。'
+            if [ "${{ steps.deploy-cn.outcome }}" = "success" ]; then
+              echo 'The China site deployed fine in this run - only the international site is stale.'
+            else
+              echo 'The China deploy did not succeed either; see the China step above for its error.'
+            fi
             echo ''
-            echo '国内站与 Cloudflare 不受影响。'
+            echo 'Check the Tencent Cloud CAM policy or workspace ownership of the international key.'
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$code"
 
-      - name: 部署到 EdgeOne（API Token）
+      # Fallback: when the international deploy fails, call the China deploy
+      # again as the next step. In the normal case the China site already
+      # deployed earlier in this job and this is skipped; it only actually
+      # runs when the China deploy failed too (transient API errors), retrying
+      # it once against the same artifact.
+      - name: Fallback - retry China deploy
+        if: steps.deploy-intl.outcome == 'failure' && steps.deploy-cn.outcome == 'failure'
+        env:
+          EDGEONE_REGION: china
+        run: node scripts/deploy-edgeone.mjs
+
+      - name: Deploy to EdgeOne (API Token)
         if: steps.creds.outputs.cn == 'false' && steps.creds.outputs.intl == 'false' && env.EDGEONE_API_TOKEN != ''
         run: node scripts/deploy-edgeone.mjs
 
-  # 阿里云 ESA 已弃用：控制台 GitHub 集成失效（仓库 0 webhook）、域名 NXDOMAIN，
-  # 不再维护构建与部署。代码文件保留在 api/esa.ts / scripts/build-esa.mjs /
-  # esa.jsonc / src/esa/，哪天要复活直接从 main 构建即可。
+  # Alibaba Cloud ESA is deprecated: the console GitHub integration is dead (0 webhooks
+  # on the repo) and the domain NXDOMAINs - no longer built or deployed. The code stays in
+  # api/esa.ts / scripts/build-esa.mjs / esa.jsonc / src/esa/; revive from main if needed.
