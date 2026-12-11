@@ -10,7 +10,7 @@ Used by `.github/workflows/checks.yml` (one workflow, jobs split by event type).
 | `issue-triage.mjs` | `checks.yml` job `triage` (`issues`) | kind labels, template completeness, possible duplicates |
 | `issue-verify.mjs` | `checks.yml` job `triage` (`issues`) | reads the source the report names, asks a model yes/no, answers in one short comment |
 | `lib/github.mjs` | — | minimal REST client (fetch + backoff retry + pagination) |
-| `lib/ai.mjs` | — | one JSON answer from models.github.ai using the workflow token (`models: read`) |
+| `lib/ai.mjs` | — | one JSON answer from any OpenAI-compatible API (`AI_API_KEY`, optional `AI_BASE_URL` / `AI_MODEL`) |
 
 The PR guard is two-step because GitHub blocks `pull_request_target` on public
 repos by default since 2026-12-02 (startup_failure with zero jobs, and no REST
@@ -22,8 +22,18 @@ take effect on the **base branch**: merge to main first.
 
 ## Model calls
 
-`lib/ai.mjs` is the only place that talks to a model. Failure is always
-`{ ok: false }`, and both callers treat that as "no verdict":
+`lib/ai.mjs` is the only place that talks to a model, and it needs a key:
+
+| Name | Kind | Meaning |
+| --- | --- | --- |
+| `AI_API_KEY` | secret | any OpenAI-compatible key. Unset = the AI parts switch themselves off |
+| `AI_BASE_URL` | variable | default `https://api.openai.com/v1` |
+| `AI_MODEL` | variable | default `gpt-4o-mini` |
+
+(GitHub Models was retired on 2026-07-30, so the workflow token alone is not
+enough any more — the old endpoint now answers a `text/plain: OK` tombstone.)
+
+Failure is always `{ ok: false }`, and both callers treat that as "no verdict":
 
 - `issue-verify` posts **nothing** — a confident wrong answer on a public issue
   costs more than silence, and the step summary records the failure;

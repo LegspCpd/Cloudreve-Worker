@@ -298,8 +298,8 @@ const aiPatch = files
   .join('\n\n')
   .slice(0, AI_TEXT_CAP);
 
-if (aiPatch.length > 200) {
-  const { askJson } = await import('./lib/ai.mjs');
+const { askJson, aiConfigured } = await import('./lib/ai.mjs');
+if (aiPatch.length > 200 && aiConfigured()) {
   const verdict = await askJson(
     [
       'You review a pull request diff for a Cloudflare Workers codebase (TypeScript, Hono, Postgres).',

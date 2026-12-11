@@ -267,9 +267,6 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-      # Only for the advisory diff review. The job still never checks out the
-      # PR head: files come from the REST API, and nothing is executed.
-      models: read
     steps:
       - name: Fetch guard scripts (base branch only)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -282,11 +279,17 @@ jobs:
         with:
           node-version: '24.24.0'
 
+      # Advisory diff review only, and only when AI_API_KEY is set. The job
+      # never checks out the PR head: file contents come from the REST API and
+      # nothing from the branch is executed.
       - name: Evaluate rules
         run: node scripts/ci/pr-guard.mjs --emit pr-guard-verdict
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_RUN_ID: ${{ github.run_id }}
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          AI_BASE_URL: ${{ vars.AI_BASE_URL }}
+          AI_MODEL: ${{ vars.AI_MODEL }}
 
       # Always upload: a failed verdict still has to reach the reporter, or the
       # PR would only show a bare red X with no explanation.
@@ -311,9 +314,6 @@ jobs:
     permissions:
       contents: read
       issues: write
-      # models: read is what lets the job call models.github.ai with the built-in
-      # token - no extra secret, no third-party key to rotate.
-      models: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -329,11 +329,14 @@ jobs:
         run: node scripts/ci/issue-triage.mjs
 
       # Second opinion on the report itself: read the source it names, decide
-      # yes/no, answer in one short comment (or stay silent when the model is
-      # unavailable - a confident wrong answer is worse than none).
+      # yes/no, answer in one short comment. Without AI_API_KEY the step does
+      # nothing at all - an unverified "confirmed" is worse than no answer.
       - name: Verify the claim against the source
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          AI_BASE_URL: ${{ vars.AI_BASE_URL }}
+          AI_MODEL: ${{ vars.AI_MODEL }}
         run: node scripts/ci/issue-verify.mjs
 
   # -------------------------------------------------------------------------

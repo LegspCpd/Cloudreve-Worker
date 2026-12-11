@@ -1,30 +1,39 @@
 /**
- * GitHub Models helper: one JSON answer from an LLM using the workflow token.
+ * One JSON answer from an OpenAI-compatible chat API.
  *
- * No extra secret is required - Actions can call models.github.ai with the
- * built-in token as long as the job grants `models: read`.
+ * GitHub Models was retired on 2026-07-30 (the endpoint now answers a
+ * `text/plain: OK` tombstone), so this talks to whatever compatible endpoint is
+ * configured instead:
  *
- * Every failure returns `{ ok: false }` instead of throwing: callers must treat
- * "the model did not answer" as "no verdict", never as "no problem". A silent
- * green here would be worse than no automation at all.
+ *   AI_API_KEY   required - any OpenAI-compatible key, set as a repo secret
+ *   AI_BASE_URL  optional - default https://api.openai.com/v1
+ *   AI_MODEL     optional - default gpt-4o-mini
+ *
+ * With no key the callers skip their AI section entirely: silence is better
+ * than a confident answer nobody verified. Every failure returns `{ ok: false }`
+ * rather than throwing, because "the model did not answer" must never be read
+ * as "no problem found".
  */
 
-const ENDPOINT = 'https://models.github.ai/inference/chat/completions';
-const MODEL = process.env.AI_MODEL || 'openai/gpt-4o-mini';
+const BASE = (process.env.AI_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/, '');
+const MODEL = process.env.AI_MODEL || 'gpt-4o-mini';
+
+export const aiConfigured = () =>
+  Boolean((process.env.AI_API_KEY || process.env.OPENAI_API_KEY || '').trim());
 
 /** Ask for a strict JSON object. Returns { ok, data } or { ok: false, error }. */
-export async function askJson(system, user, { maxTokens = 800, timeoutMs = 45_000 } = {}) {
-  const token = process.env.GITHUB_TOKEN;
-  if (!token) return { ok: false, error: 'GITHUB_TOKEN is not set' };
+export async function askJson(system, user, { maxTokens = 800, timeoutMs = 60_000 } = {}) {
+  const key = (process.env.AI_API_KEY || process.env.OPENAI_API_KEY || '').trim();
+  if (!key) return { ok: false, error: 'AI_API_KEY is not configured' };
 
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(ENDPOINT, {
+    const res = await fetch(`${BASE}/chat/completions`, {
       method: 'POST',
       signal: ctrl.signal,
       headers: {
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${key}`,
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
@@ -44,10 +53,9 @@ export async function askJson(system, user, { maxTokens = 800, timeoutMs = 45_00
     if (!res.ok) {
       return { ok: false, error: `HTTP ${res.status}: ${text.slice(0, 200)}` };
     }
-    // A 200 with a non-JSON body means something answered that is not the model
-    // API (proxy, policy block, wrong endpoint). Report the status and type so
-    // the failure is diagnosable from the job log instead of "invalid JSON".
     if (!ctype.includes('json')) {
+      // Something that is not the API answered (proxy, wrong base URL). Say
+      // what, so the job log is diagnosable instead of "invalid JSON".
       return { ok: false, error: `HTTP ${res.status} ${ctype || '(no content-type)'}: ${text.slice(0, 120)}` };
     }
     const body = JSON.parse(text);

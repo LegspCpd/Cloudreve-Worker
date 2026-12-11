@@ -13,7 +13,7 @@ import path from 'node:path';
 import {
   addLabels, annotate, ensureLabel, readEvent, stepSummary, stickyComment,
 } from './lib/github.mjs';
-import { askJson } from './lib/ai.mjs';
+import { askJson, aiConfigured } from './lib/ai.mjs';
 
 const MARKER = '<!-- issue-verify -->';
 const MAX_CONTEXT = 7000;
@@ -38,6 +38,21 @@ const lang = /[\u4e00-\u9fff]/.test(title + body) ? 'zh' : 'en';
 
 if ((title + body).trim().length < 40) {
   console.log('issue is too short to verify (no claim to check)');
+  process.exit(0);
+}
+
+if (!aiConfigured()) {
+  // No key means no verdict. Staying silent is the whole point: an unverified
+  // "confirmed" is worse than no answer at all.
+  console.log('AI_API_KEY is not configured; skipping verification (no comment posted)');
+  stepSummary([
+    '### Issue verification skipped',
+    '',
+    '`AI_API_KEY` is not set for this repository. The triage job still labels the',
+    'issue, but nobody checked the claim against the source, so no comment was posted.',
+    'Add the secret (any OpenAI-compatible key, plus optional `AI_BASE_URL` /',
+    '`AI_MODEL` variables) to turn this on.',
+  ]);
   process.exit(0);
 }
 
