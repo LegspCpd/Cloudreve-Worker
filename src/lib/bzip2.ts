@@ -337,13 +337,38 @@ function inverseBwt(last: Uint8Array, origPtr: number): Uint8Array {
  * 逆 RLE1：连续 4 个相同字节后跟一个计数字节 c，表示「再重复 c 次」。
  */
 function inverseRle1(block: Uint8Array, maxOut: number): Uint8Array {
-  const out: number[] = [];
+  // ⚠️ 不能用 `number[]` 累加再 Uint8Array.from()。
+  //
+  // 实测（V8, node 24）：往 number[] 里 push 64M 个元素，heapUsed 增长 955 MiB
+  // —— 平均 ~15 字节/元素（SMI 存 8 字节，加上数组扩容时的空间翻倍与 GC 开销）。
+  // 而 maxOut 的默认值是 64 MiB **个元素**，也就是这条路径的峰值可以到 1 GiB
+  // 量级；Workers 的内存上限只有 128 MiB，遇到一个高度可压缩的 bzip2 块
+  // （大量 4 字节重复 + 计数 >= 255，非常常见）就会 OOM，整个请求 500。
+  //
+  // 改成预分配 Uint8Array + 按需倍增：1 字节/元素，且没有 number 装箱。
+  let cap = Math.min(Math.max(block.length * 2, 1024), Math.max(maxOut, 1));
+  let out = new Uint8Array(cap);
+  let len = 0;
+  // 扩容：上限是 maxOut，超了就抛（与原来的语义一致）
+  const ensure = (extra: number): void => {
+    const need = len + extra;
+    if (need > maxOut) throw new ZipError('bzip2 content exceeds the in-memory limit');
+    if (need <= out.length) return;
+    let next = out.length || 1024;
+    while (next < need) next = Math.min(next * 2, maxOut);
+    if (next < need) throw new ZipError('bzip2 content exceeds the in-memory limit');
+    const grown = new Uint8Array(next);
+    grown.set(out.subarray(0, len));
+    out = grown;
+  };
+
   let same = 0;
   let prev = -1;
 
   for (let i = 0; i < block.length; i += 1) {
     const b = block[i]!;
-    out.push(b);
+    ensure(1);
+    out[len++] = b;
     if (b === prev) same += 1;
     else {
       same = 1;
@@ -353,13 +378,14 @@ function inverseRle1(block: Uint8Array, maxOut: number): Uint8Array {
       i += 1;
       if (i >= block.length) throw new ZipError('Corrupt bzip2 RLE run (missing count)');
       const extra = block[i]!;
-      if (out.length + extra > maxOut) throw new ZipError('bzip2 content exceeds the in-memory limit');
-      for (let k = 0; k < extra; k += 1) out.push(b);
+      // 一次填一段，而不是逐字节 push（extra 最多 255）
+      ensure(extra);
+      out.fill(b, len, len + extra);
+      len += extra;
       same = 0;
       prev = -1;
     }
-    if (out.length > maxOut) throw new ZipError('bzip2 content exceeds the in-memory limit');
   }
 
-  return Uint8Array.from(out);
+  return len === out.length ? out : out.slice(0, len);
 }
