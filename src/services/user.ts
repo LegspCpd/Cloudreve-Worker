@@ -42,8 +42,7 @@ import { generateTotpSecret, validateTotp } from '../lib/totp';
 import { MailService } from './mail';
 import { kvFor } from '../lib/kvRouter';
 
-/** 解析「指向本站」的绝对地址；同源才返回 URL，其余一律 null。 */
-function parseSameOriginUrl(value: string, siteUrl: string): URL | null {
+/** 解析「指向本站」的绝对地址；同源才返回 URL，其余一律 null。 */function parseSameOriginUrl(value: string, siteUrl: string): URL | null {
   if (!siteUrl) return null;
   let target: URL;
   let base: URL;
@@ -96,6 +95,39 @@ function warnAvatarOnce(key: string, message: string): void {
   if (warnedAvatarKeys.has(key) || warnedAvatarKeys.size > 100) return;
   warnedAvatarKeys.add(key);
   console.warn(message);
+}
+
+/**
+ * 把一个流读成完整字节，超过 `cap` 就放弃（返回 null）。
+ *
+ * 头像迁移要先把对象读进内存（最多 `avatar_size`，默认 4MB），读之前拿不到
+ * 大小也没法再流一次 —— 上限卡在这里，避免被超大对象撑爆 isolate。
+ */
+async function readStreamCapped(body: ReadableStream, cap: number): Promise<Blob | null> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > cap) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      /* 已经 cancel 过 */
+    }
+  }
+  // Blob 既是合法的 Response body，也能直接喂给驱动的 put（带 size）。
+  return new Blob(chunks as BlobPart[]);
 }
 
 /**
@@ -1311,8 +1343,30 @@ export class UserService {
         `recovered:${missKey}`,
         `[avatar] recovered user ${uid} avatar from ${recovered.source} (was ${user.avatar})`,
       );
-      await this.ctx.users.updateProfile(uid, { avatar: recovered.ref }).catch(() => undefined);
-      return { kind: 'stream', body: recovered.body, contentType: recovered.contentType, source: recovered.source };
+      // 找到对象之后**尽量搬一次**：把字节复制到用户当前的首选策略（换了
+      // 默认存储——比如 R2 → OneDrive——之后，老头像应该跟着搬过去，而不是
+      // 永远挂着旧后端）。复制失败就退而求其次，把引用指向能读的那个后端。
+      const maxSize = this.ctx.settings.getInt('avatar_size', 4 * 1024 * 1024);
+      const bytes = await readStreamCapped(recovered.body, maxSize).catch(() => null);
+      if (!bytes) {
+        // 超出头像上限（或读流失败）：没法搬，但至少把引用改成能读的那个。
+        await this.ctx.users.updateProfile(uid, { avatar: recovered.ref }).catch(() => undefined);
+        return null;
+      }
+      const moved = await this.copyAvatarToPreferred(user, bytes, recovered.contentType, recovered.source).catch(
+        () => null,
+      );
+      const finalRef = moved ?? recovered.ref;
+      await this.ctx.users.updateProfile(uid, { avatar: finalRef }).catch(() => undefined);
+      if (moved) {
+        warnAvatarOnce(`moved:${missKey}`, `[avatar] moved user ${uid} avatar to ${moved} (was ${user.avatar})`);
+      }
+      return {
+        kind: 'stream',
+        body: new Response(bytes).body!,
+        contentType: recovered.contentType,
+        source: moved ? 'moved' : recovered.source,
+      };
     }
 
     // 老数据里 avatar 可能是**本站自己的绝对地址**（官方版把上传结果存成文件
@@ -1411,6 +1465,57 @@ export class UserService {
       }
     }
     return null;
+  }
+
+  /**
+   * 把已读出的头像字节复制到用户**当前的首选策略**，返回新引用。
+   *
+   * 场景：站点默认存储从 R2 换成 OneDrive 之后，老头像的对象还在 R2 上。
+   * 只把引用指回 R2 能看，但用户下次清理 R2 就又没了 —— 所以这里顺手搬一份
+   * 到现在的首选策略上。搬失败返回 null，调用方退化为「引用指向源后端」。
+   */
+  private async copyAvatarToPreferred(
+    user: UserRow,
+    bytes: Blob,
+    contentType: string,
+    sourceLabel: string,
+  ): Promise<string | null> {
+    let target: StoragePolicyRow;
+    try {
+      target = await this.ctx.preferredPolicy(user);
+    } catch {
+      return null;
+    }
+    // 源就是目标策略：不用复制，保持原引用即可。
+    if (sourceLabel === `policy:${target.id}`) return null;
+    const ext = contentType.includes('png')
+      ? '.png'
+      : contentType.includes('webp')
+        ? '.webp'
+        : contentType.includes('gif')
+          ? '.gif'
+          : '.jpg';
+    const key = `avatar/${user.id}/${Date.now()}${ext}`;
+    try {
+      await this.ctx.driverFor(target).put(
+        {
+          savePath: key,
+          fileName: key.slice(key.lastIndexOf('/') + 1),
+          size: bytes.size,
+          mimeType: contentType,
+          overwrite: false,
+        },
+        new Response(bytes).body!,
+        bytes.size,
+      );
+    } catch (e) {
+      warnAvatarOnce(
+        `migrate:${user.id}:${target.id}`,
+        `[avatar] copy avatar of user ${user.id} to policy ${target.id} failed: ${describeError(e)}`,
+      );
+      return null;
+    }
+    return `${AVATAR_POLICY_PREFIX}${target.id}/${key}`;
   }
   // -------------------------------------------------------------------------
   // 管理：用户列表
