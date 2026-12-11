@@ -183,6 +183,78 @@ const XML = '<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D
   check('Depth=0 不回子项', !hrefs.some((h) => h.includes('a.txt')));
 }
 
+// --- 10. Windows 11 Explorer 的完整 PROPFIND：不支持的属性必须进 404 propstat ---
+//
+// Windows 11 一次请求十几个属性，其中包含 MS 扩展（ns1:Win32CreationTime /
+// Win32FileAttributes 等）。RFC 4918 §9.1 要求：请求了但服务器不提供的属性，
+// 必须放在 404 Not Found 的 propstat 里。只回 200 propstat 的话，Explorer
+// 分不清「属性没有值」和「服务器不支持它」，会把条目当作不可访问。
+const WIN11_PROPFIND = `<?xml version="1.0" encoding="utf-8" ?>
+<D:propfind xmlns:D="DAV:" xmlns:ns1="urn:schemas-microsoft-com:">
+  <D:prop>
+    <D:creationdate/><D:displayname/><D:getcontentlength/><D:getcontenttype/>
+    <D:getetag/><D:getlastmodified/><D:resourcetype/>
+    <D:supportedlock/><D:lockdiscovery/>
+    <ns1:Win32CreationTime/><ns1:Win32LastAccessTime/>
+    <ns1:Win32LastModifiedTime/><ns1:Win32FileAttributes/>
+  </D:prop>
+</D:propfind>`;
+{
+  const r = await req('PROPFIND', '/dav/dir', {
+    headers: { Depth: '1', 'Content-Type': 'text/xml; charset=utf-8' },
+    body: WIN11_PROPFIND,
+  });
+  check('Windows 11 PROPFIND 回 207', r.status === 207, String(r.status));
+  check('响应里有 404 propstat', r.text.includes('HTTP/1.1 404 Not Found'), 'no 404 propstat');
+  // 精确切出「404 那个 propstat」里的 prop 内容，别用宽泛的 \s* 跨块匹配。
+  const notFoundBlock = (() => {
+    const parts = r.text.split('<D:propstat>');
+    for (const part of parts) {
+      if (part.includes('HTTP/1.1 404')) {
+        const m = part.match(/<D:prop>([\s\S]*?)<\/D:prop>/);
+        return m?.[1] ?? '';
+      }
+    }
+    return '';
+  })();
+  check('Win32CreationTime 在 404 块里', notFoundBlock.includes('Win32CreationTime'), notFoundBlock.slice(0, 200));
+  check('Win32FileAttributes 在 404 块里', notFoundBlock.includes('Win32FileAttributes'));
+  check('Win32LastAccessTime 在 404 块里', notFoundBlock.includes('Win32LastAccessTime'));
+  // 已支持的属性**不能**出现在 404 块里
+  check('404 块里不含 getetag', !notFoundBlock.includes('getetag'), notFoundBlock.slice(0, 150));
+  check('404 块里不含 resourcetype', !notFoundBlock.includes('resourcetype'));
+  check('404 块里不含 getcontentlength', !notFoundBlock.includes('getcontentlength'));
+  check('响应里仍有 200 propstat', r.text.includes('HTTP/1.1 200 OK'));
+  // getetag 必须在 200 块里
+  const okBlock = (() => {
+    const parts = r.text.split('<D:propstat>');
+    for (const part of parts) {
+      if (part.includes('HTTP/1.1 200 OK')) {
+        const m = part.match(/<D:prop>([\s\S]*?)<\/D:prop>/);
+        if (m && m[1].includes('getetag')) return m[1];
+      }
+    }
+    return '';
+  })();
+  check('getetag 在 200 块里', okBlock.includes('getetag'), 'not found in 200 propstat');
+}
+
+// --- 11. 只请求支持的属性时，不应出现 404 propstat（别把响应无谓撑大）---
+{
+  const ALL_SUPPORTED = `<?xml version="1.0" encoding="utf-8"?>
+<D:propfind xmlns:D="DAV:"><D:prop><D:displayname/><D:getcontentlength/><D:getetag/><D:resourcetype/></D:prop></D:propfind>`;
+  const r = await req('PROPFIND', '/dav/dir', { headers: { Depth: '1' }, body: ALL_SUPPORTED });
+  check('全支持属性：无 404 propstat', !r.text.includes('404 Not Found'));
+}
+
+// --- 12. 无请求体（allprop）也不能崩，且不做 404 归类 ---
+{
+  const r = await req('PROPFIND', '/dav/dir', { headers: { Depth: '1' } });
+  check('无请求体：仍回 207', r.status === 207, String(r.status));
+  check('无请求体：无 404 propstat', !r.text.includes('404 Not Found'));
+  check('无请求体：属性照常返回', r.text.includes('getetag'));
+}
+
 rmSync(outDir, { recursive: true, force: true });
 console.log('');
 console.log(passed + ' passed, ' + failed + ' failed');

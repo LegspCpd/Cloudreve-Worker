@@ -241,6 +241,40 @@ function httpDate(d: Date): string {
 }
 
 /** 生成单条 <D:response>。isCollection 决定 resourcetype。 */
+/**
+ * 我们真正会返回的属性（不含前缀的本地名）。请求里点名了但不在这个集合里的，
+ * 一律归到 404 propstat。
+ *
+ * 注意：这里按**本地名**比对，因为客户端可能用任意前缀声明 DAV: 命名空间
+ * （Windows 用 `D:`，rclone 用 `d:`，还有用默认命名空间的）。
+ */
+const SUPPORTED_PROPS = new Set([
+  'displayname',
+  'getcontentlength',
+  'getcontenttype',
+  'getlastmodified',
+  'getetag',
+  'creationdate',
+  'resourcetype',
+  'supportedlock',
+  'lockdiscovery',
+]);
+
+/** 从未支持的属性名映射回客户端用的原始写法（保留其前缀）。 */
+function unsupportedProps(requested?: string[]): string[] {
+  if (!requested || requested.length === 0) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of requested) {
+    const local = raw.includes(':') ? raw.slice(raw.indexOf(':') + 1) : raw;
+    if (SUPPORTED_PROPS.has(local)) continue;
+    if (seen.has(raw)) continue;
+    seen.add(raw);
+    out.push(raw);
+  }
+  return out;
+}
+
 function davResponseXml(args: {
   href: string;
   displayName: string;
@@ -250,6 +284,12 @@ function davResponseXml(args: {
   contentType?: string;
   /** 已序列化的 <D:lockdiscovery>（RFC 4918 §15.8），没有活动锁时给空元素。 */
   lockDiscovery?: string;
+  /**
+   * 客户端在 PROPFIND 请求体里点名的属性（已归一化的完整名，如 `D:getetag`
+   * 或 `ns1:Win32FileAttributes`）。用于把它们之中我们不支持的部分归到
+   * 404 propstat。省略表示「没有请求体 / allprop」—— 此时不做 404 归类。
+   */
+  requestedProps?: string[];
 }): string {
   // getetag：Windows 的 WebClient(MRxDAV) 依赖它做资源身份/缓存判定，缺失会导致
   // 文件打不开、列表显示陈旧内容，甚至挂载后无法进入目录。
@@ -275,7 +315,47 @@ function davResponseXml(args: {
   ]
     .filter(Boolean)
     .join('');
-  return `<D:response><D:href>${escapeXml(args.href)}</D:href><D:propstat><D:prop>${props}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`;
+  // RFC 4918 §9.1：客户端请求了、但服务器不提供的属性，**必须**放在
+  // 404 Not Found 的 propstat 里返回。Windows 11 Explorer 会一次性请求
+  // 十几个属性，其中包含 MS 扩展（ns1:Win32CreationTime / Win32FileAttributes
+  // 等）；如果我们只回 200 propstat（哪怕只带自己支持的那些），Explorer 就
+  // 无法区分「这个属性没有值」和「这个服务器不支持它」，进而把条目当作
+  // 不可访问 —— 挂载成功但打开目录/文件失败。
+  //
+  // 只对**请求体里明确点了名**的属性做 404 归类；没请求体（极简客户端）或
+  // 只请求 allprop 时保持原样（全 200），避免把响应撑大。
+  const unsupported = unsupportedProps(args.requestedProps);
+  const notFound = unsupported.length
+    ? `<D:propstat><D:prop>${unsupported.map((n) => `<${n}/>`).join('')}</D:prop>` +
+      '<D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>'
+    : '';
+  return `<D:response><D:href>${escapeXml(args.href)}</D:href><D:propstat><D:prop>${props}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>${notFound}</D:response>`;
+}
+
+/**
+ * 从 PROPFIND 请求体里抽出客户端点名的属性（保留原始前缀写法）。
+ *
+ * 只取 `<D:prop>` 下的自闭合/空元素；`<D:allprop/>`、`<D:propname/>` 和空体
+ * 都返回 `undefined`（表示「没点名」，调用方不做 404 归类）。
+ *
+ * 用正则而不是 XML 解析器：请求体很小（几百字节），而 Workers 里没有
+ * DOMParser。属性名只允许 XML 名字字符，不会误吞其它内容。
+ */
+function parseRequestedProps(body: string | null | undefined): string[] | undefined {
+  if (!body) return undefined;
+  const propBlock = /<([A-Za-z_][\w.-]*:)?prop\b[^>]*>([\s\S]*?)<\/\1?prop>/i.exec(body);
+  if (!propBlock) return undefined; // allprop / propname / 空体
+  const inner = propBlock[2] ?? '';
+  const out: string[] = [];
+  const re = /<([A-Za-z_][\w.-]*:[A-Za-z_][\w.-]*|[A-Za-z_][\w.-]*)\s*\/?>/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(inner)) !== null) {
+    const name = m[1]!;
+    // 排除 prop 自身的子块容器（极少见，但别把它们当成属性）
+    if (/^(D|d|\w+):?(prop|allprop|propname)$/.test(name)) continue;
+    out.push(name);
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 function multistatus(responses: string[]): string {
@@ -337,6 +417,10 @@ davRoutes.on('PROPFIND', '*', async (c) => {
   const depth: 0 | 1 | 'infinity' =
     depthHeader === '0' ? 0 : depthHeader === 'infinity' ? 'infinity' : 1;
 
+  // 客户端点名的属性（Windows 11 会带一堆 MS 扩展）。不支持的要在 404
+  // propstat 里明确回报，否则 Explorer 分不清「没值」和「不支持」。
+  const requestedProps = parseRequestedProps(await c.req.text().catch(() => ''));
+
   const fs = new FileSystemService(ctx);
   let file: FileRow;
   try {
@@ -362,6 +446,7 @@ davRoutes.on('PROPFIND', '*', async (c) => {
   responses.push(
     davResponseXml({
       href: hrefFor(uri, isDir),
+      requestedProps,
       displayName: file.name || '/',
       isCollection: isDir,
       size: Number(file.size ?? 0),
@@ -399,6 +484,7 @@ davRoutes.on('PROPFIND', '*', async (c) => {
           // ⚠️ 不能用 childUri.path：它已经被 encode 过一次，再编码就是双重编码
           // （中文/空格名字的 href 会变成 %25E7%2585… → 客户端 404）
           href: davChildHref(decodedPath(uri), item.name, childIsDir),
+          requestedProps,
           displayName: item.name,
           isCollection: childIsDir,
           size: Number(item.size ?? 0),
@@ -449,6 +535,7 @@ davRoutes.on('PROPFIND', '*', async (c) => {
           responses.push(
             davResponseXml({
               href: davChildHref(dir.decoded, item.name, itemIsDir),
+              requestedProps,
               displayName: item.name,
               isCollection: itemIsDir,
               size: Number(item.size ?? 0),
