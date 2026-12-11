@@ -146,7 +146,7 @@ npm run deploy                   # 部署
 
 ## AI 辅助开发声明
 
-本项目大量使用 AI 模型辅助开发（作者主要通过 API 在本地编码），仓库里相当一部分代码有 AI 参与产出。附带冒烟测试和从节点端到端测试（`npm run smoke`、`npm run test:node`），但仍可能有疏漏，上生产前请自行评估，重要数据做好备份。
+本项目大量使用 AI 模型辅助开发，仓库里相当一部分代码有 AI 参与产出。附带冒烟测试和从节点端到端测试（`npm run smoke`、`npm run test:node`），但仍可能有疏漏，上生产前请自行评估，重要数据做好备份。
 
 **不愿意使用 / 不接受 AI 产出代码的，可以不用本项目**，可直接自建官方 [Cloudreve](https://github.com/cloudreve/Cloudreve)。
 
