@@ -12,14 +12,17 @@
 //   - <D:creationdate> 不能带毫秒（toISOString() 的 ".000Z"）
 //
 // 跑法：npm run test:windows-dav
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const outDir = mkdtempSync(path.join(tmpdir(), 'davwin-'));
+// ⚠️ bundle 必须输出到**项目内**，不能用 os.tmpdir()。
+// hono 是 external，产物里保留 `import ... from 'hono'`，Node 从 bundle 所在
+// 目录向上找 node_modules —— 放到 /tmp 就直接 ERR_MODULE_NOT_FOUND。
+const outDir = path.join(ROOT, '.tmpbuild', 'davwin');
+mkdirSync(outDir, { recursive: true });
 const entry = path.join(outDir, 'bundle.mjs');
 
 const stub = {
