@@ -642,6 +642,12 @@ try {
       check('propname 只有元素名', text.includes('<D:getetag/>') && !text.includes('<D:getetag>"'));
     }
     {
+      // 未实现的方法必须 405（不能落进 SPA 兜底回 200 HTML）
+      const { status, res } = await req(app2, 'REPORT', '/dav/win');
+      eq('REPORT（未实现）→ 405', status, 405);
+      check('405 带 Allow', (res.headers.get('allow') ?? '').includes('PROPFIND'));
+    }
+    {
       // 小文件 GET：整块缓冲，响应必须带真实 Content-Length（Windows 不收分块体）
       const r = await req(app2, 'GET', '/dav/win/doc.txt');
       eq('GET 文件 → 200', r.status, 200);

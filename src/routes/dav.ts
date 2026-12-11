@@ -149,6 +149,23 @@ const DAV_CHALLENGE = 'Basic realm="cloudreve", charset="UTF-8"';
  */
 const READ_METHODS = new Set(['GET', 'HEAD', 'POST', 'OPTIONS', 'PROPFIND']);
 
+/** 已注册实现的方法集合（其余方法在鉴权前直接 405）。 */
+const KNOWN_METHODS = new Set([
+  'OPTIONS',
+  'GET',
+  'HEAD',
+  'POST',
+  'PUT',
+  'MKCOL',
+  'DELETE',
+  'COPY',
+  'MOVE',
+  'PROPFIND',
+  'PROPPATCH',
+  'LOCK',
+  'UNLOCK',
+]);
+
 // ---------------------------------------------------------------------------
 // Basic 凭据的 colo 级缓存
 //
@@ -232,6 +249,15 @@ davRoutes.use('*', async (c, next) => {
   // RFC 7231 把非 GET 方法降级成 GET，PROPFIND 收到 301 就变成 GET 首页 —— 
   // 表现正是「连接失败 / 打不开」。
   const method = c.req.method.toUpperCase();
+
+  // 未实现的方法直接 405 + Allow。不拦的话请求会落到 SPA 兜底，返回 200 的
+  // HTML —— Cyberduck/RaiDrive 的 REPORT/SEARCH 探测会把 200 当成「服务器
+  // 有这个接口但返回内容不对」，多轮重试后报一个莫名其妙的错。405 让客户端
+  // 立刻走它准备好的降级路径。
+  if (!KNOWN_METHODS.has(method)) {
+    c.header('Allow', [...KNOWN_METHODS].sort().join(', '));
+    return c.body(null, 405);
+  }
 
   const auth = parseBasicAuth(c.req.header('Authorization'));
   if (!auth) {
@@ -1225,7 +1251,12 @@ davRoutes.on('LOCK', '*', async (c) => {
 
   const fs = new FileSystemService(ctx);
   const ttl = parseTimeout(c.req.header('Timeout'));
-  const bodyText = await c.req.text();
+  // LOCK 的请求体同样来自客户端：64KB 截断（合法 lockinfo 远小于此），
+  // 续期请求没有 body，读出来就是空串。
+  const bodyBytes = await readBytesLimited(c.req.raw, DAV_PROPFIND_BODY_MAX).catch(
+    () => new Uint8Array(),
+  );
+  const bodyText = new TextDecoder().decode(bodyBytes);
   const info = parseLockInfo(bodyText);
   // 锁的属主统一用 DAV 账号的 owner（鉴权中间件已用它重建了 ctx，两者
   // 目前恒等；显式取同一个源，免得将来改鉴权时一处用 user.id 一处用
