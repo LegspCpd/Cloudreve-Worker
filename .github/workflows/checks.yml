@@ -7,6 +7,8 @@
 #     tests            offline unit & contract tests (no build, no deploy)
 #     structure        repo hygiene: references exist, tests registered, syntax
 #     secret-scan      worktree + full history credential scan
+#     privacy          credentials in CI logs, PII in runtime logs, beacons,
+#                      committed .env / keys / dumps
 #     guard            PR rules; read-only token, verdict goes to an artifact;
 #                      the verdict is posted back by pr-guard-report.yml,
 #                      which needs a write token and its own workflow_run
@@ -746,6 +748,65 @@ jobs:
             echo ''
             if [ -f secret-scan.log ]; then
               sed -n '1,80p' secret-scan.log
+            else
+              echo '(no output)'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+
+  # -------------------------------------------------------------------------
+  # Privacy (push / pull_request / dispatch / Mondays)
+  #
+  # secret-scan answers "is this string someone's key". This answers the other
+  # half: does the repository leak things a file host must not leak --
+  # credentials printed into a CI log, user email / IP / tokens written to
+  # Workers Logs, an analytics beacon in the code, a committed .env or key.
+  #
+  # Pure Node over `git ls-files`: no network, so it cannot silently skip.
+  # -------------------------------------------------------------------------
+  privacy:
+    name: Privacy check
+    if: >-
+      github.event_name == 'push' || github.event_name == 'pull_request' ||
+      github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Is it Monday?
+        id: when
+        if: github.event_name == 'schedule'
+        run: |
+          if [ "$(date -u +%u)" = "1" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.when.outputs.run != 'false'
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        if: steps.when.outputs.run != 'false'
+        with:
+          node-version: '24.24.0'
+
+      - name: Check
+        if: steps.when.outputs.run != 'false'
+        shell: bash
+        run: node scripts/ci/privacy-check.mjs 2>&1 | tee privacy.log
+
+      - name: Archive result
+        if: always() && steps.when.outputs.run != 'false'
+        run: |
+          {
+            echo '## Privacy check'
+            echo ''
+            echo 'Credentials in CI logs, PII in runtime logs, third-party beacons,'
+            echo 'committed .env / private keys / database dumps.'
+            echo ''
+            if [ -f privacy.log ]; then
+              sed -n '1,80p' privacy.log
             else
               echo '(no output)'
             fi
