@@ -259,11 +259,17 @@ function davResponseXml(args: {
     `<D:getlastmodified>${httpDate(args.modifiedAt)}</D:getlastmodified>`,
     `<D:getetag>${etag}</D:getetag>`,
     args.isCollection ? '<D:resourcetype><D:collection/></D:resourcetype>' : '<D:resourcetype/>',
-    args.isCollection ? '' : `<D:getcontentlength>${args.size}</D:getcontentlength>`,
+    // 目录也要给 getcontentlength（0）。RFC 4918 允许省略，但 Windows
+    // Explorer / MrxDAV 对缺失该属性的集合会显示「大小不可用」，某些版本
+    // 进一步拒绝进入目录 —— 表现为「挂载成功但双击打不开」。
+    `<D:getcontentlength>${args.isCollection ? 0 : args.size}</D:getcontentlength>`,
     args.isCollection
       ? ''
       : `<D:getcontenttype>${escapeXml(args.contentType ?? 'application/octet-stream')}</D:getcontenttype>`,
-    `<D:creationdate>${args.modifiedAt.toISOString()}</D:creationdate>`,
+    // creationdate 用 RFC 3339 的秒级形式：toISOString() 会带 ".000Z"，
+    // 部分 WebDAV 客户端（含 Windows 的部分版本）对毫秒解析严格，
+    // 拿不到创建时间就退化成 1970 或干脆不显示该资源。
+    `<D:creationdate>${args.modifiedAt.toISOString().replace(/\.\d{3}Z$/, 'Z')}</D:creationdate>`,
     SUPPORTED_LOCK_XML,
     args.lockDiscovery ?? '<D:lockdiscovery/>',
   ]
