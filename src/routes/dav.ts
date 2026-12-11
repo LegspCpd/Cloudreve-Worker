@@ -38,6 +38,8 @@ import type { FileRow } from '../db/types';
 import type { DavAccountRow } from '../db/repo';
 import { BooleanSet, GroupPermission, FileType } from '../lib/boolset';
 import { parseBasicAuth } from '../lib/basicAuth';
+import { coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
+import { sha256Hex } from '../lib/crypto';
 import { RATE_LIMITS, clientIp, clientIpTrusted, hitRateLimit } from '../lib/rateLimit';
 import {
   CodeFileNotFound,
@@ -147,6 +149,80 @@ const DAV_CHALLENGE = 'Basic realm="cloudreve", charset="UTF-8"';
  */
 const READ_METHODS = new Set(['GET', 'HEAD', 'POST', 'OPTIONS', 'PROPFIND']);
 
+// ---------------------------------------------------------------------------
+// Basic 凭据的 colo 级缓存
+//
+// Explorer / RaiDrive 挂载后**每个请求**都带同一对凭据，原来每次都要跑一次
+// 「跨区 DB 查 dav_accounts + 逐个验密码」，列目录的每个请求都排在这 200ms
+// 后面。同一对凭据 60 秒内直接命中 colo 缓存（键是凭据的 SHA-256，明文不落盘）。
+//
+// 正确性边界：
+//  - 用户封禁/停用**不受**这份缓存影响 —— 紧接着的 `byIdWithGroup` 每次实时
+//    查库（它自己有 30s L1，但封禁走写失效）。
+//  - 账号增删/改密：本 colo 写路径会打 `dav:epoch` 标记，标记存活期内本 colo
+//    强制回源；其它 colo 最多晚 60 秒 —— 与上游 JWT 访问令牌的 TTL 同量级。
+// ---------------------------------------------------------------------------
+
+const DAV_AUTH_CACHE_TTL = 60;
+const DAV_AUTH_EPOCH_KEY = 'dav:auth-epoch';
+
+function bytesToB64(bytes: Uint8Array): string {
+  let s = '';
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s);
+}
+
+function b64ToBytes(b64: string): Uint8Array {
+  const s = atob(b64);
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i += 1) out[i] = s.charCodeAt(i);
+  return out;
+}
+
+async function cachedDavAccount(
+  ctx: AppContext,
+  email: string,
+  password: string,
+): Promise<DavAccountRow | null> {
+  // 曾有账号被增删/改密（60 秒内）：强制回源，不做读缓存
+  const epoch = await coloCacheGetJson<number>(DAV_AUTH_EPOCH_KEY, DAV_AUTH_CACHE_TTL);
+  const key = `dav:auth:${await sha256Hex(`${email}\u0000${password}`)}`;
+  if (!epoch) {
+    const cached = await coloCacheGetJson<{
+      id: number;
+      uri: string;
+      optionsB64: string;
+      ownerId: number;
+    }>(key, DAV_AUTH_CACHE_TTL);
+    if (cached) {
+      return {
+        id: cached.id,
+        created_at: new Date(0),
+        updated_at: new Date(0),
+        deleted_at: null,
+        name: '',
+        uri: cached.uri,
+        password: '',
+        options: b64ToBytes(cached.optionsB64),
+        owner_id: cached.ownerId,
+      };
+    }
+  }
+  const hit = await ctx.davAccounts.byEmailAndPassword(email, password, ctx.settings.secretKey);
+  if (!hit) return null;
+  await coloCachePutJson(
+    key,
+    {
+      id: hit.account.id,
+      uri: hit.account.uri,
+      optionsB64: bytesToB64(hit.account.options),
+      ownerId: hit.account.owner_id,
+    },
+    DAV_AUTH_CACHE_TTL,
+  );
+  return hit.account;
+}
+
 davRoutes.use('*', async (c, next) => {
   // 裸 `/dav`（不带尾斜杠）**不做重定向**，直接当根目录处理。
   // Hono 的 `app.route('/dav', …)` 本来就同时匹配 `/dav` 与 `/dav/*`，而
@@ -168,11 +244,9 @@ davRoutes.use('*', async (c, next) => {
   const ctx = ctxOf(c);
   // 用户名 = 登录邮箱（上游 GetActiveByDavAccount 的语义），密码 = 该用户任一
   // WebDAV 账号的密码。前端「连接信息」弹窗里显示的也是邮箱，照填即可。
-  const hit = await ctx.davAccounts.byEmailAndPassword(
-    auth.name,
-    auth.password,
-    ctx.settings.secretKey,
-  );
+  // 命中 colo 缓存时省掉一次跨区 DB 往返（边界见 cachedDavAccount 注释）。
+  const account = await cachedDavAccount(ctx, auth.name, auth.password);
+  const hit = account ? { account } : null;
   if (!hit) {
     // WebDAV 的 Basic Auth 是**每个请求**都带凭据的，攻击者可以拿它当登录接口
     // 无限试密码 —— 登录接口有邮箱/IP 限速，这条路径原来一条都没有。

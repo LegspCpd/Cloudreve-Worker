@@ -2891,6 +2891,17 @@ function normalizeDavAccount(r: Record<string, unknown>): DavAccountRow {
   };
 }
 
+/**
+ * 让 Basic 凭据的 colo 缓存立刻失效（本 colo）。
+ *
+ * `routes/dav.ts` 把验证成功的凭据缓存 60 秒；增删账号 / 改密 / 改只读位后，
+ * 旧凭据不能再用。跨 colo 靠 TTL 自然过期（≤60s，与上游 JWT 访问令牌同量级），
+ * 这里只负责本 colo 即时生效：写一个 epoch 标记，读路径见到标记就回源。
+ */
+async function bumpDavAuthEpoch(): Promise<void> {
+  await coloCachePutJson('dav:auth-epoch', Date.now(), 60);
+}
+
 export class DavAccountRepo {
   private sql: Sql;
   /** 绑定到一个具体的数据库客户端；库的选择由调用方决定（见 db/shard.ts）。 */
@@ -2910,6 +2921,7 @@ export class DavAccountRepo {
       VALUES (${args.name}, ${args.uri}, ${args.password}, ${args.options}, ${args.ownerId})
       RETURNING *
     `) as Record<string, unknown>[];
+    await bumpDavAuthEpoch();
     return normalizeDavAccount(rows[0]!);
   }
 
@@ -2949,11 +2961,13 @@ export class DavAccountRepo {
       WHERE id = ${id} AND deleted_at IS NULL
       RETURNING *
     `) as Record<string, unknown>[];
+    await bumpDavAuthEpoch();
     return normalizeDavAccount(rows[0]!);
   }
 
   async remove(id: number): Promise<void> {
     await this.sql`UPDATE dav_accounts SET deleted_at = now(), updated_at = now() WHERE id = ${id}`;
+    await bumpDavAuthEpoch();
   }
 
   /**
