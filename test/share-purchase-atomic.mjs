@@ -4,14 +4,32 @@
 // 跑法：node test/share-purchase-atomic.mjs
 import assert from 'node:assert/strict';
 import { PGlite } from '@electric-sql/pglite';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { build } from 'esbuild';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const { SHARE_PURCHASE_SQL } = await import(
-  pathToFileURL(path.join(ROOT, 'node_modules/.cache/sharepurchase/sharePurchase.mjs')).href
-);
+
+// ⚠️ 必须在这里**自己构建**被测模块，不能依赖仓库里预置的 bundle。
+//
+// CI 的执行方式是 `for f in test/*.mjs; do node "$f"; done` —— 它不会先跑
+// `scripts/build-share-purchase-sql.mjs`，所以任何依赖「外部预构建产物」的
+// 测试在 CI 上必然 ERR_MODULE_NOT_FOUND。这里用与其它契约测试相同的做法：
+// esbuild 打到临时目录、导入、用完删掉。
+const buildDir = path.join(ROOT, '.tmpbuild', 'sharepurchase');
+mkdirSync(buildDir, { recursive: true });
+const bundlePath = path.join(buildDir, 'sharePurchase.mjs');
+await build({
+  entryPoints: [path.join(ROOT, 'src/db/sharePurchase.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  target: 'node20',
+  outfile: bundlePath,
+  logLevel: 'silent',
+});
+const { SHARE_PURCHASE_SQL } = await import(pathToFileURL(bundlePath).href);
 
 const db = new PGlite();
 await db.exec(`
@@ -118,6 +136,7 @@ await addUser(600, 0);
 }
 
 await db.close();
+rmSync(buildDir, { recursive: true, force: true });
 console.log('');
 console.log(passed + ' passed, ' + failed + ' failed');
 process.exit(failed === 0 ? 0 : 1);
