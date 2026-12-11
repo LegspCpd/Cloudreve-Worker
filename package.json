@@ -95,6 +95,7 @@
     "test:mp4-robust": "node test/mp4-robust-contract.mjs",
     "test:media-fuzz": "node test/media-fuzz-contract.mjs",
     "test:bz2-rle": "node test/bz2-rle-contract.mjs",
+    "test:zip-alloc": "node test/zip-alloc-contract.mjs",
     "test:onedrive-length": "node test/onedrive-length-contract.mjs",
     "test:auth-epoch": "node scripts/test-auth-epoch.mjs",
     "test:security-parity": "node scripts/test-security-parity.mjs",

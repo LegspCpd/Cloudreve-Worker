@@ -189,6 +189,25 @@ export async function readEntry(
   if (entry.method === 8) {
     const ds = new DecompressionStream('deflate-raw');
     const stream = new Blob([raw as BlobPart]).stream().pipeThrough(ds);
+    // ⚠️ `entry.size` 来自中央目录，是**声明值**，最大可到 4 GiB（zip 格式上限）。
+    // 直接 `new Uint8Array(entry.size)` 会让一个伪造/损坏的条目在解压前就把
+    // 这么多内存占掉 —— Workers 上限 128 MiB，分配即失败，且失败发生在任何
+    // 数据被读到之前（连“压缩比异常”都还没来得及判断）。
+    //
+    // 两层防护：
+    //   1. deflate 的理论最大压缩比约 1032:1，压缩数据这么小是吸不出这么大
+    //      解压结果的，直接判为损坏；
+    //   2. 无论声明多少，单条目输出都不该超过 MAX_INFLATE_BYTES。
+    // 真正的大小上限仍由上游（workflow.ts 的 MAX_EXTRACT_ENTRY_BYTES）把关，
+    // 这里只挡住“声明值离谱到会先炸内存”的形态。
+    if (entry.size > MAX_INFLATE_BYTES) {
+      throw new ZipError(
+        `Entry declares ${entry.size} bytes, exceeding the ${MAX_INFLATE_BYTES} byte inflate limit`,
+      );
+    }
+    if (entry.compressedSize > 0 && entry.size > entry.compressedSize * 1032 + 4096) {
+      throw new ZipError('Entry declares more data than deflate could produce (corrupt or forged)');
+    }
     const out = new Uint8Array(entry.size);
     let filled = 0;
     const reader = stream.getReader();
@@ -211,6 +230,18 @@ export async function readEntry(
  * 把 ZIP 条目名整理成安全路径段。拒绝绝对路径与 `..` 穿越；
  * 空段和 `.` 被去掉。非法返回 null。
  */
+/**
+ * 单条目解压输出的硬上限。
+ *
+ * zip 格式允许声明到 4 GiB，但解压缓冲是一次性预分配的
+ * （`new Uint8Array(entry.size)`），所以声明值直接等于内存占用。
+ * Workers 只有 128 MiB，这个上限把“伪造一个超大 size 字段”挡在分配之前。
+ *
+ * 业务上的真实上限在 workflow.ts 的 MAX_EXTRACT_ENTRY_BYTES（100 MiB），
+ * 两者取小；这里设 128 MiB 是为了让本模块单独被调用时也不会炸。
+ */
+const MAX_INFLATE_BYTES = 128 * 1024 * 1024;
+
 export function safeEntryPath(name: string, sanitize = false): string[] | null {
   // NUL 会被 Postgres text 拒绝（直接 500），在对象键里也是脏数据；
   // 上游 remoteDownloadDestination 同样显式拒绝 NUL 段。
