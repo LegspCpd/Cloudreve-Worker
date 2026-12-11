@@ -2,9 +2,8 @@
 // 覆盖 deductForSharePurchase 的四种结局，并证明「记了购买却没扣钱」的
 // 中间态不可能存在。
 // 跑法：node test/share-purchase-atomic.mjs
-import assert from 'node:assert/strict';
 import { PGlite } from '@electric-sql/pglite';
-import { mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';

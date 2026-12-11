@@ -1,7 +1,6 @@
 // 限次分享的下载配额契约（PGlite = 真 Postgres 内核）。
 // 核心诉求：remain_downloads=N 时并发发起 M>N 次，只能成功 N 次。
 // 跑法：npm run test:share-quota
-import assert from 'node:assert/strict';
 import { PGlite } from '@electric-sql/pglite';
 
 const db = new PGlite();

@@ -6,7 +6,6 @@
 // `%2E` 同理会让 `%2E%2E` 变成 `..`。
 //
 // 跑法：npm run test:paths
-import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';

@@ -2515,12 +2515,6 @@ export class ShareRepo {
     const seller = await this.sql`SELECT 1 FROM users WHERE id = ${sellerId} LIMIT 1`;
     if ((seller as unknown[]).length === 0) return 'payee_missing';
     return 'insufficient';
-    // ShareRepo 不持有 userCache 的私有方法，直接调模块函数（与 UserRepo
-    // 的 touchCache 同一条失效链路）。
-    const { evictUserCache } = await import('../services/userCache');
-    await evictUserCache(buyerId).catch(() => undefined);
-    await evictUserCache(sellerId).catch(() => undefined);
-    return 'ok';
   }
 
   /**

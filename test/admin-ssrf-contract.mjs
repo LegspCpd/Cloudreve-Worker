@@ -70,8 +70,16 @@ for (const [label, re] of [
   check('site.ts 引入了 safeFetch', /import \{ safeFetch \} from '\.\.\/lib\/ssrf';/.test(siteCode));
   check('cap 的 instance 校验走 safeFetch', /safeFetch\(`\$\{instance\}\/\$\{siteKey\}\/siteverify`/.test(siteCode));
   // Turnstile / reCAPTCHA 是硬编码官方域名，不需要额外校验
-  check('Turnstile 仍是硬编码官方域名', /challenges\.cloudflare\.com\/turnstile/.test(siteCode));
-  check('reCAPTCHA 仍是硬编码官方域名', /www\.recaptcha\.net\/recaptcha/.test(siteCode));
+  // Anchored on the surrounding quotes so the match cannot drift to
+  // challenges.cloudflare.com.evil.tld (CodeQL: "missing regular expression anchor").
+  check(
+    'Turnstile 仍是硬编码官方域名',
+    siteCode.includes("'https://challenges.cloudflare.com/turnstile/v0/siteverify'"),
+  );
+  check(
+    'reCAPTCHA 仍是硬编码官方域名',
+    siteCode.includes("'https://www.recaptcha.net/recaptcha/api/siteverify'"),
+  );
 }
 
 console.log('');

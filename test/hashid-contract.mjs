@@ -2,7 +2,6 @@
 // 关键点：hashids 对负数/小数/NaN/超安全整数的输入**不抛错**，而是静默返回
 // 空字符串。空串当成 hashid 下发，客户端后续请求全会失败且服务端无日志。
 // 跑法：npm run test:hashid
-import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';

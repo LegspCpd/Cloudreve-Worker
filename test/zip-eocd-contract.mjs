@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -29,7 +29,6 @@ const cdOffset = local.length;
 const cd = [0x50,0x4b,0x01,0x02, ...u16(20), ...u16(20), ...u16(0), ...u16(0), ...u16(0), ...u16(0),
   ...u32(crc), ...u32(data.length), ...u32(data.length), ...u16(name.length),
   ...u16(0), ...u16(0), ...u16(0), ...u16(0), ...u32(0), ...u32(0), ...name];
-const eocdOffset = cdOffset + cd.length;
 const eocd = [0x50,0x4b,0x05,0x06, ...u16(0), ...u16(0), ...u16(1), ...u16(1),
   ...u32(cd.length), ...u32(cdOffset), ...u16(0)];
 const good = new Uint8Array([...local, ...cd, ...eocd]);

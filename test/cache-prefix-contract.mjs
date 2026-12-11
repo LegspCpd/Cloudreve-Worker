@@ -7,10 +7,9 @@
 //
 // 跑法：npm run test:cache-prefix
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { mkdirSync, rmSync, readFileSync } from 'node:fs';
-import { PGlite } from '@electric-sql/pglite';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const dir = path.join(ROOT, '.tmpbuild', 'cacheprefix');

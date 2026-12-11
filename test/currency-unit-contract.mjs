@@ -2,7 +2,6 @@
 // 用同一个换算比。前端 i18n 的定义是「最小货币单位（如美元 → 美分为 100）」，
 // 所以 1 主币 = unit 个最小单位。
 // 跑法：npm run test:currency-unit
-import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFileSync } from 'node:fs';

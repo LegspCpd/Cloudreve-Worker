@@ -38,7 +38,6 @@ await db.exec(`
   CREATE TABLE file_entities (file_id INTEGER, entity_id INTEGER);
 `);
 
-const RET = 'UPDATE entities SET reference_count = reference_count + 1 WHERE id = $1';
 const REL = `UPDATE entities SET reference_count = GREATEST(0, reference_count - c.n)
   FROM (SELECT u AS eid, count(*)::int AS n FROM unnest($1::int[]) AS u GROUP BY u) c
   WHERE entities.id = c.eid AND entities.reference_count > 0 RETURNING entities.*`;
