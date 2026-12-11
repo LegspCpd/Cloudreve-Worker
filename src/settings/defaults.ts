@@ -155,6 +155,9 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   avatar_size: '4194304',
   avatar_size_l: '200',
   gravatar_server: 'https://www.gravatar.com/',
+  // gravatar 兜底默认**关闭**：大陆网络基本连不上，开启后「没传头像的用户」
+  // 会全部变成破图。关着的时候由站点自己画一个内置 SVG 头像（首字母 + 稳定配色）。
+  avatar_gravatar_enabled: '0',
   // 允许直接下发给浏览器的第三方头像域名（逗号分隔，子域自动匹配）。
   // 第三方登录（QQ 互联 / GitHub / Google / Discord / X）写进 users.avatar 的
   // 外链必须命中这里，否则一律退默认图。**清空这一项 = 回到这里的默认值**，

@@ -402,7 +402,8 @@ Workers Builds 会在仓库有新提交时自动重新部署。你是 fork 的�
 | 打开是「后端已就绪」纯文本页 | 前端没构建成功。看构建日志里 fetch-frontend 那步，重新部署一次 |
 | 登录完立刻被登出、刷新令牌失败 | 检查 `DATABASE_URL` 通不通；配了多库的话确认没误开 `DB_FAILOVER` |
 | 上传报 `No policy selected` | 用户组没绑存储策略。组未绑时会回落到站点默认策略；如果站点**一条策略都没有**，先去后台建一条（或绑 R2），否则注册能成、上传和头像全挂 |
-| 头像变成默认灰图 | 三个原因，日志里搜 `[avatar]` 能直接看到是哪个：① 外链头像域名不在 `avatar_external_hosts`（默认放行 qlogo.cn / qq.com / gtimg.cn / avatars.githubusercontent.com / googleusercontent.com / gravatar.com 等，管理员自定义的窄名单会把名单外的 IdP 用户全打成默认图）；② 本地头像对象读不到（存储策略被删、R2 解绑、对象被清理）；③ 站点没配 siteURL 拼出了残缺地址 —— 现在会用请求域名兜底 |
+| 头像变成默认图（首字母色块） | 现在**没有头像时会由站点自己画一个 SVG**（昵称首字母 + 稳定配色），不再 302 去 gravatar —— gravatar 在大陆连不上，以前「没传头像 = 破图」就是这么来的。想恢复 gravatar 兜底：后台写 `avatar_gravatar_enabled=1` 并配好 `gravatar_server`。如果用户明明传过头像却显示默认图，日志里搜 `[avatar]`，会写明是白名单拦了外链、策略被删、R2 解绑还是对象丢失 |
+| 外链头像（QQ / GitHub）不显示 | 先确认域名在 `avatar_external_hosts`（默认放行 qlogo.cn / qq.com / gtimg.cn / avatars.githubusercontent.com / googleusercontent.com / gravatar.com / cdn.discordapp.com / pbs.twimg.com）。接口现在会 302 到该外链；不在名单里的一律回落到内置默认头像并打一条 `[avatar]` warn |
 | 换完头像其它页面还是旧图 | 官方前端部分位置直接请求 `/user/avatar/:id`（不带版本参数）。这类地址现在缓存 60 秒（带 `?v=` / `?key=` 的版本化地址缓存一天） |
 | 大文件传不上 | Workers 请求体有上限，大文件得走分片；顺带看下存储策略的分片配置 |
 | 报 `Invalid siteURL` | 站点地址每段都要带 `https://` |

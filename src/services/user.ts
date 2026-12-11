@@ -46,6 +46,11 @@ import { kvFor } from '../lib/kvRouter';
 const AVATAR_R2_PREFIX = 'r2://';
 const AVATAR_POLICY_PREFIX = 'policy://';
 
+/** `getAvatar` 的三种结果，见方法注释。 */
+export type AvatarResource =
+  | { kind: 'stream'; body: ReadableStream; contentType: string }
+  | { kind: 'redirect'; url: string };
+
 /**
  * 头像是否由本站存储托管。`r2://` 是旧格式（内置 R2），`policy://` 是
  * 任意存储策略上的对象。外链（QQ / OIDC 头像）不算。
@@ -1082,7 +1087,7 @@ export class UserService {
       // 换一次就换一个 URL，缓存问题自然消失。
       return `${base}/api/v4/user/avatar/${this.ctx.codec.encodeUserID(user.id)}?v=${avatarVersion(avatar)}`;
     }
-    if (!avatar) return this.buildGravatarUrl(user);
+    if (!avatar) return this.defaultAvatarUrl(user);
     const hosts = this.ctx.settings.get('avatar_external_hosts', DEFAULT_AVATAR_HOSTS);
     // 第三方外链只认可信头像域名。数据库里的 avatar 可以被写库途径改成任意
     // 地址，直接原样回给前端等于给了一个「人人可见的任意 URL 跳板」（追踪像素、
@@ -1096,15 +1101,34 @@ export class UserService {
       const host = new URL(avatar).hostname;
       warnAvatarOnce(
         `host:${host}`,
-        `[avatar] external host "${host}" is not in avatar_external_hosts; falling back to gravatar`,
+        `[avatar] external host "${host}" is not in avatar_external_hosts; falling back to the built-in avatar`,
       );
     } catch {
       /* 非法 URL：同样只回默认图 */
     }
-    return this.buildGravatarUrl(user);
+    return this.defaultAvatarUrl(user);
   }
 
-  /** gravatar 默认头像（读不到本地头像时的唯一兜底）。 */
+  /**
+   * 默认头像地址。
+   *
+   * 默认走**本站内置的 SVG 默认头像**（`/user/avatar/:id` 直接画一个），
+   * 只有管理员显式打开 `avatar_gravatar_enabled` 才回落到 gravatar：
+   * gravatar 在中国大陆基本连不上，拿它当默认值等于「没传头像的用户全是破图」。
+   */
+  defaultAvatarUrl(user: UserRow): string {
+    if (this.gravatarEnabled()) return this.buildGravatarUrl(user);
+    const base = this.ctx.settings.siteUrl.replace(/\/+$/, '');
+    return `${base}/api/v4/user/avatar/${this.ctx.codec.encodeUserID(user.id)}`;
+  }
+
+  /** 是否启用 gravatar 兜底（默认关，见 settings/defaults.ts）。 */
+  gravatarEnabled(): boolean {
+    if (!this.ctx.settings.getBool('avatar_gravatar_enabled', false)) return false;
+    return !!this.ctx.settings.get('gravatar_server', 'https://www.gravatar.com/').trim();
+  }
+
+  /** gravatar 默认头像（管理员启用 gravatar 时才用）。 */
   buildGravatarUrl(user: UserRow): string {
     const server = this.ctx.settings.get('gravatar_server', 'https://www.gravatar.com/');
     // 必须用邮箱的 MD5（gravatar 标准就是这么算的）。原来直接把邮箱拼进 URL，
@@ -1211,10 +1235,17 @@ export class UserService {
   }
 
   /**
-   * 读头像对象。本地引用两种：内置 R2 与存储策略上的对象。
-   * 取不到（策略被删、对象丢了、R2 没绑）返回 null，由路由回退到 gravatar。
+   * 读头像。三种结果：
+   *   - `stream`   本地引用（R2 / 存储策略）读到了对象；
+   *   - `redirect` 可信外链（第三方登录写入的 https 头像）→ 让浏览器直接去取；
+   *   - `null`     没有头像 / 引用不可读 / 外链不在白名单，由路由画内置默认头像。
+   *
+   * **外链一定要走 redirect**：官方前端的 `UserAvatar` 永远请求
+   * `/user/avatar/:id`，根本不看 `user.avatar` 字段。以前这里对外链一律返回
+   * null，于是 QQ / OIDC 用户的头像被 302 到 gravatar —— 大陆地区直接破图，
+   * 表现就是「很多头像加载不出来」。
    */
-  async getAvatar(userHashId: string): Promise<{ body: ReadableStream; contentType: string } | null> {
+  async getAvatar(userHashId: string): Promise<AvatarResource | null> {
     const uid = this.ctx.codec.decodeUserID(userHashId);
     if (uid === null) return null;
     const user = await this.ctx.users.byId(uid);
@@ -1235,7 +1266,7 @@ export class UserService {
       if (!this.ctx.env.R2) return unreadable('R2 is no longer bound to this deployment');
       const obj = await this.ctx.env.R2.get(key);
       if (!obj) return unreadable('object missing from R2');
-      return { body: obj.body, contentType: imageContentType(obj.httpMetadata?.contentType) };
+      return { kind: 'stream', body: obj.body, contentType: imageContentType(obj.httpMetadata?.contentType) };
     }
 
     if (user.avatar.startsWith(AVATAR_POLICY_PREFIX)) {
@@ -1249,19 +1280,34 @@ export class UserService {
       }
       const policy = await this.ctx.policies.byId(parsed.policyId).catch(() => null);
       if (!policy) return unreadable(`storage policy ${parsed.policyId} no longer exists`);
-      const obj = await this.ctx.driverFor(policy)
-        .get(parsed.key, null)
-        .catch((e: unknown) => {
-          warnAvatarOnce(
-            `get:driver:${user.avatar}`,
-            `[avatar] storage driver error reading ${parsed.key}: ${describeError(e)}`,
-          );
-          return null;
-        });
-      if (!obj) return unreadable('object missing from the storage policy');
-      return { body: obj.body, contentType: imageContentType(obj.contentType) };
+      // driverFor 自己也可能抛（策略类型不支持 / 从节点配置缺失）。它是在
+      // `.get()` 之前求值的，只给 get 挂 catch 挡不住 —— 一旦抛出去就是 500，
+      // 浏览器那边只看到一张加载失败的头像。
+      let obj: { body: ReadableStream; contentType?: string } | null = null;
+      try {
+        obj = await this.ctx.driverFor(policy).get(parsed.key, null);
+      } catch (e) {
+        unreadable(`storage driver failed: ${describeError(e)}`);
+      }
+      // 注意这里再判一次：上面 catch 里已经把原因记进日志了。
+      if (!obj) return null;
+      return { kind: 'stream', body: obj.body, contentType: imageContentType(obj.contentType) };
     }
 
+    // 外链头像（QQ / 第三方登录写入的 https 地址）：白名单内的直接让浏览器去取。
+    // 不在白名单的一律当作默认头像（不回 302）—— 否则这个接口就成了任意 URL 跳板。
+    if (isTrustedExternalAvatar(user.avatar, this.ctx.settings.get('avatar_external_hosts', DEFAULT_AVATAR_HOSTS))) {
+      return { kind: 'redirect', url: user.avatar };
+    }
+    try {
+      const host = new URL(user.avatar).hostname;
+      warnAvatarOnce(
+        `get:host:${host}`,
+        `[avatar] external host "${host}" is not in avatar_external_hosts; serving the built-in avatar for user ${uid}`,
+      );
+    } catch {
+      /* 非法 URL：同样走内置默认头像 */
+    }
     return null;
   }
 

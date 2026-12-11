@@ -31,6 +31,7 @@ import { FileSystemService } from '../services/fs';
 import { AppError, CodeEmailSent, CodeNotFullySuccess, CodeRateLimited, Err } from '../lib/errors';
 import { RATE_LIMITS, clientIp, clientIpTrusted, hitRateLimit } from '../lib/rateLimit';
 import { readBytesLimited, readJsonLimited } from '../lib/bodyLimit';
+import { avatarInitial, defaultAvatarSvg } from '../lib/defaultAvatar';
 
 // 注册/找回密码这些匿名端点的限速排在读 body 之后，必须先在受限字节上解析；
 // 头像单独设上限，避免把 100MB 请求体读进 128MB 的 isolate。
@@ -138,27 +139,50 @@ userRoutes.get('/capacity', async (c) => {
 userRoutes.get('/avatar/:id', async (c) => {
   const ctx = ctxOf(c);
   const avatar = await new UserService(ctx).getAvatar(c.req.param('id'));
-  if (!avatar) {
-    // 没有上传过头像 / 头像对象取不到时重定向到 gravatar（原版行为）。
-    // ⚠️ 这里**不能**再调 buildAvatarUrl：本地引用（r2://、policy://）会拼回
-    // 本站同一个 /user/avatar/:id 地址，形成 302 指自己的死循环。
-    const uid = ctx.codec.decodeUserID(c.req.param('id'));
-    const user = uid !== null ? await ctx.users.byId(uid) : null;
-    if (!user) return fail(c, Err.userNotFound());
-    return c.redirect(new UserService(ctx).buildGravatarUrl(user), 302);
-  }
+
   // 缓存策略分两档：
   //   - URL 带版本参数（服务端下发的 `?v=`，或官方前端换头像后追加的
   //     `?nocache=1&key=<代数>`）→ 地址本身随头像变化，可以放心长缓存；
-  //   - 没有版本参数（前端某些位置直接写 `/user/avatar/:id`）→ 地址在换头像
-  //     后不变，长缓存会让用户看到最长 5 分钟的旧图，收到 60 秒。
+  //   - 没有版本参数（官方前端 `UserAvatar` 就是直接请求 `/user/avatar/:id`）→
+  //     地址在换头像后不变，长缓存会让用户看到旧图，收到 60 秒。
+  // 用 public 而不是 private：这个接口匿名可访问（头像本来就是公开的），
+  // 允许 CDN 缓存能省掉「每张头像一次数据库往返」。
   const params = new URL(c.req.url).searchParams;
-  const versioned = params.has('v') || params.has('key') || params.has('nocache');
-  return new Response(avatar.body, {
-    headers: {
-      'Content-Type': avatar.contentType,
-      'Cache-Control': versioned ? 'private, max-age=86400' : 'private, max-age=60',
-    },
+  const cacheControl = params.has('v') || params.has('key') || params.has('nocache')
+    ? 'public, max-age=86400'
+    : 'public, max-age=60';
+
+  if (avatar?.kind === 'redirect') {
+    // 第三方登录写入的外链头像（QQ / GitHub / Google…）。官方前端永远请求
+    // 这个接口，所以这里必须把请求转过去，否则这些用户的头像永远不显示。
+    return new Response(null, {
+      status: 302,
+      headers: { Location: avatar.url, 'Cache-Control': cacheControl },
+    });
+  }
+
+  if (avatar) {
+    return new Response(avatar.body, {
+      headers: { 'Content-Type': avatar.contentType, 'Cache-Control': cacheControl },
+    });
+  }
+
+  // 没有头像 / 本地对象读不到 / 外链不在白名单：**画一个内置头像**，
+  // 不再 302 到 gravatar。gravatar 在大陆基本连不上，拿它兜底等于让
+  // 「所有没传头像的用户」都变成破图（这就是「很多头像加载不出来」的主因）。
+  const uid = ctx.codec.decodeUserID(c.req.param('id'));
+  const user = uid !== null ? await ctx.users.byId(uid) : null;
+  if (!user) return fail(c, Err.userNotFound());
+  const service = new UserService(ctx);
+  if (service.gravatarEnabled()) {
+    // 管理员显式打开了 gravatar 兜底（见 settings/avatar_gravatar_enabled）。
+    return new Response(null, {
+      status: 302,
+      headers: { Location: service.buildGravatarUrl(user), 'Cache-Control': cacheControl },
+    });
+  }
+  return new Response(defaultAvatarSvg(String(user.id), avatarInitial(user.nick, user.email)), {
+    headers: { 'Content-Type': 'image/svg+xml; charset=utf-8', 'Cache-Control': cacheControl },
   });
 });
 
