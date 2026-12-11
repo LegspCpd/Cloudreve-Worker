@@ -179,6 +179,9 @@ export function parseExif(head: Uint8Array): ExifResult | null {
 
     const exifPtr = ifd0.get(0x8769);
     if (exifPtr) {
+      // 同 GPS：ExifIFD 的指针也来自文件，损坏时抛出的 RangeError 会冒到外层
+      // try/catch，连带跳过 GPS 与 SOF 分辨率兜底。就地处隔离。
+      try {
       const sub = r.ifd(r.u32(exifPtr.valueOff));
       const exposure = sub.get(0x829a);
       if (exposure) put('exif:exposure_time', exposureTime(r.num(exposure)));
@@ -199,17 +202,29 @@ export function parseExif(head: Uint8Array): ExifResult | null {
       const dt =
         r.string(sub.get(0x9003)!) || r.string(sub.get(0x9004)!) || r.string(sub.get(0x0132)!);
       if (dt) put('exif:taken_at', exifDate(dt));
+      } catch {
+        // 损坏的 ExifIFD：跳过光圈/快门/ISO 等，保留其余解析结果
+      }
     }
 
     const gpsPtr = ifd0.get(0x8825);
     if (gpsPtr) {
-      const gps = r.ifd(r.u32(gpsPtr.valueOff));
-      const latEntry = gps.get(0x0002);
-      const latRef = gps.get(0x0001);
-      const lngEntry = gps.get(0x0004);
-      const lngRef = gps.get(0x0003);
-      if (latEntry && latRef) put('exif:latitude', gpsToDecimal(rationalTriplet(r, latEntry), r.string(latRef)).toFixed(6));
-      if (lngEntry && lngRef) put('exif:longitude', gpsToDecimal(rationalTriplet(r, lngEntry), r.string(lngRef)).toFixed(6));
+      // GPS 单独兜一层：rationalTriplet 直接按 valueOff 取三对 rational，
+      // 而 valueOff 完全来自文件（损坏/伪造时越界），越界会抛 RangeError。
+      // 那个异常会冒到外层唯一的 try/catch，**连带跳过下面的 SOF 分辨率兜底**
+      // —— 一张 GPS 坏的手机照片就连宽高都读不出来。GPS 读不到本就不该
+      // 影响其它字段，所以这里就地吞掉。
+      try {
+        const gps = r.ifd(r.u32(gpsPtr.valueOff));
+        const latEntry = gps.get(0x0002);
+        const latRef = gps.get(0x0001);
+        const lngEntry = gps.get(0x0004);
+        const lngRef = gps.get(0x0003);
+        if (latEntry && latRef) put('exif:latitude', gpsToDecimal(rationalTriplet(r, latEntry), r.string(latRef)).toFixed(6));
+        if (lngEntry && lngRef) put('exif:longitude', gpsToDecimal(rationalTriplet(r, lngEntry), r.string(lngRef)).toFixed(6));
+      } catch {
+        // 损坏的 GPS IFD：跳过 GPS 字段，保留其余解析结果
+      }
     }
 
     // 分辨率兜底：EXIF 没给尺寸时读 SOF0/SOF2
