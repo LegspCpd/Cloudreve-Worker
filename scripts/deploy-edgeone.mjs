@@ -273,7 +273,17 @@ async function main() {
     );
   }
   console.log(`✔ deployed ${deployed.deploymentId}`);
-  if (deployed.previewUrl) console.log(`  preview: ${deployed.previewUrl}`);
+  if (deployed.previewUrl) {
+    // 预览地址不带鉴权，进了公开 CI 日志就等于给了任何人一个可访问的
+    // 预发布副本。默认不打印；注册 add-mask 兜底（GitHub 会把日志里出现过的
+    // 这个串整段打码），本地调试要明文设 EDGEONE_SHOW_PREVIEW=1。
+    process.stdout.write(`::add-mask::${deployed.previewUrl}\n`);
+    if (process.env.EDGEONE_SHOW_PREVIEW === '1') {
+      console.log(`  preview: ${deployed.previewUrl}`);
+    } else {
+      console.log('  preview: created (URL masked; set EDGEONE_SHOW_PREVIEW=1 to print)');
+    }
+  }
   console.log(`  project page: https://${REGION === 'china' ? 'console.cloud.tencent.com' : 'console.intl.cloud.tencent.com'}/edgeone/pages/project/${project.projectId}`);
 }
 
