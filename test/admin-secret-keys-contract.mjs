@@ -30,7 +30,11 @@ check('常量是只读集合', /SETTINGS_SECRET_KEYS\s*:\s*ReadonlySet<string>/.
 }
 
 // 3) 读侧（补默认值）用统一集合排除
-check('读侧用 SETTINGS_SECRET_KEYS 过滤', /if \(SETTINGS_SECRET_KEYS\.has\(k\)\) continue;/.test(src));
+check(
+  '读侧用 SETTINGS_SECRET_KEYS 过滤',
+  // 变量名可能是 k 或 key，放宽到 [A-Za-z_]\w*，但仍要求「用统一常量排除」这个语义
+  /if \(SETTINGS_SECRET_KEYS\.has\(\w+\)(\s*\|\|\s*[^)]+)?\) continue;/.test(src),
+);
 
 // 4) 写侧（忽略传入值）也用同一个集合
 check('写侧用 SETTINGS_SECRET_KEYS 过滤', /SETTINGS_SECRET_KEYS\.has\(key\)/.test(src));

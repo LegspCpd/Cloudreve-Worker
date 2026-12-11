@@ -339,7 +339,10 @@ adminRoutes.post('/settings', async (c) => {
   const wanted = Array.isArray(body.keys) ? body.keys.filter((k): k is string => typeof k === 'string') : null;
 
   // 密钥类不能回给前端（与保存时的 PROTECTED_KEYS 同源）。
-  const hidden = new Set(['secret_key', 'siteID', 'hash_id_salt']);
+  // 必须与保存侧用**同一个**集合。原来这里硬编码 ['secret_key','siteID',
+  // 'hash_id_salt']，而 POST /settings 过滤用的是 SETTINGS_SECRET_KEYS —— 两处
+  // 一旦漂移就会出现「存进去但读不回来」或「读回来却改不了」的错位。
+  const hidden = SETTINGS_SECRET_KEYS;
   const stored = ctx.settings.snapshot();
   const out: Record<string, string> = {};
 
@@ -352,7 +355,7 @@ adminRoutes.post('/settings', async (c) => {
 
   if (wanted && wanted.length > 0) {
     for (const key of wanted) {
-      if (hidden.has(key)) continue;
+      if (SETTINGS_SECRET_KEYS.has(key)) continue;
       out[key] = valueOf(key);
     }
     return ok(c, out);
@@ -363,11 +366,11 @@ adminRoutes.post('/settings', async (c) => {
   // 管理端设置页读 `values.siteURL` 得到 undefined，直接
   // `undefined.split(',')` 崩在渲染阶段（整页白屏）。
   for (const [key, value] of stored) {
-    if (hidden.has(key)) continue;
+    if (SETTINGS_SECRET_KEYS.has(key)) continue;
     out[key] = value;
   }
   for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
-    if (hidden.has(key) || key in out) continue;
+    if (SETTINGS_SECRET_KEYS.has(key) || key in out) continue;
     out[key] = value ?? '';
   }
   return ok(c, out);
