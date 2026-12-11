@@ -43,6 +43,25 @@ export interface SmtpMessage {
 const DEFAULT_STEP_TIMEOUT = 10_000;
 const DEFAULT_TOTAL_TIMEOUT = 25_000;
 
+/**
+ * SMTP 单行响应的长度上限。
+ *
+ * RFC 5321 §4.5.3.1.6 规定文本行最长 1000 字节（含 CRLF）。这里给到 8 KiB
+ * 是给个别不规范实现留余量，同时保证一个「只吐数据不发换行」的对端
+ * 不会把 buffer 撑爆 —— `withTimeout` 只约束单次 read() 的等待时间，
+ * 对「一直在超时内返回一小块、但永远不给 \r\n」这种进度式消耗无效。
+ */
+const MAX_LINE_BYTES = 8 * 1024;
+
+/**
+ * 一个 SMTP 响应允许的最大行数（含续行）。
+ *
+ * 续行（`250-xxx`）没有数量上限，末行（`250 xxx`）才会结束。对端可以一直
+ * 发续行不发末行，每行都在超时之内，整体却永远不会结束。100 行远超任何
+ * 真实服务器的响应（常见最多十几行）。
+ */
+const MAX_RESPONSE_LINES = 100;
+
 class SmtpError extends Error {
   constructor(
     message: string,
@@ -112,6 +131,17 @@ class SmtpConnection {
         this.buffer = this.buffer.subarray(idx + 2);
         return line;
       }
+      // ⚠️ 单行必须有长度上限。
+      //
+      // withTimeout 只约束**单次 read() 的等待时间**，不约束累计字节数。
+      // 一个持续吐数据但永远不发 \r\n 的对端（配置错误的中继、恶意服务器）
+      // 会让 this.buffer 无限增长直到把 Worker 内存吃光 —— 而且因为每次
+      // read() 都在超时之内返回，超时机制根本不会触发。
+      //
+      // RFC 5321 §4.5.3.1.6 规定文本行最长 1000 字节（含 CRLF）。
+      if (this.buffer.length > MAX_LINE_BYTES) {
+        throw new SmtpError('SMTP 响应行过长（服务器没有按 RFC 5321 换行）');
+      }
       const chunk = await withTimeout(this.reader.read(), this.timeoutMs, '服务器响应');
       if (chunk.done) {
         throw new SmtpError('SMTP 连接被服务器意外关闭');
@@ -132,6 +162,12 @@ class SmtpConnection {
     for (;;) {
       const line = await this.readLine();
       lines.push(line);
+      // 续行（"250-xxx"）没有数量上限，对端可以一直发下去。上限既防内存，
+      // 也防一个永远不给末行的服务器把整个请求挂死（每行都在超时内，
+      // withTimeout 拦不住这种"进度式"的慢速消耗）。
+      if (lines.length > MAX_RESPONSE_LINES) {
+        throw new SmtpError(`SMTP 响应超过 ${MAX_RESPONSE_LINES} 行（服务器没有给出结束行）`);
+      }
       if (line.length >= 4 && line[3] === '-') continue;
       const code = Number.parseInt(line.slice(0, 3), 10);
       return { code: Number.isFinite(code) ? code : -1, lines, text: lines.join('\n') };
