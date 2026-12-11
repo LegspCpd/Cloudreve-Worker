@@ -43,8 +43,15 @@ import { getSql } from '../db';
 
 const FENCE_DOMAIN = 'user';
 
-/** L1 内存存活时间。短 TTL：只吸收同一 isolate 内的突发并发。 */
-const L1_TTL_MS = 3_000;
+/**
+ * L1 内存存活时间。只吸收同一 isolate 内的突发并发。
+ *
+ * 原为 3 秒：首屏 6~8 个并发请求通常跨了 3 秒就全部回落到 colo/KV。用户行
+ * 同样是读多写少，写路径（`UserRepo` 的写方法）内部会 `evictUserCache`，
+ * 本 isolate 立刻生效；跨 isolate 本来就有 300 秒 colo 副本，所以拉长 L1
+ * 不会新增「改了看不到」的窗口，只是少打几次 L1.5。
+ */
+const L1_TTL_MS = 30_000;
 /**
  * L1.5（colo Cache API）新鲜期。低流量站点几乎每请求都是新 isolate，L1 的
  * 3s 内存窗口基本不命中 → 每请求都打一次远端 KV（180~560ms）。这一层与

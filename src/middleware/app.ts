@@ -183,8 +183,10 @@ export function appContext(): MiddlewareHandler<AppBindings> {
             user.group = g.group;
           }
           // 组变了 → 缓存必须失效，否则其他请求还会拿到「已过期但仍是高级组」
-          // 的用户，等于购买到期后权限没收回。
-          await invalidateUser(env, user.id);
+          // 的用户，等于购买到期后权限没收回。这一步只影响**其它**请求，
+          // 本次请求手里的 user 已经改好了，所以丢到 waitUntil 去做，
+          // 别为一次 KV 删除挡在响应前面。
+          waitUntil(invalidateUser(env, user.id).catch(() => undefined));
         } catch {
           // 回退失败保持现状，下个请求再试
         }

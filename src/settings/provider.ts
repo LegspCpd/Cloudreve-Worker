@@ -46,7 +46,7 @@ const COLO_CACHE_TTL_S = 3600;
 const COLO_MAX_AGE_S = 1800;
 
 /**
- * isolate 级内存缓存。
+ * isolate 级内存缓存，以及它的存活时间。
  *
  * 原来每个请求要读 **3 次** KV（`index.ts` 的自举标记读 + 中间件 `appContext`
  * 一次 + `resolveUser` 内一次），实测单次 KV get 200~500ms，等于白烧掉
@@ -55,9 +55,14 @@ const COLO_MAX_AGE_S = 1800;
  *
  * 失效链路：`invalidateSettings()` 同时清 KV 与内存（后台改设置后立即生效）；
  * TTL 兜底那些跨 isolate 的改动（另一个 isolate 改了设置，这边最多晚
- * `MEMORY_TTL` 秒看到）。
+ * `MEMORY_TTL_MS` 看到）。
+ *
+ * TTL 原来只有 5 秒，等于几乎没有内存层：设置是「读极多写极少」的数据，
+ * 5 秒窗口下几乎每几个请求就要回一次 colo/KV，白多出一次 1~500ms 的往返。
+ * 拉长到 60 秒不会让「改了设置看不到」变严重 —— 最坏情况与 colo 副本一致，
+ * 且管理端保存时就地失效。
  */
-const MEMORY_TTL_MS = 5000;
+const MEMORY_TTL_MS = 60_000;
 let memoryCache: { at: number; map: Map<string, string> } | null = null;
 
 /** Workers 的后台任务挂钩（必须传绑定好的方法，见 index.ts 的注释）。 */
@@ -125,6 +130,17 @@ export class SettingsProvider {
     const v = this.cache?.get(key);
     if (v !== undefined && v !== null && v !== '') return v;
     return DEFAULT_SETTINGS[key] ?? fallback;
+  }
+
+  /**
+   * 原始键值快照（只读副本）。
+   *
+   * 管理端 `POST /settings` 原来自己打一条 `SELECT name, value FROM settings`
+   * 全表查询，把已经加载好的这份缓存完全绕过去了 —— 管理页每次切 Tab 都是一
+   * 次跨区全表扫。这里把缓存暴露出来给它用。
+   */
+  snapshot(): Map<string, string> {
+    return new Map(this.cache ?? []);
   }
 
   getInt(key: string, fallback = 0): number {

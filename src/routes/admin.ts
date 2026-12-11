@@ -71,6 +71,7 @@ import { backfillMediaMeta } from '../services/media/backfill';
 import { signOauthState, verifyOauthState } from '../lib/oauthState';
 import { numericId, paginationArgs, paginationOf, unwrapBody } from './shared';
 import { toByteaLiteral, type Sql } from '../db';
+import { DEFAULT_SETTINGS } from '../settings/defaults';
 import type { HashIDCodec } from '../lib/hashid';
 import type { GroupRow, StoragePolicyRow } from '../db/types';
 
@@ -309,32 +310,48 @@ async function countAll(sql: Sql, table: string): Promise<number> {
 }
 
 /** 读取设置。对库里不存在的键回落到默认值（官方设置页请求的键集很大，
- *  未写过的键也必须返回初始值，否则表单显示为空，保存后的 diff 也不对）。 */
+ *  未写过的键也必须返回初始值，否则表单显示为空，保存后的 diff 也不对）。
+ *
+ *  走 `ctx.settings` 的多级缓存（内存 → colo → KV → DB），**不再自己打一条
+ *  全表 SELECT**：设置页每切一个 Tab 都要读一次，管理端原来每次都是一次
+ *  跨区全表扫 + JS 里过滤，既慢又绕过缓存。前端每个 Tab 只带本页的 `keys`，
+ *  这里按需返回对应的键（缺的补默认值），payload 也从「全量」降到一屏字段。 */
 adminRoutes.post('/settings', async (c) => {
   const ctx = ctxOf(c);
-  const body = (await c.req.json().catch(() => ({}))) as { keys?: string[] };
-  const sql = (await import('../db')).getSql(ctx.env);
-  const rows = (await sql`
-    SELECT name, value FROM settings WHERE deleted_at IS NULL ORDER BY name ASC
-  `) as { name: string; value: string | null }[];
+  const body = (await c.req.json().catch(() => ({}))) as { keys?: unknown };
+  const wanted = Array.isArray(body.keys) ? body.keys.filter((k): k is string => typeof k === 'string') : null;
 
-  const { DEFAULT_SETTINGS } = await import('../settings/defaults');
-  const out: Record<string, string> = {};
-  for (const r of rows) {
-    if (body.keys?.length && !body.keys.includes(r.name)) continue;
-    out[r.name] = r.value ?? '';
-  }
-  // 库里没有的键一律补默认值。原来只在「请求带了 keys」时补，前端不带 keys
-  // 就会拿到一个缺键的对象 —— 管理端设置页读 `values.siteURL` 得到 undefined，
-  // 直接 `undefined.split(',')` 崩在渲染阶段（整页白屏，报
-  // "Cannot read properties of undefined (reading 'split')"）。
-  // 新建库/老库缺哪一行完全看历史，不能指望「每个键都存在」。
-  // 密钥类不能回给前端，必须排除（与保存时的 PROTECTED_KEYS 同源）。
+  // 密钥类不能回给前端（与保存时的 PROTECTED_KEYS 同源）。
   const hidden = new Set(['secret_key', 'siteID', 'hash_id_salt']);
-  for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
-    if (hidden.has(k)) continue;
-    if (k in out) continue;
-    out[k] = v ?? '';
+  const stored = ctx.settings.snapshot();
+  const out: Record<string, string> = {};
+
+  /** 库里有值就用库里的（空串也算用户显式清空），否则补默认值。 */
+  const valueOf = (key: string): string => {
+    const raw = stored.get(key);
+    if (raw !== undefined) return raw;
+    return DEFAULT_SETTINGS[key] ?? '';
+  };
+
+  if (wanted && wanted.length > 0) {
+    for (const key of wanted) {
+      if (hidden.has(key)) continue;
+      out[key] = valueOf(key);
+    }
+    return ok(c, out);
+  }
+
+  // 不带 keys（老客户端 / 手工调用）：整份配置，缺键补默认值。
+  // 原来只在「请求带了 keys」时补，前端不带 keys 就会拿到一个缺键的对象 ——
+  // 管理端设置页读 `values.siteURL` 得到 undefined，直接
+  // `undefined.split(',')` 崩在渲染阶段（整页白屏）。
+  for (const [key, value] of stored) {
+    if (hidden.has(key)) continue;
+    out[key] = value;
+  }
+  for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
+    if (hidden.has(key) || key in out) continue;
+    out[key] = value ?? '';
   }
   return ok(c, out);
 });
