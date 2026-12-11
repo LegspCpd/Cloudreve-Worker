@@ -122,26 +122,27 @@ export function cachePublicAnonStore(): MiddlewareHandler<Bindings> {
       return;
     }
     const origin = new URL(c.req.url).origin;
+    // 先把「要发给浏览器的那一份」组装好，再拿它的副本去写缓存。
+    // 反过来（先写缓存再改头）会把 jsonResponse 的 no-store 一起写进边缘副本，
+    // 于是每个命中都是 no-store，浏览器每次导航都要重发一次。
+    const headers = new Headers(res.headers);
+    // 匿名站点配置与页脚脚本：内容跟具体用户无关，边缘已经存了一份，浏览器
+    // 也存一份能省掉每次导航的一个请求。30s 内改站点标题/图标不会立刻出现在
+    // 新标签页。分享目录列表不在此列：撤销分享要立刻生效。
+    if (CONFIG_RE.test(c.req.path) || c.req.path === FOOTER_PATH) {
+      headers.set('Cache-Control', 'public, max-age=30, stale-while-revalidate=120');
+    }
+    const out = new Response(res.body, { status: res.status, headers });
     // 这里刻意 await 而不是丢给 waitUntil：写缓存只多 1~3ms，而 waitUntil 一旦
     // 拿不到绑定好的方法就会静默丢写（缓存命中率恒 0，外部毫无迹象）。
     // 结果写进响应头，线上可以直接看出「存了没有、失败在哪一步」。
     const result = await edgeCachePutAwait(
       origin,
       cacheKeyOf(c, await shareEpochFor(c)),
-      res,
+      out.clone(),
       ttlOf(c),
     );
-    if (res.body && !res.bodyUsed) {
-      const headers = new Headers(res.headers);
-      headers.set('X-Edge-Cache', result);
-      // 匿名站点配置与页脚脚本：内容跟具体用户无关，边缘已经存了一份，浏览器
-      // 也存一份能省掉每次导航的一个请求（否则 jsonResponse 的 no-store 让
-      // 每次打开都重新发）。30s 内改站点标题/图标不会立刻出现在新标签页。
-      // 分享目录列表不在此列：撤销分享要立刻生效。
-      if (CONFIG_RE.test(c.req.path) || c.req.path === FOOTER_PATH) {
-        headers.set('Cache-Control', `public, max-age=30, stale-while-revalidate=120`);
-      }
-      c.res = new Response(res.body, { status: res.status, headers });
-    }
+    out.headers.set('X-Edge-Cache', result);
+    c.res = out;
   };
 }
