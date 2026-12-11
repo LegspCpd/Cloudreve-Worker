@@ -16,13 +16,13 @@ const script = m[1];
 
 let pass = 0;
 let fail = 0;
-function check(name, cond) {
+function check(name, cond, detail) {
   if (cond) {
     pass++;
     console.log('ok   ' + name);
   } else {
     fail++;
-    console.log('FAIL ' + name);
+    console.log('FAIL ' + name + (detail ? ` — ${detail}` : ''));
   }
 }
 

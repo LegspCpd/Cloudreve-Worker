@@ -162,12 +162,15 @@ jobs:
           node-version: '24.24.0'
           cache: npm
 
-      # The cache key hashes fetch-frontend.mjs (which pins the upstream COMMIT)
-      # and frontend-patches/: the frontend only changes through those two, so a
-      # hit reuses the bundle and skips the download or source build. Both deploy
-      # jobs share the same key to reuse what is saved here.
-      - name: Cache frontend bundle
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      # Restore and save are separate steps so a pull_request run can read the
+      # cache but never write it: otherwise a PR could populate the entry that
+      # the deploy jobs later restore and ship (CodeQL
+      # actions/cache-poisoning/direct-cache). The key hashes fetch-frontend.mjs
+      # (which pins the upstream COMMIT) and frontend-patches/, so the bundle
+      # only changes through those two.
+      - name: Restore frontend bundle
+        id: fe-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: frontend
           key: frontend-${{ hashFiles('scripts/fetch-frontend.mjs', 'frontend-patches/**') }}-${{ env.OPEN_VIP == '1' && 'b' || 'a' }}
@@ -180,6 +183,13 @@ jobs:
 
       - name: Assemble self-contained deploy directory
         run: node scripts/assemble-edgeone.mjs
+
+      - name: Save frontend bundle
+        if: github.event_name != 'pull_request' && steps.fe-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: frontend
+          key: ${{ steps.fe-cache.outputs.cache-primary-key }}
 
       - name: Validate artifact and platform config
         run: |
@@ -225,8 +235,10 @@ jobs:
           node-version: '24.24.0'
           cache: npm
 
-      - name: Cache frontend bundle
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      # Restore only: the deploy jobs must never be the ones writing a cache
+      # entry, and the bundle they need is the one the build job saved.
+      - name: Restore frontend bundle
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: frontend
           key: frontend-${{ hashFiles('scripts/fetch-frontend.mjs', 'frontend-patches/**') }}-${{ env.OPEN_VIP == '1' && 'b' || 'a' }}

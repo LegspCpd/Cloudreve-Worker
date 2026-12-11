@@ -194,7 +194,7 @@ try {
   // 以及「一个 folder 装多个文件」时按偏移切片。任何一处算错都会让字节对不上，
   // 所以直接比 Buffer 而不是比长度。
   console.log('\n[解压] 内容一致性');
-  for (const [label, name, args] of cases) {
+  for (const [label, name] of cases) {
     const archive = path.join(work, name);
     const reader = makeReader(archive);
     let ok = true;

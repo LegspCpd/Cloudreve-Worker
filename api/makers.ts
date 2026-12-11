@@ -96,7 +96,7 @@ export async function onRequest(context: { request: Request; env?: unknown }) {
   const safeHeaders = new Headers(raw.headers);
   safeHeaders.delete('CF-Connecting-IP');
 
-  let req = raw;
+  let req: Request;
   if (raw.method !== 'GET' && raw.method !== 'HEAD') {
     // 用受限读取替代裸 arrayBuffer：CL 虚报和 chunked 超限都在流里被拦下。
     // 这里在 Hono 之前，走不到统一 fail()，超限自己回真 413。

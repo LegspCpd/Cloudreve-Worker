@@ -122,8 +122,8 @@ const PERM = {
 };
 
 // 容量常量，与 application/constants/size.go 一致
-const GB = 1 << 30;
-const TB = 1 << 40;
+const GB = 2 ** 30;
+const TB = 2 ** 40;
 
 async function main() {
   const databaseUrl = loadDatabaseUrl();

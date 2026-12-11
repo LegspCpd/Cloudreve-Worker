@@ -170,11 +170,24 @@ function signedHeaderString(headers: Record<string, string>): string {
     .join('&');
 }
 
+/**
+ * 去掉末尾的 `/`。
+ *
+ * 不用 `s.replace(/\/+$/, '')`：那是有回溯的写法，遇到一长串 `/` 会退化成
+ * O(n²)（CodeQL js/polynomial-redos 报的就是它）。这里从尾部数，线性且不分配。
+ */
+function stripTrailingSlashes(s: string): string {
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 47 /* slash */) end -= 1;
+  return end === s.length ? s : s.slice(0, end);
+}
+
 /** 请求头里固定带的主站/节点信息。 */
 function baseHeaders(node: NodeRow, meta: NodeSiteMeta): Record<string, string> {
   return {
     'X-Cr-Site-Id': meta.siteId,
-    'X-Cr-Site-Url': meta.siteUrl.replace(/\/+$/, ''),
+    // 不用 `/\/+$/`：那是对未受控字符串的 O(n²) 回溯（CodeQL js/polynomial-redos）。
+    'X-Cr-Site-Url': stripTrailingSlashes(meta.siteUrl),
     'X-Cr-Version': meta.version,
     'X-Cr-Node-Id': String(node.id),
     'X-Cr-Correlation-Id': crypto.randomUUID(),

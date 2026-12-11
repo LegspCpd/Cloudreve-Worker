@@ -66,7 +66,11 @@ function makeDriver(type, settings = {}) {
 const realFetch = globalThis.fetch;
 let respond = () => new Response('{}', { status: 200 });
 globalThis.fetch = async (url, init) => {
-  return respond(url, init);
+  // `respond` is a zero-argument stub that every test replaces; passing the
+  // arguments through was dead code (CodeQL js/superfluous-trailing-arguments).
+  void url;
+  void init;
+  return respond();
 };
 
 try {

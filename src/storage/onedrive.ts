@@ -719,7 +719,9 @@ export class OneDriveDriver implements StorageDriver {
         // 目录不存在（可能已被删除）：跳过该目录继续
         pending.shift();
         nextLink = null;
-        if (!pending.length && !nextLink) break;
+        // `nextLink` 刚被置空，再判 `!nextLink` 是恒真的死条件（CodeQL
+        // js/trivial-conditional 报的就是它）。
+        if (!pending.length) break;
         continue;
       }
       if (!res.ok) {

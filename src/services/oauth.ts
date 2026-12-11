@@ -65,8 +65,14 @@ export function assertSafeRedirectUri(uri: string, allowExternal = false): void 
     throw new AppError(CodeParamErr, 'Invalid redirect URI');
   }
   const scheme = u.protocol;
-  if (scheme === 'javascript:' || scheme === 'data:' || scheme === 'file:') {
-    throw new AppError(CodeParamErr, 'Invalid redirect URI scheme');
+  // Allowlist, not a blocklist: `javascript:`, `data:`, `file:`, `vbscript:`,
+  // `blob:`, `chrome:` and whatever ships next all fall out for free. The only
+  // absolute schemes this deployment accepts are https, loopback http and the
+  // desktop client's own `cloudreve:` scheme (its relative callback is handled
+  // above and never reaches here).
+  const ALLOWED_SCHEMES = new Set(['https:', 'http:', 'cloudreve:']);
+  if (!ALLOWED_SCHEMES.has(scheme)) {
+    throw new AppError(CodeParamErr, `Invalid redirect URI scheme: ${scheme}`);
   }
   if (scheme === 'http:') {
     const host = u.hostname;
