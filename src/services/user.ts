@@ -42,14 +42,36 @@ import { generateTotpSecret, validateTotp } from '../lib/totp';
 import { MailService } from './mail';
 import { kvFor } from '../lib/kvRouter';
 
+/** 解析「指向本站」的绝对地址；同源才返回 URL，其余一律 null。 */
+function parseSameOriginUrl(value: string, siteUrl: string): URL | null {
+  if (!siteUrl) return null;
+  let target: URL;
+  let base: URL;
+  try {
+    target = new URL(value);
+    base = new URL(siteUrl);
+  } catch {
+    return null;
+  }
+  if (target.protocol !== 'https:' && target.protocol !== 'http:') return null;
+  return target.origin === base.origin ? target : null;
+}
+
 /** 头像对象键前缀：所有本地头像都落在 `avatar/<uid>/<时间戳>.<ext>`。 */
 const AVATAR_R2_PREFIX = 'r2://';
 const AVATAR_POLICY_PREFIX = 'policy://';
 
 /** `getAvatar` 的三种结果，见方法注释。 */
 export type AvatarResource =
-  | { kind: 'stream'; body: ReadableStream; contentType: string }
+  | { kind: 'stream'; body: ReadableStream; contentType: string; source?: string }
   | { kind: 'redirect'; url: string };
+
+/**
+ * 一段时间内不再尝试兜底扫描的「用户 + 引用」。彻底读不到的头像（对象真的
+ * 没了 / R2 没绑）不能每张图都去扫一遍所有策略，否则首屏几十个头像就是
+ * 几十次存储往返。
+ */
+const avatarMissUntil = new Map<string, number>();
 
 /**
  * 头像是否由本站存储托管。`r2://` 是旧格式（内置 R2），`policy://` 是
@@ -1260,38 +1282,45 @@ export class UserService {
       return null;
     };
 
-    if (user.avatar.startsWith(AVATAR_R2_PREFIX)) {
-      const key = user.avatar.slice(AVATAR_R2_PREFIX.length);
-      if (!isAvatarKeyForUser(key, uid)) return unreadable('reference points outside the user avatar prefix');
-      if (!this.ctx.env.R2) return unreadable('R2 is no longer bound to this deployment');
-      const obj = await this.ctx.env.R2.get(key);
-      if (!obj) return unreadable('object missing from R2');
-      return { kind: 'stream', body: obj.body, contentType: imageContentType(obj.httpMetadata?.contentType) };
+    // 本地引用（r2:// / policy://）：两种后端共用一个 key 语义，见 readAvatarPrimary。
+    const parsed = user.avatar.startsWith(AVATAR_POLICY_PREFIX) ? parseAvatarRef(user.avatar) : null;
+    const localKey = user.avatar.startsWith(AVATAR_R2_PREFIX)
+      ? user.avatar.slice(AVATAR_R2_PREFIX.length)
+      : parsed?.key ?? null;
+
+    if (localKey !== null) {
+      // key 必须落在**该用户自己的头像目录**下：avatar 字段可被写库途径改动，
+      // 只按前缀取对象等于「拿到同策略上任意对象的读权限」。同时也挡住 `..` / 空段。
+      if (!isAvatarKeyForUser(localKey, uid)) return unreadable('reference points outside the user avatar prefix');
+
+      const primary = await this.readAvatarPrimary(user.avatar, localKey, uid, unreadable);
+      if (primary) return { kind: 'stream', ...primary };
+
+      // 主路径读不到 —— 最常见的是「策略被删了重建（id 变了）」或「对象实际在
+      // 另一个后端上」。用同一个 key 把 R2 与其余策略扫一遍，能救回来的就顺手
+      // 把 users.avatar 改成可读的那个引用（自愈，下一次不用再扫）。
+      // 60 秒内同一个引用只扫一次：彻底读不到时不能每张头像都打一遍所有策略。
+      const missKey = `${uid}:${user.avatar}`;
+      if ((avatarMissUntil.get(missKey) ?? 0) > Date.now()) return null;
+      const recovered = await this.readAvatarKeyEverywhere(localKey, parsed?.policyId);
+      if (!recovered) {
+        if (avatarMissUntil.size < 500) avatarMissUntil.set(missKey, Date.now() + 60_000);
+        return null;
+      }
+      warnAvatarOnce(
+        `recovered:${missKey}`,
+        `[avatar] recovered user ${uid} avatar from ${recovered.source} (was ${user.avatar})`,
+      );
+      await this.ctx.users.updateProfile(uid, { avatar: recovered.ref }).catch(() => undefined);
+      return { kind: 'stream', body: recovered.body, contentType: recovered.contentType, source: recovered.source };
     }
 
-    if (user.avatar.startsWith(AVATAR_POLICY_PREFIX)) {
-      // 引用形如 `policy://<id>/avatar/<uid>/<ts>.<ext>`。key 必须落在
-      // **该用户自己的头像目录**下：avatar 字段可被写库途径改动，只按前缀取
-      // 对象等于「拿到同策略上任意对象的读权限」。同时也挡住 `..` / 空段。
-      const parsed = parseAvatarRef(user.avatar);
-      if (!parsed) return unreadable('malformed policy reference');
-      if (!isAvatarKeyForUser(parsed.key, uid)) {
-        return unreadable('reference points outside the user avatar prefix');
-      }
-      const policy = await this.ctx.policies.byId(parsed.policyId).catch(() => null);
-      if (!policy) return unreadable(`storage policy ${parsed.policyId} no longer exists`);
-      // driverFor 自己也可能抛（策略类型不支持 / 从节点配置缺失）。它是在
-      // `.get()` 之前求值的，只给 get 挂 catch 挡不住 —— 一旦抛出去就是 500，
-      // 浏览器那边只看到一张加载失败的头像。
-      let obj: { body: ReadableStream; contentType?: string } | null = null;
-      try {
-        obj = await this.ctx.driverFor(policy).get(parsed.key, null);
-      } catch (e) {
-        unreadable(`storage driver failed: ${describeError(e)}`);
-      }
-      // 注意这里再判一次：上面 catch 里已经把原因记进日志了。
-      if (!obj) return null;
-      return { kind: 'stream', body: obj.body, contentType: imageContentType(obj.contentType) };
+    // 老数据里 avatar 可能是**本站自己的绝对地址**（官方版把上传结果存成文件
+    // URL，而不是内部引用）。同源地址不构成「任意 URL 跳板」，直接转过去，
+    // 别让它掉成默认图。排除本接口自身，避免 302 指自己。
+    const sameOrigin = parseSameOriginUrl(user.avatar, this.ctx.settings.siteUrl);
+    if (sameOrigin && !sameOrigin.pathname.startsWith('/api/v4/user/avatar/')) {
+      return { kind: 'redirect', url: user.avatar };
     }
 
     // 外链头像（QQ / 第三方登录写入的 https 地址）：白名单内的直接让浏览器去取。
@@ -1301,16 +1330,88 @@ export class UserService {
     }
     try {
       const host = new URL(user.avatar).hostname;
-      warnAvatarOnce(
-        `get:host:${host}`,
-        `[avatar] external host "${host}" is not in avatar_external_hosts; serving the built-in avatar for user ${uid}`,
-      );
+      // 同源地址（比如指向本接口自己的老数据）不算「外链被白名单拦下」，
+      // 别用这条 warn 误导管理员去改 avatar_external_hosts。
+      if (!sameOrigin) {
+        warnAvatarOnce(
+          `get:host:${host}`,
+          `[avatar] external host "${host}" is not in avatar_external_hosts; serving the built-in avatar for user ${uid}`,
+        );
+      }
     } catch {
       /* 非法 URL：同样走内置默认头像 */
     }
     return null;
   }
 
+  /** 按引用里声明的后端读一次（不做任何兜底）。失败原因写日志。 */
+  private async readAvatarPrimary(
+    ref: string,
+    key: string,
+    uid: number,
+    unreadable: (reason: string) => null,
+  ): Promise<{ body: ReadableStream; contentType: string; source: string } | null> {
+    if (ref.startsWith(AVATAR_R2_PREFIX)) {
+      if (!this.ctx.env.R2) return unreadable('R2 is no longer bound to this deployment');
+      const obj = await this.ctx.env.R2.get(key).catch(() => null);
+      if (!obj) return unreadable('object missing from R2');
+      return { body: obj.body, contentType: imageContentType(obj.httpMetadata?.contentType), source: 'r2' };
+    }
+    const parsed = parseAvatarRef(ref);
+    if (!parsed) return unreadable('malformed policy reference');
+    const policy = await this.ctx.policies.byId(parsed.policyId).catch(() => null);
+    if (!policy) return unreadable(`storage policy ${parsed.policyId} no longer exists`);
+    // driverFor 自己也可能抛（策略类型不支持 / 从节点配置缺失）。它是在
+    // `.get()` 之前求值的，只给 get 挂 catch 挡不住 —— 一旦抛出去就是 500，
+    // 浏览器那边只看到一张加载失败的头像。
+    try {
+      const obj = await this.ctx.driverFor(policy).get(key, null);
+      if (!obj) return unreadable('object missing from the storage policy');
+      return { body: obj.body, contentType: imageContentType(obj.contentType), source: `policy:${policy.id}` };
+    } catch (e) {
+      return unreadable(`storage driver failed: ${describeError(e)}`);
+    }
+  }
+
+  /**
+   * 兜底：用同一个 key 依次尝试 R2 与其它存储策略。
+   *
+   * 覆盖两类真实事故：策略被删了重建（`policy://<id>` 里的 id 变了，对象还在
+   * 同一个桶里）、以及对象本来就在另一个后端上。返回 `ref` 供调用方自愈。
+   */
+  private async readAvatarKeyEverywhere(
+    key: string,
+    skipPolicyId?: number,
+  ): Promise<{ body: ReadableStream; contentType: string; source: string; ref: string } | null> {
+    if (this.ctx.env.R2) {
+      const obj = await this.ctx.env.R2.get(key).catch(() => null);
+      if (obj) {
+        return {
+          body: obj.body,
+          contentType: imageContentType(obj.httpMetadata?.contentType),
+          source: 'r2',
+          ref: `${AVATAR_R2_PREFIX}${key}`,
+        };
+      }
+    }
+    const policies = await this.ctx.policies.list().catch(() => []);
+    // 上限 12 条：头像读取不能变成一次全站扫描（策略多的部署交给管理员排查）。
+    for (const policy of policies.slice(0, 12)) {
+      if (policy.id === skipPolicyId) continue;
+      const obj = await this.ctx.driverFor(policy)
+        .get(key, null)
+        .catch(() => null);
+      if (obj) {
+        return {
+          body: obj.body,
+          contentType: imageContentType(obj.contentType),
+          source: `policy:${policy.id}`,
+          ref: `${AVATAR_POLICY_PREFIX}${policy.id}/${key}`,
+        };
+      }
+    }
+    return null;
+  }
   // -------------------------------------------------------------------------
   // 管理：用户列表
   // -------------------------------------------------------------------------

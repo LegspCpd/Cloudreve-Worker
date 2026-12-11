@@ -402,7 +402,7 @@ Workers Builds 会在仓库有新提交时自动重新部署。你是 fork 的�
 | 打开是「后端已就绪」纯文本页 | 前端没构建成功。看构建日志里 fetch-frontend 那步，重新部署一次 |
 | 登录完立刻被登出、刷新令牌失败 | 检查 `DATABASE_URL` 通不通；配了多库的话确认没误开 `DB_FAILOVER` |
 | 上传报 `No policy selected` | 用户组没绑存储策略。组未绑时会回落到站点默认策略；如果站点**一条策略都没有**，先去后台建一条（或绑 R2），否则注册能成、上传和头像全挂 |
-| 头像变成默认图（首字母色块） | 现在**没有头像时会由站点自己画一个 SVG**（昵称首字母 + 稳定配色），不再 302 去 gravatar —— gravatar 在大陆连不上，以前「没传头像 = 破图」就是这么来的。想恢复 gravatar 兜底：后台写 `avatar_gravatar_enabled=1` 并配好 `gravatar_server`。如果用户明明传过头像却显示默认图，日志里搜 `[avatar]`，会写明是白名单拦了外链、策略被删、R2 解绑还是对象丢失 |
+| 传过头像却显示默认图 / 首字母色块 | 先看响应头 `X-Avatar-Source` 和日志里的 `[avatar]`：`r2` = 内置 R2 出图，`policy:<id>` = 某条策略出图，没这个头就是走了默认头像。日志会写明原因（`R2 is no longer bound` = 绑定被摘了，`storage policy N no longer exists` = 策略被删/重建，`object missing` = 对象真没了）。**策略重建（id 变了）或对象在另一个后端时，接口会用同一个 key 扫一遍 R2 + 其它策略自动救回并把 `users.avatar` 改成可读的引用**（日志 `recovered ... from`），所以只有「对象已被删 / R2 绑定真的没了」才需要人工处理 |
 | 外链头像（QQ / GitHub）不显示 | 先确认域名在 `avatar_external_hosts`（默认放行 qlogo.cn / qq.com / gtimg.cn / avatars.githubusercontent.com / googleusercontent.com / gravatar.com / cdn.discordapp.com / pbs.twimg.com）。接口现在会 302 到该外链；不在名单里的一律回落到内置默认头像并打一条 `[avatar]` warn |
 | 换完头像其它页面还是旧图 | 官方前端部分位置直接请求 `/user/avatar/:id`（不带版本参数）。这类地址现在缓存 60 秒（带 `?v=` / `?key=` 的版本化地址缓存一天） |
 | 大文件传不上 | Workers 请求体有上限，大文件得走分片；顺带看下存储策略的分片配置 |

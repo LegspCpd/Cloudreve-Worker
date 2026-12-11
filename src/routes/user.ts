@@ -163,7 +163,13 @@ userRoutes.get('/avatar/:id', async (c) => {
 
   if (avatar) {
     return new Response(avatar.body, {
-      headers: { 'Content-Type': avatar.contentType, 'Cache-Control': cacheControl },
+      headers: {
+        'Content-Type': avatar.contentType,
+        'Cache-Control': cacheControl,
+        // 出图用的是哪个后端（r2 / policy:<id> / 兜底恢复后的那个）。排查
+        // 「头像突然读不出来」时不用登录后台就能看出来源。
+        ...(avatar.source ? { 'X-Avatar-Source': avatar.source } : {}),
+      },
     });
   }
 
