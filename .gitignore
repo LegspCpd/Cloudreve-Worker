@@ -51,3 +51,6 @@ node_*.txt
 edgeone-publish/
 dist-server/
 esa-publish/
+
+# local scratch files (issue/PR JSON dumps while diagnosing)
+.tmp-*

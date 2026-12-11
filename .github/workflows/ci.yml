@@ -110,9 +110,16 @@ jobs:
             exit 0
           fi
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            echo "::error::cloud-functions/[[default]].js is stale - rebuild it and commit the result"
+            # A PR is not required to carry the artifact: the push-to-main run
+            # regenerates and commits it, and PR guard rejects any diff that
+            # touches cloud-functions/. Failing here made the two checks
+            # unsatisfiable at the same time (issue #18) - a PR that changed
+            # src/ could never go green either way. Warn instead, and still
+            # publish the SHA the downstream jobs expect.
+            echo "::warning::cloud-functions/[[default]].js is stale in this PR - expected; the post-merge run regenerates and commits it"
             git --no-pager diff --stat -- 'cloud-functions/[[default]].js'
-            exit 1
+            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"

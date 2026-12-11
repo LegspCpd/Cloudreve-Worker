@@ -377,6 +377,79 @@ jobs:
           category: '/language:javascript-typescript'
 
   # -------------------------------------------------------------------------
+  # CodeQL for workflow files
+  #
+  # The JS/TS scan above cannot see YAML. Workflows are where untrusted input
+  # (`github.event.pull_request.title`, issue bodies, branch names) gets
+  # interpolated straight into `run:` blocks, which is command injection with
+  # the runner's token. Both of this repo's silent CI failures so far were
+  # workflow-level (pull_request_target blocked, workflow_run self-listen), so
+  # this file deserves its own parser.
+  # -------------------------------------------------------------------------
+  codeql-actions:
+    name: CodeQL (workflows)
+    if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - name: Is it Monday?
+        id: when
+        if: github.event_name == 'schedule'
+        run: |
+          if [ "$(date -u +%u)" = "1" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.when.outputs.run != 'false'
+        with:
+          persist-credentials: false
+
+      - uses: github/codeql-action/init@v3
+        if: steps.when.outputs.run != 'false'
+        with:
+          languages: actions
+          build-mode: none
+          queries: security-extended
+
+      - uses: github/codeql-action/analyze@v3
+        if: steps.when.outputs.run != 'false'
+        with:
+          category: '/language:actions'
+
+  # -------------------------------------------------------------------------
+  # Dependency audit (schedule / dispatch)
+  #
+  # dependency-review only looks at the dependencies a PR *changes*. An advisory
+  # published after the merge is invisible to it, so audit what is actually
+  # installed once a week.
+  # -------------------------------------------------------------------------
+  deps-audit:
+    name: Dependency audit
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24.24.0'
+
+      - name: npm audit (high and above)
+        # Dev dependencies are excluded: they never ship to the Worker, and
+        # esbuild/vite advisories would otherwise turn this red every week.
+        run: npm audit --omit=dev --audit-level=high
+
+  # -------------------------------------------------------------------------
   # Secret scan (push / pull_request / dispatch / Mondays)
   # -------------------------------------------------------------------------
   secret-scan:
