@@ -93,6 +93,7 @@
     "test:share-rules": "node test/share-rules-contract.mjs",
     "test:exif-isolation": "node test/exif-isolation-contract.mjs",
     "test:mp4-robust": "node test/mp4-robust-contract.mjs",
+    "test:media-fuzz": "node test/media-fuzz-contract.mjs",
     "test:onedrive-length": "node test/onedrive-length-contract.mjs",
     "test:auth-epoch": "node scripts/test-auth-epoch.mjs",
     "test:security-parity": "node scripts/test-security-parity.mjs",
