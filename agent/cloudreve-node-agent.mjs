@@ -474,24 +474,22 @@ async function handle(req, res) {
       return;
     }
 
-    const existed = fs.existsSync(abs);
-    if (existed && body.overwrite !== true) {
-      sendEnvelope(res, 40001, 'placeholder file already exist');
-      return;
-    }
-
+    // 不再先 existsSync 再开文件：那两次系统调用之间另一个请求可能已经建好
+    // 占位文件，`w` 会把它的内容截成 0 字节（CodeQL js/file-system-race 报的
+    // 就是这个 check-then-use）。改成让内核判定：
+    //   `wx` 只在文件不存在时成功，EEXIST 说明占位已存在 —— 此时按 overwrite
+    //   语义决定是覆盖还是回 40001，判断只有这一个来源，没有时间窗。
     await fsp.mkdir(path.dirname(abs), { recursive: true });
     // 预分配：先把文件撑到目标大小，后续分片按偏移写入。
-    //
-    // 不用「existsSync 然后 open('w')」：两次调用之间另一个请求可能已经建好
-    // 占位文件，`w` 会把它的内容截成 0 字节（CodeQL js/file-system-race）。
-    // 先用 `wx` 让内核做「不存在才创建」的判断，EEXIST 时再按 overwrite
-    // 语义决定：允许覆盖才用 `w`，否则把冲突抛给调用方。
     let fh;
     try {
       fh = await fsp.open(abs, 'wx');
     } catch (e) {
-      if (e && e.code === 'EEXIST' && body.overwrite === true) {
+      if (e && e.code === 'EEXIST') {
+        if (body.overwrite !== true) {
+          sendEnvelope(res, 40001, 'placeholder file already exist');
+          return;
+        }
         fh = await fsp.open(abs, 'w');
       } else {
         throw e;
