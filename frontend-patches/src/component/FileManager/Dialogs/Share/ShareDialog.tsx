@@ -1,4 +1,14 @@
-import { Box, Checkbox, Collapse, DialogContent, IconButton, Stack, Tooltip, useTheme } from "@mui/material";
+import {
+  Box,
+  Checkbox,
+  Collapse,
+  DialogContent,
+  IconButton,
+  Stack,
+  Tooltip,
+  Typography,
+  useTheme,
+} from "@mui/material";
 import dayjs from "dayjs";
 import { TFunction } from "i18next";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
@@ -14,12 +24,15 @@ import { FilledTextField, SmallFormControlLabel } from "../../../Common/StyledCo
 import DraggableDialog from "../../../Dialogs/DraggableDialog.tsx";
 import CopyOutlined from "../../../Icons/CopyOutlined.tsx";
 import Share from "../../../Icons/Share.tsx";
+import Tag from "../../../Icons/Tag.tsx";
 import { FileManagerIndex } from "../../FileManager.tsx";
 import ShareSettingContent, { downloadOptions, expireOptions, ShareSetting } from "./ShareSetting.tsx";
 
 const initialSetting: ShareSetting = {
   expires_val: expireOptions[2],
   downloads_val: downloadOptions[0],
+  note_enabled: false,
+  note: "",
 };
 
 interface ShareLinkPassword {
@@ -34,6 +47,8 @@ const shareToSetting = (share: ShareModel, t: TFunction): ShareSetting => {
     use_custom_password: true,
     share_view: share.share_view,
     show_readme: share.show_readme,
+    note_enabled: !!share.note,
+    note: share.note ?? "",
     disable_download: share.disable_download,
     writable: share.writable,
     acl_users: (share.acl?.users ?? []).join(", "),
@@ -222,6 +237,23 @@ const ShareDialog = () => {
                           },
                         }}
                       />
+                      {setting.note_enabled && setting.note?.trim() && (
+                        <Box
+                          sx={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 0.75,
+                            px: 0.5,
+                            color: "text.secondary",
+                            minWidth: 0,
+                          }}
+                        >
+                          <Tag sx={{ fontSize: 14, flexShrink: 0, opacity: 0.8 }} />
+                          <Typography variant="caption" noWrap>
+                            {setting.note.trim()}
+                          </Typography>
+                        </Box>
+                      )}
                       {shareLinkPassword.password && (
                         <>
                           <Collapse in={!includePassword}>

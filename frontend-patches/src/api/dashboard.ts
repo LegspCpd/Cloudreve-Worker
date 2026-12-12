@@ -560,6 +560,11 @@ export interface Share extends CommonMixin {
   downloads?: number;
   expires?: string;
   remain_downloads?: number;
+  props?: {
+    share_view?: boolean;
+    show_read_me?: boolean;
+    note?: string;
+  };
   edges: {
     user?: User;
     file?: File;

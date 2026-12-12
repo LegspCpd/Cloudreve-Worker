@@ -1,4 +1,4 @@
-// 基于上游 83621f04 的 vite.config.ts，改动只有 workbox 的预缓存范围。
+// 基于上游 092c1f54 的 vite.config.ts，改动只有 workbox 的预缓存范围。
 //
 // ⚠️ 这是整文件覆盖：上游以后改了这个文件，必须把改动合并进来，否则会被本文件盖掉。
 import react from "@vitejs/plugin-react-swc";

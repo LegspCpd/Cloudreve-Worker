@@ -94,6 +94,7 @@ export interface Share {
   source_uri?: string;
   password?: string;
   show_readme?: boolean;
+  note?: string;
   /** 付费分享价格（积分）。0 表示免费分享。 */
   score?: number;
   /** 当前登录用户是否已购买该分享（仅登录且有价格时返回）。 */
@@ -316,6 +317,7 @@ export interface ShareCreateService {
   expire?: number;
   share_view?: boolean;
   show_readme?: boolean;
+  note?: string;
   /** 禁止下载 */
   disable_download?: boolean;
   /** 允许访客写入 */

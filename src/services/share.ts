@@ -18,6 +18,7 @@ import {
   isShareExpired,
   isShareInvalid,
   normalizeShareAcl,
+  sanitizeShareNote,
   shareAclAllows,
   type ShareAcl,
 } from './share-rules';
@@ -50,6 +51,8 @@ export interface ShareCreateParams {
   expire?: number;
   share_view?: boolean;
   show_readme?: boolean;
+  /** 属主私人备注（仅属主可见，最长 100 字）。 */
+  note?: string;
   /** 付费分享价格（积分）。省略或 <=0 表示免费分享。 */
   score?: number;
   /** 禁止下载：分享页不给下载入口，下载接口拒绝。 */
@@ -88,6 +91,8 @@ export interface ShareResponse {
   is_private?: boolean;
   password?: string;
   share_view?: boolean;
+  /** 属主私人备注（仅属主可见） */
+  note?: string;
   /** 禁止下载（仅属主可见） */
   disable_download?: boolean;
   /** 允许访客写入（仅属主可见） */
@@ -166,6 +171,9 @@ export class ShareService {
     // 上限防御：避免有人填极大值把下载者积分一次性扣爆
     if (score > 1_000_000_000) throw Err.param('Score is too large');
 
+    const note = sanitizeShareNote(params.note);
+    if (note === null) throw Err.param('Note must be at most 100 characters');
+
     const acl = normalizeShareAcl(this.decodeAclIds(params.acl));
     const share = await this.ctx.shares.create({
       fileId: file.id,
@@ -179,6 +187,7 @@ export class ShareService {
         show_read_me: params.show_readme === true,
         disable_download: params.disable_download === true,
         writable: params.writable === true,
+        ...(note !== undefined ? { note } : {}),
         ...(acl ? { acl } : {}),
       },
     });
@@ -261,6 +270,12 @@ export class ShareService {
     // 所以先铺开旧值，再按「传了才改」的语义叠上去。
     const prev = (share.props ?? {}) as ShareProps;
     const nextProps: ShareProps = { ...prev };
+    // 备注走「整份重建」语义（对齐上游 CreateOrUpdateShare 每次按 Note 覆盖 props）：
+    // 新版前端关闭备注或清空时会发 note=undefined，这里必须把它删掉而不是保留旧值。
+    const note = sanitizeShareNote(params.note);
+    if (note === null) throw Err.param('Note must be at most 100 characters');
+    if (note !== undefined) nextProps.note = note;
+    else delete nextProps.note;
     if (params.share_view !== undefined) nextProps.share_view = params.share_view === true;
     if (params.show_readme !== undefined) nextProps.show_read_me = params.show_readme === true;
     if (params.disable_download !== undefined) {
@@ -594,6 +609,8 @@ export class ShareService {
     if (isOwner) {
       res.is_private = Boolean(share.password);
       res.share_view = share.props?.share_view === true;
+      // 属主私人备注：与上游 explorer.BuildShare 一样只在属主视角下发。
+      if (share.props?.note) res.note = share.props.note;
       res.disable_download = share.props?.disable_download === true;
       res.writable = share.props?.writable === true;
       // 白名单只对属主下发 —— 访客拿到用户 id 列表等于泄露内部用户表。

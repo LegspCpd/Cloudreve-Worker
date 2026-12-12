@@ -93,3 +93,18 @@ export function normalizeShareAcl(raw: unknown): ShareAcl | undefined {
   if (users.length === 0 && groups.length === 0) return undefined;
   return { users, groups };
 }
+
+/**
+ * 属主私人备注清洗（上游 4.20 / e6f73d5b 的 `sanitizeShareNote`）：
+ * 换行折成空格、首尾空白去掉。上游 `ShareCreateParam.Note` 带 `max=100`
+ * 校验，超长不是截断而是拒绝 —— 这里返回 null 让调用方报参数错误。
+ * 非字符串输入也按非法处理，避免对象/数组混进 JSONB。
+ */
+export function sanitizeShareNote(note: unknown): string | undefined | null {
+  if (note === undefined || note === null || note === '') return undefined;
+  if (typeof note !== 'string') return null;
+  const cleaned = note.replace(/\r\n|\r|\n/g, ' ').trim();
+  if (!cleaned) return undefined;
+  if (cleaned.length > 100) return null;
+  return cleaned;
+}
