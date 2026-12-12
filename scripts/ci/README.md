@@ -11,7 +11,9 @@ Used by `.github/workflows/checks.yml` (one workflow, jobs split by event type).
 | `issue-triage.mjs` | `checks.yml` job `triage` (`issues`) | kind labels, template completeness, possible duplicates |
 | `issue-verify.mjs` | `checks.yml` job `triage` (`issues`) | reads the source the report names, asks a model yes/no, answers in one short comment |
 | `lib/github.mjs` | — | minimal REST client (fetch + backoff retry + pagination) |
+| `lib/workflow-audit.mjs` | — | pure privilege review of a workflow's contents; used by `pr-guard.mjs` on the PR's own copy so workflow edits need no manual label |
 | `lib/ai.mjs` | — | one JSON answer from any OpenAI-compatible API (`AI_API_KEY`, optional `AI_BASE_URL` / `AI_MODEL`) |
+| `../test/workflow-audit.mjs` | `checks.yml` job `tests` (via `for f in test/*.mjs`) | contract tests for the automatic workflow review (escalation patterns caught, clean edits pass) |
 
 The PR guard is two-step because GitHub blocks `pull_request_target` on public
 repos by default since 2026-12-02 (startup_failure with zero jobs, and no REST
