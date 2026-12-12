@@ -110,8 +110,9 @@ import { coloCacheDelete, coloCacheGetJson, coloCachePutJson } from '../lib/colo
  * 「页 × 页大小 × 排序字段 × 方向 × typeFilter」组合而成，永远枚举不完。
  * 纪元只关心「这个目录被改过」，不关心缓存里存了多少种视图。
  *
- * 进程内 Map 是主副本（isolate 内存，读写零成本），同时写一份到 colo 让
- * 同节点其它 isolate 也能感知。Map 被回收时从 colo 拉回，最多退化成 0。
+ * 进程内 Map 只是**本 isolate 的加速层**；真值在 colo 里，每次 dirEpochOf 都会读
+ * （1~3ms，colo 内内存级）。这样别的 isolate 递增纪元后，本 isolate 立刻能看到，
+ * 而不是等缓存 TTL 自然过期。
  */
 const dirEpoch = new Map<string, number>();
 import { normalizeFile } from '../db/repo';
@@ -952,14 +953,30 @@ export class FileSystemService {
     return `direpoch:${ownerId ?? '-'}:${dirId ?? '-'}`;
   }
 
-  /** 读当前纪元；本地没有就从 colo 拉一次（跨 isolate 共享）。 */
+  /**
+   * 读当前纪元。
+   *
+   * ⚠️ **每次都读 colo**，不能「本地有值就直接返回」。
+   *
+   * 之前那样写有个真实缺陷（reviewer 指出）：纪元是 per-directory 的，写操作发生在
+   * 某个 isolate 里。如果本 isolate 缓存了纪元 N，而另一个 isolate 把该目录改成
+   * N+1，本 isolate 仍会返回 N —— 于是它继续命中纪元 N 下的旧数据键，直到 8s TTL。
+   * 也就是说 colo 里的那份只有「冷 isolate」会读到，注释里「让同节点其它 isolate
+   * 也能感知」的说法对热 isolate 并不成立。
+   *
+   * 现在：先读 colo（1~3ms，colo 内内存级），和本地取较大值。写入路径的本地
+   * 递增不会因为 colo 里还是旧值而回退（取 max），跨 isolate 的递增也能立刻被
+   * 看到。读失败就当 0 —— 最坏退化成「只能看到本地递增」，不比之前更差。
+   */
   private async dirEpochOf(ownerId: number | null, dirId: number | null): Promise<number> {
     const key = this.dirEpochKey(ownerId, dirId);
-    const local = dirEpoch.get(key);
-    if (local !== undefined) return local;
+    const local = dirEpoch.get(key) ?? 0;
     const remote = await coloCacheGetJson<number>(key, 60);
-    const value = typeof remote === 'number' && Number.isFinite(remote) ? remote : 0;
-    dirEpoch.set(key, value);
+    const remoteValue =
+      typeof remote === 'number' && Number.isFinite(remote) ? remote : 0;
+    // 取较大值：本 isolate 刚递增过而 colo 还没写回时，不能因为读到旧值就回退。
+    const value = Math.max(local, remoteValue);
+    if (value !== local) dirEpoch.set(key, value);
     return value;
   }
   private async cachedList(

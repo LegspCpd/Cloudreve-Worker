@@ -36,6 +36,23 @@ const check = (label, ok, detail) => { if (ok) { passed += 1; console.log('ok  '
   check('缓存键仍含 typeFilter', keyLine.includes('typeFilter'));
   check('缓存键仍含 pageSize', keyLine.includes('params.pageSize'));
   check('epoch 来自 dirEpochOf', /const epoch = await this\.dirEpochOf\(/.test(code));
+
+  // --- 跨 isolate 可见性（reviewer 指出：本地有值就返回，会让 colo 写只对冷 isolate 有用）---
+  // 抽 dirEpochOf 的方法体单独看，才能判断「有没有提前 return」
+  const ofStart = code.indexOf('private async dirEpochOf');
+  const ofBody = ofStart >= 0 ? code.slice(ofStart, ofStart + 900) : '';
+  check('找到 dirEpochOf 方法体', ofBody.length > 100, 'len=' + ofBody.length);
+  check('dirEpochOf 每次都读 colo（不因本地有值而短路）',
+    /coloCacheGetJson/.test(ofBody));
+  // 关键：方法体里不应有任何「拿到 local 就 return」的分支
+  check('方法体里没有基于本地值的提前 return',
+    !/if \(dirEpoch\.has\(key\)\) return/.test(ofBody) &&
+    !/if \(local !== undefined\) return/.test(ofBody),
+    (ofBody.match(/return local;/g) || []).length + ' `return local` found');
+  check('不再有 local !== undefined 即返回的短路',
+    !/const local = dirEpoch\.get\(key\);\s*\n\s*if \(local !== undefined\) return local;/.test(code));
+  check('取本地与 colo 的较大值（本地递增不回退）',
+    /Math\.max\(local, remoteValue\)/.test(code));
 }
 
 // --- 3. 行为模拟：任意组合在纪元递增后都 miss ---
