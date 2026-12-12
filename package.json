@@ -103,6 +103,7 @@
     "test:archive-count": "node test/archive-count-contract.mjs",
     "test:windows-dav": "node test/windows-dav-contract.mjs",
     "test:quota-refund": "node test/quota-refund-contract.mjs",
+    "test:search-7z-guards": "node test/search-7z-guards-contract.mjs",
     "test:onedrive-length": "node test/onedrive-length-contract.mjs",
     "test:auth-epoch": "node scripts/test-auth-epoch.mjs",
     "test:security-parity": "node scripts/test-security-parity.mjs",
