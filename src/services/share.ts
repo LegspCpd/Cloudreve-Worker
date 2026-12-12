@@ -26,6 +26,7 @@ import type { FileRow, GroupRow, ShareProps, ShareRow, UserRow } from '../db/typ
 import { FileType, GroupPermission } from '../lib/boolset';
 import {
   AppError,
+  CodeAnonymouseAccessDenied,
   CodeIncorrectPassword,
   CodeRateLimited,
   CodeFeatureNotEnabled,
@@ -416,26 +417,23 @@ export class ShareService {
       return;
     }
 
-    const buyer = await this.ctx.users.byId(user.id);
-    if (!buyer) throw Err.userNotFound();
-    const buyerCredit = Number(buyer.settings?.credit ?? 0);
-    if (buyerCredit < score) {
+    // 扣款 + 记购买 + 给卖方入账是**一条 SQL**（deductForSharePurchase）。
+    // 原来分三步（记购买 → 转账 → 失败撤销），中间有个真实的窗口：购买记录
+    // 已落库但钱还没转，并发的 /share/save 看到 hasPurchased()=true 就放行，
+    // 用户先把文件拿走；随后转账失败记录被撤，等于免费拿到。三步还可能被
+    // 切断在任意一步。
+    const result = await this.ctx.shares.deductForSharePurchase(
+      shareId,
+      user.id,
+      share.user_shares,
+      score,
+    );
+    if (result === 'already') return; // 幂等：已经买过
+    if (result === 'insufficient') {
       throw new AppError(CodeInsufficientCredit, 'Insufficient credit to purchase this share');
     }
-
-    // 顺序：先占坑记购买（唯一约束挡并发重放），再转账。
-    // 转账是**一条语句**同时扣买方、加卖方，不存在「扣了但没给」的中间态；
-    // 没成的话把购买记录撤掉，让用户能重试 —— 记录留着会变成「已购买但从没付钱」。
-    const recorded = await this.ctx.shares.addPurchase(shareId, user.id, score);
-    if (!recorded) return; // 并发重复请求，幂等成功
-
-    const moved = await this.ctx.users.transferCredit(user.id, share.user_shares, score);
-    if (moved !== 'ok') {
-      await this.ctx.shares.removePurchase(shareId, user.id).catch(() => undefined);
-      if (moved === 'insufficient') {
-        throw new AppError(CodeInsufficientCredit, 'Insufficient credit to purchase this share');
-      }
-      // payee_missing：属主在查询之后被删了，转账已自动回滚
+    if (result === 'payee_missing') {
+      // 属主在查询之后被删了；语句整体未生效，什么都没扣
       throw Err.param('Share owner no longer exists');
     }
 
@@ -779,6 +777,37 @@ export class ShareService {
     if (isShareInvalid(share, file, owner, ownerGroup)) throw Err.shareNotFound();
 
     const isOwner = this.ctx.user !== undefined && this.ctx.user.id === share.user_shares;
+
+    // 访问白名单：必须与导航器（fs.ts resolveShare）和 info() 完全一致。
+    // 这里原来漏了这道闸门 —— /share/save 是独立入口，解析源文件时直接读
+    // share.file_shares，于是名单外的人能靠「转存」把整个文件复制进自己的
+    // 网盘再从自己空间下载，白名单形同虚设（越权读取）。
+    if (
+      !shareAclAllows(share.props?.acl as ShareAcl | undefined, this.ctx.user
+        ? { id: this.ctx.user.id, groupId: this.ctx.user.group.id }
+        : null, share.user_shares)
+    ) {
+      throw Err.shareNotFound();
+    }
+
+    // 非本人访问需要「分享下载」权限（原版 share_navigator.go:159-173）。
+    // 与上面的白名单同理：缺了它，被管理员关掉 ShareDownload 的用户组
+    // 仍可通过转存拿到文件。
+    if (!isOwner) {
+      const perms = await this.ctx.viewerPermissions();
+      if (!perms.enabled(GroupPermission.ShareDownload)) {
+        if (this.ctx.isAnonymous) {
+          throw new AppError(
+            CodeAnonymouseAccessDenied,
+            "You don't have permission to access share links",
+          );
+        }
+        throw new AppError(
+          CodeNoPermissionErr,
+          "You don't have permission to access share links",
+        );
+      }
+    }
     if (share.password && !isOwner && (password ?? '') !== share.password) {
       // /share/save 是独立的匿名入口，导航器那条限速管不到这里；不补就是
       // 一个无限速的爆破口（和 share/info 同款问题，同款药方）。
@@ -826,11 +855,6 @@ export class ShareService {
     if (share.props?.disable_download === true) {
       throw new AppError(CodeNoPermissionErr, 'Download is disabled for this share');
     }
-    // 限次分享：已经用完了就不许再转存（resolveShareSource 只判分享有效性）
-    if (share.remain_downloads !== null && share.remain_downloads <= 0) {
-      throw new AppError(CodeRateLimited, 'Download limit for this share has been reached');
-    }
-
     if (file!.type !== FileType.File) {
       // 目录分享不支持实复制转存：上游根本没有目录复制的语义（官方前端的
       // 「保存到我的网盘」走 POST /file/create + sys:shared_redirect 建
@@ -866,7 +890,17 @@ export class ShareService {
     // 用户容量凭空蒸发。名字冲突移到了预占之前；create 的唯一索引兜底
     // 并发撞名，撞上也必须回冲（下面的 catch）。
     let reserved = false;
+    let reservedDownload = false;
     try {
+      // ⚠️ 下载配额也必须放进这个 try。它是「预占式」记账，预占成功后的任何
+      // 一条 throw 都要回冲 —— 之前它留在上面五处已知失败检查之前、且在 try
+      // 之外，非文件分享 / 自己的分享 / 目标类型不对 / 目标不是目录 / 名字冲突
+      // 这五种「什么都没保存」的请求会白白吃掉一次 remain_downloads。
+      // 与 reserveStorage 同理：预占必须排在所有「已知会失败」的检查之后。
+      reservedDownload = await this.ctx.shares.reserveShareDownload(share.id);
+      if (!reservedDownload) {
+        throw new AppError(CodeRateLimited, 'Download limit for this share has been reached');
+      }
       if (file!.type === FileType.File && file!.size > 0) {
         const quotaLimit = this.ctx.maxStorage ?? 0;
         reserved = await this.ctx.users.reserveStorage(
@@ -905,13 +939,19 @@ export class ShareService {
         await this.ctx.files.updatePrimaryEntity(cloned.id, file!.primary_entity);
       }
 
-      // 转存计入下载量
-      // 转存扣一次下载配额（原来传 0，限次分享等于无限次拷贝）
-      await this.ctx.shares.incrementDownloads(share.id, 1);
+      // 配额已在上面原子预占（reserveShareDownload 同时 +downloads 并 -remain），
+      // 这里不能再 increment 一次，否则同一次转存被记两次。
     } catch (e) {
       if (reserved) {
         // 预占了容量但转存没完成：退还，别让用户凭空丢空间
         await this.ctx.users.addStorage(user.id, -Number(file!.size)).catch(() => {});
+      }
+      // 下载配额同理：转存失败就不该扣掉分享的下载次数。
+      // ⚠️ 只在**真的预占成功**时退还 —— reservedDownload 为 false 表示
+      // reserveShareDownload 本身就失败了（限次分享已耗尽），那时没有可退的，
+      // 无条件退还会把 remain_downloads 凭空加回去，等于绕过限次。
+      if (reservedDownload) {
+        await this.ctx.shares.refundShareDownload(share.id).catch(() => undefined);
       }
       throw e;
     }

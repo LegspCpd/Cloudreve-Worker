@@ -103,6 +103,21 @@ const DAV_LOCK_MAX_PER_PRINCIPAL = 500;
 /** PROPFIND 单目录最多枚举的子项数，超出则截断（防超大目录把响应体撑爆 Worker 内存）。 */
 const PROPFIND_MAX = 5000;
 
+/**
+ * Depth: infinity 时整棵树允许的最大条目数。
+ *
+ * infinity 是「客户端要全树」，不能照单全收：一棵几十万文件的树会把响应体
+ * 撑爆 Worker 内存。超过就按 RFC 4918 §9.1 明确回 403 +
+ * DAV:propfind-finite-depth，让客户端改用 Depth: 1 逐层取 —— 而不是静默
+ * 截断（那样客户端会以为树就这么多）。
+ */
+const PROPFIND_INFINITY_MAX = 20000;
+
+/** 拼一个已解码的 DAV 路径：父路径 + 子项名（父为 '/' 时不重复斜杠）。 */
+function joinDecoded(parent: string, name: string): string {
+  return parent === '/' ? `/${name}` : `${parent}/${name}`;
+}
+
 /** PROPFIND 请求体上限（Windows 的 propfind 约 400 字节，64KB 只是防滥用）。 */
 const DAV_PROPFIND_BODY_MAX = 64 * 1024;
 
@@ -448,7 +463,9 @@ function davPropFragments(args: {
     resourcetype: args.isCollection
       ? '<D:resourcetype><D:collection/></D:resourcetype>'
       : '<D:resourcetype/>',
-    creationdate: `<D:creationdate>${args.modifiedAt.toISOString()}</D:creationdate>`,
+    // creationdate 用 RFC 3339 秒级形式：toISOString() 带 ".000Z"，部分客户端
+    // （含 Windows 的部分版本）对毫秒解析严格，拿不到时间就退化或丢弃资源。
+    creationdate: `<D:creationdate>${args.modifiedAt.toISOString().replace(/\.\d{3}Z$/, 'Z')}</D:creationdate>`,
     supportedlock: SUPPORTED_LOCK_XML,
     lockdiscovery: args.lockDiscovery ?? '<D:lockdiscovery/>',
     // 四个 MS 扩展（DAV: 命名空间，Windows 就是这么问的）：
@@ -459,6 +476,10 @@ function davPropFragments(args: {
     win32lastaccesstime: `<D:Win32LastAccessTime>${modified}</D:Win32LastAccessTime>`,
     win32lastmodifiedtime: `<D:Win32LastModifiedTime>${modified}</D:Win32LastModifiedTime>`,
   };
+  // 集合**不**提供 getcontentlength / getcontenttype：按 RFC 4918 §9.1 它们
+  // 归到 404 propstat，Windows 正是靠这个区分「属性不存在」与「服务器没实现」。
+  // （我曾让集合回 getcontentlength:0，但那只是推测；upstream 在真机 Windows
+  // 上验证过 404 这条路可用，以它为准。）
   if (!args.isCollection) {
     frags.getcontentlength = `<D:getcontentlength>${args.size}</D:getcontentlength>`;
     frags.getcontenttype = `<D:getcontenttype>${escapeXml(
@@ -616,7 +637,12 @@ davRoutes.on('PROPFIND', '*', async (c) => {
   if (!uri) return c.body(null, 404);
 
   const depthHeader = (c.req.header('Depth') ?? '1').trim();
-  const depth = depthHeader === '0' ? 0 : 1; // RFC 4918：非法 Depth 按 1 处理（无限深不支持）
+  // RFC 4918 §9.1：Depth 只允许 0 / 1 / infinity，非法值按 1 处理。
+  // infinity 以前被静默当成 1 —— 客户端以为拿到了整棵树，实际只有一层，
+  // 后续同步/对比直接漏掉所有深层文件且没有任何迹象。现在真的下钻整棵树，
+  // 超过总量上限时按 RFC 返回 403 + DAV:propfind-finite-depth（见下方）。
+  const depth: 0 | 1 | 'infinity' =
+    depthHeader === '0' ? 0 : depthHeader === 'infinity' ? 'infinity' : 1;
 
   // 请求体是客户端可控的 XML：按 64KB 截断（Windows 那份约 400 字节），
   // 畸形/超长一律按 allprop 处理，不能让一个 PROPFIND 把 Worker 拖住。
@@ -661,13 +687,25 @@ davRoutes.on('PROPFIND', '*', async (c) => {
     }),
   );
 
-  if (isDir && depth === 1) {
+  if (isDir && depth !== 0) {
     const list = await fs.list(uri, {
       page: 0,
       pageSize: PROPFIND_MAX,
       orderBy: 'name',
       orderDirection: 'asc',
     });
+    // ⚠️ 目录项超过上限时**必须显式失败**，不能静默截断。
+    // PROPFIND 是 WebDAV 客户端枚举目录的**唯一**入口：只回前 5000 项的话，
+    // 客户端会认为目录就这么多项，后续同步直接漏掉其余文件且没有任何迹象。
+    const totalItems = list.pagination?.total_items ?? list.files.length;
+    if (totalItems > PROPFIND_MAX) {
+      console.error(
+        `webdav PROPFIND truncated: ${totalItems} entries > ${PROPFIND_MAX} at ${uri.path}`,
+      );
+      return c.body(null, 507, {
+        'X-Dav-Error': 'directory too large to enumerate in one request',
+      });
+    }
     for (const item of list.files) {
       const childUri = uri.child(item.name);
       const childIsDir = item.type === FileType.Folder;
@@ -684,6 +722,72 @@ davRoutes.on('PROPFIND', '*', async (c) => {
           query,
         }),
       );
+    }
+
+    // Depth: infinity：继续下钻整棵树。
+    //
+    // RFC 4918 §9.1 允许服务器拒绝无限深，但**必须**用 403 +
+    // DAV:propfind-finite-depth 明确告知。以前这里把 infinity 静默当成 1，
+    // 客户端无法区分「树就这么浅」和「服务器没给」，后续同步直接漏文件。
+    if (depth === 'infinity') {
+      type Dir = { uri: URI; decoded: string };
+      const queue: Dir[] = [];
+      for (const item of list.files) {
+        if (item.type !== FileType.Folder) continue;
+        queue.push({
+          uri: uri.child(item.name),
+          decoded: joinDecoded(decodedPath(uri), item.name),
+        });
+      }
+      let aborted = false;
+      // BFS 而不是递归：目录树可能很深，递归会把 Worker 调用栈打爆。
+      while (queue.length > 0 && !aborted) {
+        const dir = queue.shift()!;
+        let sub;
+        try {
+          sub = await fs.list(dir.uri, {
+            page: 0,
+            pageSize: PROPFIND_MAX,
+            orderBy: 'name',
+            orderDirection: 'asc',
+          });
+        } catch {
+          continue; // 某个子目录读不了（权限/已删）不该让整次 PROPFIND 失败
+        }
+        if ((sub.pagination?.total_items ?? sub.files.length) > PROPFIND_MAX) {
+          aborted = true;
+          break;
+        }
+        for (const item of sub.files) {
+          const itemIsDir = item.type === FileType.Folder;
+          responses.push(
+            davResponseXml({
+              href: davChildHref(dir.decoded, item.name, itemIsDir),
+              displayName: item.name,
+              isCollection: itemIsDir,
+              size: Number(item.size ?? 0),
+              modifiedAt: new Date(item.updated_at ?? Date.now()),
+              lockDiscovery: lockDiscoveryFor(joinDecoded(dir.decoded, item.name)),
+              query,
+            }),
+          );
+          if (itemIsDir) {
+            queue.push({
+              uri: dir.uri.child(item.name),
+              decoded: joinDecoded(dir.decoded, item.name),
+            });
+          }
+          if (responses.length > PROPFIND_INFINITY_MAX) { aborted = true; break; }
+        }
+      }
+      if (aborted) {
+        console.error(
+          `webdav PROPFIND depth:infinity exceeded ${PROPFIND_INFINITY_MAX} entries at ${uri.path}`,
+        );
+        return c.body(null, 403, {
+          'X-Dav-Error': 'depth infinity exceeds the server limit; retry with Depth: 1',
+        });
+      }
     }
   }
 
@@ -945,11 +1049,18 @@ davRoutes.on(['COPY', 'MOVE'], '*', async (c) => {
     //   dst 不存在 → dst.parent() 是落点，最后一段是新名字
     let targetParent: URI;
     let targetName = srcUri.name;
+    // 覆盖模式下「待删除的旧目标」：先复制成功再删，见下方说明。
+    let overwriteTarget: URI | null = null;
     if (dst && isFolderRow(fs, dst)) {
       targetParent = dstUri;
     } else if (dst) {
       if (!overwrite) return c.body(null, 412);
-      await fs.delete([dstUri], { skipSoftDelete: true });
+      // ⚠️ 不能在这里 skipSoftDelete 删掉目标：那是**永久删除**（释放实体、
+      // 删物理对象、退配额），而紧接着的 moveOrCopy 完全可能失败（容量不足；
+      // 507、存储报错、名称冲突 412）——那时用户既没得到新文件，也没了旧文件。
+      // 正确顺序：先写到临时名，成功后再删目标、把临时名改成目标名。
+      // 注册待删目标，复制成功后再处理。
+      overwriteTarget = dstUri;
       targetParent = dstUri.parent();
       // 覆盖时落点就是 Destination 自己（不是源文件名）：把 a.txt 覆盖成 b.txt
       // 的结果必须是 b.txt，否则「另存为」会静默变成同目录多出一个 a.txt。
@@ -974,7 +1085,28 @@ davRoutes.on(['COPY', 'MOVE'], '*', async (c) => {
     // `destName` 一步到位。之前是「先按原名落、再 rename 成目标名」，同目录
     // COPY 另存为新名字时前半步会撞到源文件自己（`(parent, name)` 唯一），
     // 直接 412 —— 也就是「复制一份」永远失败。
-    await fs.moveOrCopy([srcUri], targetParent, isCopy, targetName);
+    // 覆盖模式：目标占着最终名字，先复制到临时名，成功后再换。
+    const finalName = overwriteTarget ? `${targetName}.cr-overwrite-${Date.now()}` : targetName;
+    await fs.moveOrCopy([srcUri], targetParent, isCopy, finalName);
+
+    if (overwriteTarget) {
+      // 复制已经成功落到临时名，现在才删除旧目标并改名 —— 顺序反了就会
+      // 在复制失败时丢掉用户的文件（见上面 overwriteTarget 的说明）。
+      try {
+        await fs.delete([overwriteTarget], { skipSoftDelete: true });
+        await fs.rename(targetParent.child(finalName), targetName);
+      } catch (e) {
+        // 删旧目标或改名失败：临时副本还在，别把它留成垃圾。
+        // 只记错误类型与码 —— 路径来自请求，DAV 的 Destination 允许带
+        // userinfo，把整个错误对象打进日志会泄漏凭据。
+        await fs.delete([targetParent.child(finalName)], { skipSoftDelete: true }).catch((cleanupErr) => {
+          const name = cleanupErr instanceof Error ? cleanupErr.name : typeof cleanupErr;
+          const code = (cleanupErr as { code?: unknown })?.code;
+          console.error('webdav overwrite cleanup failed:', name, typeof code === 'number' ? code : '');
+        });
+        throw e;
+      }
+    }
 
     if (!isCopy) {
       await moveLockRoots(c, decodedPath(srcUri), decodedPath(targetParent.child(targetName)));
@@ -1065,8 +1197,21 @@ function parseLockInfo(xml: string): { scope: LockScope; owner: string } | null 
   const scope: LockScope = /<(?:\w+:)?shared\b[^>]*>/i.test(xml) ? 'shared' : 'exclusive';
   const owner = /<(?:\w+:)?owner\b[^>]*>([\s\S]*?)<\/(?:\w+:)?owner>/i.exec(xml);
   const rawOwner = owner ? owner[1]!.trim() : '';
-  // owner 内部本身是 XML（通常是 <D:href>）就原样回写；纯文本转义后当文本节点
-  return { scope, owner: rawOwner.includes('<') ? rawOwner : escapeXml(rawOwner) };
+  // ⚠️ owner 会被原样写进响应里的 <D:owner>…</D:owner>，所以**绝不能**把客户端
+  // 给的任意 XML 直接回写 —— 那是 XML 注入：LOOK body 里塞
+  //   <D:owner><D:href>x</D:href><D:evil>…</D:evil></D:owner>
+  // 就会让注入的 <D:evil> 成为 lockdiscovery 的合法子元素，劫持后续客户端解析。
+  //
+  // RFC 4918 §14.12 允许 owner 是任意 XML，但我们只需要「谁持有」这一个语义，
+  // 取其中唯一的 <D:href> 文本即可；形状不符（多个 href、嵌套奇怪结构）就
+  // 退化成整个字符串当文本节点转义。这样既保住了标准客户端的 owner 展示，
+  // 又保证输出里不可能出现客户端控制的标签。
+  const hrefMatch = /^<(?:(\w+):)?href\b[^>]*>([\s\S]*?)<\/(?:(\w+):)?href>$/i.exec(rawOwner);
+  if (hrefMatch && (hrefMatch[1] ?? '') === (hrefMatch[3] ?? '')) {
+    const prefix = hrefMatch[1] ? `${hrefMatch[1]}:` : '';
+    return { scope, owner: `<${prefix}href>${escapeXml(hrefMatch[2]!.trim())}</${prefix}href>` };
+  }
+  return { scope, owner: escapeXml(rawOwner) };
 }
 
 function parseLockToken(header: string | undefined): string | null {

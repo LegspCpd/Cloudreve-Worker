@@ -6,6 +6,7 @@
  */
 import { toByteaLiteral, toBytes, toDate, toJson, toNum, toNumOrNull, type Sql } from './index';
 import { CREDIT_TRANSFER_SQL } from './creditTransfer';
+import { SHARE_PURCHASE_SQL } from './sharePurchase';
 import type {
   EntityRow,
   FileProps,
@@ -21,7 +22,7 @@ import type {
 } from './types';
 import { uuidv4 } from '../lib/crypto';
 import { verifyDavPassword } from '../lib/davPassword';
-import type { SearchFilters } from '../lib/searchQuery';
+import { escapeLike, type MetaFilter, type SearchFilters } from '../lib/searchQuery';
 import { coloCacheDelete, coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
 import { normalizeNodeRow } from './nodes';import { MetadataExpectedCollectTime } from '../lib/sysmeta';
 
@@ -879,6 +880,7 @@ export class GroupRepo {
   }
 
   async softDelete(id: number): Promise<void> {
+    void coloCacheDelete(`sharebundle:${id}`);
     await this.sql`
       UPDATE groups SET deleted_at = now(), updated_at = now() WHERE id = ${id}
     `;
@@ -928,6 +930,11 @@ export class GroupRepo {
     } catch {
       /* TTL 兜底 */
     }
+    // 旧列 `groups.storage_policy_id` 必须和绑定表在**同一个事务**里更新：
+    // 分开写时若第二条失败，绑定已被整体替换、旧列却还指着老策略，而
+    // `resolvePolicy` 这类旧读法会回落到那一列 —— 管理员以为改完了，实际
+    // 仍在发放老策略。注意 update() 会把 undefined 存储列写成 NULL，所以
+    // 这里单独一条 UPDATE（不能走 update()）。
     await this.sql.transaction([
       this.sql`DELETE FROM group_storage_policies WHERE group_id = ${id}`,
       ...policyIds.map(
@@ -937,12 +944,10 @@ export class GroupRepo {
             ON CONFLICT (group_id, policy_id) DO NOTHING
           `,
       ),
+      this.sql`
+        UPDATE groups SET storage_policy_id = ${policyIds[0] ?? null}, updated_at = now() WHERE id = ${id}
+      `,
     ]);
-    // 旧的单一绑定列保持与第一个策略同步（兼容 resolvePolicy 等旧读法）。
-    // 注意 update() 会把 undefined 存储列写成 NULL，所以单独 UPDATE。
-    await this.sql`
-      UPDATE groups SET storage_policy_id = ${policyIds[0] ?? null}, updated_at = now() WHERE id = ${id}
-    `;
   }
 }
 
@@ -1419,7 +1424,10 @@ export class FileRepo {
       conds.push(`f.type = ${add(args.typeFilter)}`);
     }
     if (args.nameKeyword) {
-      conds.push(`f.name ILIKE '%' || ${add(args.nameKeyword)} || '%'`);
+      // ILIKE 里 `%` `_` 是通配符：用户搜字面量 "_" 或 "%" 时必须转义，
+      // 否则会匹配到任意文件（和 searchByName 的写法保持一致）。
+      const kw = args.nameKeyword.replace(/[\\%_]/g, (m) => `\\${m}`);
+      conds.push(`f.name ILIKE '%' || ${add(kw)} || '%' ESCAPE '\\'`);
     }
 
     const where = conds.length > 0 ? conds.join(' AND ') : 'TRUE';
@@ -1540,6 +1548,19 @@ export class FileRepo {
     pageSize: number;
     orderBy: string;
     orderDirection: string;
+    /**
+     * 分域部署时由调用方预解析的「满足 metadata 条件的 file_id 集合」。
+     *
+     * `metadata` 表在配了 `DATABASE_URL_3` 时会被搬到**元数据域库**，且搬迁
+     * 完成后 `domainBootstrap` 会 `DELETE FROM metadata` 清空主库侧。而本方法
+     * 跑在主库上，原来直接用 `EXISTS (SELECT 1 FROM metadata ...)` 做主库内
+     * 的关联 —— 分域之后那个子查询永远查不到东西，**按元数据搜索静默失效**
+     * （返回 0 条，无报错）。
+     *
+     * 传了就只用这个集合做过滤（跨库查询由调用方在域库上完成）；
+     * 不传则沿用主库内的 EXISTS（未分域部署的行为完全不变）。
+     */
+    metaFileIds?: number[] | null;
   }): Promise<{ files: FileRow[]; total: number }> {
     const orderCol = whitelist(args.orderBy, ['name', 'size', 'updated_at', 'created_at'], 'name');
     const orderDir = whitelist(args.orderDirection, ['asc', 'desc'], 'asc');
@@ -1569,8 +1590,20 @@ export class FileRepo {
       conds.push(`f.type = ${add(args.filters.type)}`);
     }
 
-    // metadata 过滤：exact = 值全等；非 exact 时空值只要求键存在（上游同语义）
-    for (const m of args.filters.metas) {
+    // metadata 过滤。
+    //
+    // 分域部署（metadata 在独立库）时，调用方已把「满足条件的 file_id」查好传进
+    // `metaFileIds`，这里只需与主库的 files 做集合相交 —— 绝不能再用跨库 JOIN：
+    // 主库侧的表已被 domainBootstrap 清空，JOIN 会静默返回 0 条。
+    const usePrecomputedMeta = args.metaFileIds !== undefined && args.metaFileIds !== null;
+    if (usePrecomputedMeta) {
+      const ids = args.metaFileIds as number[];
+      // 空数组 = 没有任何文件满足 metadata 条件 → 整个查询直接无结果。
+      // 不能省略这个条件（那样会退化成「忽略元数据过滤」）。
+      conds.push(ids.length > 0 ? `f.id = ANY(${add(ids)}::int[])` : 'FALSE');
+    }
+    // exact = 值全等；非 exact 时空值只要求键存在（上游同语义）
+    for (const m of usePrecomputedMeta ? [] : args.filters.metas) {
       const keyP = add(m.key);
       if (m.exact) {
         const valP = add(m.value);
@@ -1582,7 +1615,9 @@ export class FileRepo {
           `EXISTS (SELECT 1 FROM metadata mm WHERE mm.file_id = f.id AND mm.deleted_at IS NULL AND mm.is_public AND mm.name = ${keyP})`,
         );
       } else {
-        const valP = add(m.value);
+        // metadata 值同样来自用户输入（URL `?meta_<key>=<value>`），
+        // 不转义的话 `?` 里的 % / _ 会被当通配符，搜字面量变成全表命中。
+        const valP = add(escapeLike(m.value));
         conds.push(
           `EXISTS (SELECT 1 FROM metadata mm WHERE mm.file_id = f.id AND mm.deleted_at IS NULL AND mm.is_public AND mm.name = ${keyP} AND mm.value ILIKE '%' || ${valP} || '%' ESCAPE '\\')`,
         );
@@ -1601,13 +1636,21 @@ export class FileRepo {
       conds.push(`f.updated_at <= to_timestamp(${add(args.filters.updatedLte)})`);
 
     const where = conds.join(' AND ');
+    // 空页兜底要用「只含 where 参数」的副本，理由同 list()：下面 add() 会把
+    // LIMIT/OFFSET 的占位符追加到同一个数组里。
+    //
+    // rootId 也必须在拍快照**之前**分配：它出现在主查询的递归 CTE 里，位置在
+    // SELECT 之前，若等到后面才 add() 就会拿到比参数数组还大的编号，兜底
+    // COUNT 复用 where 时直接越界（Postgres: parameter not found）。
+    const rootP = add(args.rootId);
+    const whereParams = params.slice();
     const limitP = add(args.pageSize);
     const offsetP = add(Math.max(0, args.page) * args.pageSize);
 
     // COUNT(*) OVER () 与 list() 同款：一条往返同时拿行与总数
     const rows = (await this.sql(
       `WITH RECURSIVE scope(id) AS (
-         SELECT id FROM files WHERE id = ${add(args.rootId)}
+         SELECT id FROM files WHERE id = ${rootP}
          UNION ALL
          SELECT c.id FROM files c JOIN scope s ON c.file_children = s.id WHERE c.is_symbolic = FALSE
        )
@@ -1620,6 +1663,24 @@ export class FileRepo {
        ) page`,
       params,
     )) as Record<string, unknown>[];
+
+    // 边界同 list()：翻到空页时窗口函数不产出行，total 会退化成 0，
+    // 桌面客户端会据此判成「没有更多结果」并中止枚举 —— 补一次 COUNT。
+    if (rows.length === 0 && args.page > 0) {
+      // whereParams 里已经含 rootId（它在上面与 where 条件一起分配的），所以
+      // 这里直接复用：占位符 $1..$k 与参数数组严格一一对应，不能再用 add()。
+      const countRows = (await this.sql(
+        `WITH RECURSIVE scope(id) AS (
+           SELECT id FROM files WHERE id = ${rootP}
+           UNION ALL
+           SELECT c.id FROM files c JOIN scope s ON c.file_children = s.id WHERE c.is_symbolic = FALSE
+         )
+         SELECT COUNT(*)::int AS total FROM files f JOIN scope sc ON f.file_children = sc.id
+         WHERE ${where}`,
+        whereParams,
+      )) as Record<string, unknown>[];
+      return { files: [], total: toNum(countRows[0]?.total) };
+    }
 
     return { files: rows.map(normalizeFile), total: toNum(rows[0]?._total) };
   }
@@ -1854,13 +1915,12 @@ export class FileRepo {
 
   async move(ids: number[], dstParentId: number | null): Promise<void> {
     if (ids.length === 0) return;
-    for (const id of ids) {
-      await this.sql`
-        UPDATE files SET file_children = ${dstParentId}, updated_at = now() WHERE id = ${id}
-      `;
-    }
+    // 单条 UPDATE：批量移动（整目录搬移）原来逐 id 一条语句。
+    await this.sql`
+      UPDATE files SET file_children = ${dstParentId}, updated_at = now()
+      WHERE id = ANY(${ids}::int[])
+    `;
   }
-
   async updateParent(id: number, parentId: number | null): Promise<void> {
     await this.sql`
       UPDATE files SET file_children = ${parentId}, updated_at = now() WHERE id = ${id}
@@ -1902,13 +1962,17 @@ export class FileRepo {
    * 原始路径必须由调用方在改名**之前**算出来并写进 `sys:restore_uri` 元数据。
    */
   async moveToTrash(ids: number[]): Promise<void> {
-    for (const id of ids) {
-      await this.sql`
-        UPDATE files
-        SET name = ${uuidv4()}, file_children = NULL, updated_at = now()
-        WHERE id = ${id}
-      `;
-    }
+    if (ids.length === 0) return;
+    // 每行必须拿到**各自**的随机名（回收站里靠 name 区分同名文件），所以不能
+    // 用一个共享的 uuid。用 unnest 把 (id, 新名字) 配成两张对齐的数组，一条
+    // SQL 全部更新。原实现逐 id 往返（删除 100 个文件 = 100 次 350~500ms）。
+    const newNames = ids.map(() => uuidv4());
+    await this.sql`
+      UPDATE files f
+      SET name = v.new_name, file_children = NULL, updated_at = now()
+      FROM (SELECT unnest(${ids}::int[]) AS id, unnest(${newNames}::text[]) AS new_name) v
+      WHERE f.id = v.id
+    `;
   }
 
   /**
@@ -2061,6 +2125,16 @@ export class EntityRepo {
     return rows[0] ? normalizeEntity(rows[0]) : null;
   }
 
+  /** 批量取实体（一次往返）。管理端「批量删实体」要先看引用计数，别 N 次单查。 */
+  async byIds(ids: number[]): Promise<EntityRow[]> {
+    if (ids.length === 0) return [];
+    const rows = (await this.sql`
+      SELECT * FROM entities
+      WHERE id = ANY(${ids}::int[]) AND deleted_at IS NULL
+    `) as Record<string, unknown>[];
+    return rows.map(normalizeEntity);
+  }
+
   async create(args: {
     type: number;
     source: string;
@@ -2192,11 +2266,12 @@ export class EntityRepo {
 
   /** 增加引用计数（多个文件共用同一份内容时）。 */
   async retain(ids: number[]): Promise<void> {
-    for (const id of ids) {
-      await this.sql`
-        UPDATE entities SET reference_count = reference_count + 1, updated_at = now() WHERE id = ${id}
-      `;
-    }
+    if (ids.length === 0) return;
+    // 单条 UPDATE：批量 retain（复制目录时一次几百个实体）原来是逐 id 往返。
+    await this.sql`
+      UPDATE entities SET reference_count = reference_count + 1, updated_at = now()
+      WHERE id = ANY(${ids}::int[])
+    `;
   }
 
   /**
@@ -2331,6 +2406,25 @@ export class ShareRepo {
     owner: UserRow | null;
     ownerGroup: GroupRow | null;
   } | null> {
+    // ⚠️ colo 缓存（15s）。分享页是外链高频入口，每次访问都要这一条 JOIN。
+    // 15s 是权衡：分享属性（密码/过期/白名单）改完最多 15 秒生效，足够短；
+    // 而分享页的重复访问远密于修改。
+    //
+    // **remain_downloads 的陈旧值不影响正确性**：限次预占走的是
+    // reserveShareDownload 的原子 UPDATE（见 services/share.ts），它读的是库
+    // 里的真实值，不看这里的缓存快照。缓存只用于「展示与准入判定」。
+    const cacheKey = `sharebundle:${id}`;
+    const hit = await coloCacheGetJson<Record<string, unknown>>(cacheKey, 15);
+    if (hit) {
+      return {
+        share: normalizeShare(hit.share as Record<string, unknown>),
+        file: hit.file ? normalizeFile(hit.file as Record<string, unknown>) : null,
+        owner: hit.owner ? normalizeUser(hit.owner as Record<string, unknown>) : null,
+        ownerGroup: hit.ownerGroup
+          ? normalizeGroup(hit.ownerGroup as Record<string, unknown>)
+          : null,
+      };
+    }
     const rows = (await this.sql`
       SELECT row_to_json(s.*) AS __share,
              row_to_json(f.*) AS __file,
@@ -2350,12 +2444,15 @@ export class ShareRepo {
     const fileRaw = toJson<Record<string, unknown> | null>(row.__file, null);
     const ownerRaw = toJson<Record<string, unknown> | null>(row.__owner, null);
     const groupRaw = toJson<Record<string, unknown> | null>(row.__group, null);
-    return {
+    const bundle = {
       share: normalizeShare(shareRaw),
       file: fileRaw ? normalizeFile(fileRaw) : null,
       owner: ownerRaw ? normalizeUser(ownerRaw) : null,
       ownerGroup: groupRaw ? normalizeGroup(groupRaw) : null,
     };
+    // 只缓存「分享存在」的情形：不存在的分享要能立刻被创建出来（新建后立即可见）
+    void coloCachePutJson(cacheKey, bundle, 60);
+    return bundle;
   }
 
   async create(args: {
@@ -2387,25 +2484,31 @@ export class ShareRepo {
       props?: Record<string, unknown>;
     },
   ): Promise<void> {
-    if (args.password !== undefined) {
-      await this.sql`UPDATE shares SET password = ${args.password}, updated_at = now() WHERE id = ${id}`;
-    }
-    if (args.expires !== undefined) {
-      await this.sql`UPDATE shares SET expires = ${args.expires}, updated_at = now() WHERE id = ${id}`;
-    }
-    if (args.remainDownloads !== undefined) {
-      await this.sql`
-        UPDATE shares SET remain_downloads = ${args.remainDownloads}, updated_at = now() WHERE id = ${id}
-      `;
-    }
-    if (args.score !== undefined) {
-      await this.sql`UPDATE shares SET score = ${args.score}, updated_at = now() WHERE id = ${id}`;
-    }
-    if (args.props !== undefined) {
-      await this.sql`
-        UPDATE shares SET props = ${JSON.stringify(args.props)}::jsonb, updated_at = now() WHERE id = ${id}
-      `;
-    }
+    // ⚠️ 合成一条 UPDATE。原实现每个字段一条语句 —— 一次改 5 个字段就是 5 次
+    // HTTPS 往返（Neon HTTP 驱动下每次 350~500ms）。用「参数为 NULL 则保留
+    // 原值」的 COALESCE 模式：未传的字段传 null 哨兵，传了就用新值。
+    //
+    // 注意 password / expires / remainDownloads 允许被显式设为 NULL（清空密码、
+    // 取消过期、不限次数），所以不能只靠 COALESCE 判断「是否要改」—— 用额外的
+    // 布尔开关表示「这个字段本次要不要写」。
+    const hasPassword = args.password !== undefined;
+    const hasExpires = args.expires !== undefined;
+    const hasRemain = args.remainDownloads !== undefined;
+    const hasScore = args.score !== undefined;
+    const hasProps = args.props !== undefined;
+    if (!hasPassword && !hasExpires && !hasRemain && !hasScore && !hasProps) return;
+    await this.sql`
+      UPDATE shares SET
+        password         = CASE WHEN ${hasPassword} THEN ${args.password ?? null} ELSE password END,
+        expires          = CASE WHEN ${hasExpires} THEN ${args.expires ?? null} ELSE expires END,
+        remain_downloads = CASE WHEN ${hasRemain} THEN ${args.remainDownloads ?? null} ELSE remain_downloads END,
+        score            = CASE WHEN ${hasScore} THEN ${args.score ?? null} ELSE score END,
+        props            = CASE WHEN ${hasProps} THEN ${JSON.stringify(args.props ?? {})}::jsonb ELSE props END,
+        updated_at       = now()
+      WHERE id = ${id}
+    `;
+    // 分享属性变了（密码/过期/白名单/次数），缓存立刻作废
+    void coloCacheDelete(`sharebundle:${id}`);
   }
 
   /** 用户是否已购买过该分享（用于下载闸门与 UI 展示）。 */
@@ -2414,6 +2517,47 @@ export class ShareRepo {
       SELECT 1 FROM share_purchases WHERE share_id = ${shareId} AND user_id = ${userId} LIMIT 1
     `) as Record<string, unknown>[];
     return rows.length > 0;
+  }
+
+  /**
+   * 付费分享购买：扣买方 + 记购买 + 加卖方，**一条语句**原子完成。
+   *
+   * 返回：
+   *   - 'ok'           购买成功（或本次就是首次成功）
+   *   - 'already'      已经买过（幂等成功，不重复扣款）
+   *   - 'insufficient' 余额不足，什么都没动
+   *   - 'payee_missing' 卖方不存在，什么都没动
+   */
+  async deductForSharePurchase(
+    shareId: number,
+    buyerId: number,
+    sellerId: number,
+    amount: number,
+  ): Promise<'ok' | 'already' | 'insufficient' | 'payee_missing'> {
+    if (amount <= 0) return 'ok';
+    const rows = (await this.sql(SHARE_PURCHASE_SQL, [
+      shareId,
+      buyerId,
+      sellerId,
+      amount,
+    ])) as Array<{ charged: number; payee: number; purchased: number }>;
+    const r = rows[0] ?? { charged: 0, payee: 0, purchased: 0 };
+    const charged = Number(r.charged);
+    const payee = Number(r.payee);
+    const purchased = Number(r.purchased);
+    if (charged === 1 && payee === 1 && purchased === 1) {
+      const { evictUserCache } = await import('../services/userCache');
+      await evictUserCache(buyerId).catch(() => undefined);
+      await evictUserCache(sellerId).catch(() => undefined);
+      return 'ok';
+    }
+    // 什么都没动（charged=0）。三种原因：已经买过（幂等）、余额不足、
+    // 卖方不存在（语句里的 seller_ok 前置条件挡掉了扣款）。按顺序区分。
+    const already = await this.hasPurchased(shareId, buyerId);
+    if (already) return 'already';
+    const seller = await this.sql`SELECT 1 FROM users WHERE id = ${sellerId} LIMIT 1`;
+    if ((seller as unknown[]).length === 0) return 'payee_missing';
+    return 'insufficient';
   }
 
   /**
@@ -2453,6 +2597,52 @@ export class ShareRepo {
           remain_downloads = CASE
             WHEN remain_downloads IS NULL THEN NULL
             ELSE GREATEST(0, remain_downloads - ${delta})
+          END,
+          updated_at = now()
+      WHERE id = ${id}
+    `;
+  }
+
+  /**
+   * 原子预占一次下载配额。返回 true 表示占到（真实下载量已 +1），false 表示
+   * 限额已用完。
+   *
+   * 为什么需要它：原先是「先读 remain_downloads 判 >0，内容发出去之后才
+   * incrementDownloads」。两个并发请求都能通过读检查、都发内容，最后才把
+   * 计数减到 0 —— 限次分享实际可被下载 N 次以上。`GREATEST(0, ...)` 只防止
+   * 减成负数，不阻止超额。
+   *
+   * 这里把「判定 + 扣减」合成一条条件 UPDATE（Postgres 行锁保证只有一个赢），
+   * 调用方在**发出内容之前**调用；失败就别发。
+   */
+  async reserveShareDownload(id: number): Promise<boolean> {
+    const rows = (await this.sql`
+      UPDATE shares
+      SET downloads = downloads + 1,
+          remain_downloads = CASE
+            WHEN remain_downloads IS NULL THEN NULL
+            ELSE remain_downloads - 1
+          END,
+          updated_at = now()
+      WHERE id = ${id}
+        AND (remain_downloads IS NULL OR remain_downloads > 0)
+      RETURNING id
+    `) as Array<{ id: number }>;
+    return rows.length > 0;
+  }
+
+  /**
+   * 退还一次预占的下载配额（业务失败时用）：downloads -1、remain +1。
+   * 只退还真实发生过预占的那一次，不做「是否真的下载过」的判断 ——
+   * 调用方负责只在预占之后失败时调用。
+   */
+  async refundShareDownload(id: number): Promise<void> {
+    await this.sql`
+      UPDATE shares
+      SET downloads = GREATEST(0, downloads - 1),
+          remain_downloads = CASE
+            WHEN remain_downloads IS NULL THEN NULL
+            ELSE remain_downloads + 1
           END,
           updated_at = now()
       WHERE id = ${id}
@@ -2505,12 +2695,15 @@ export class ShareRepo {
   }
 
   async softDeleteMany(ids: number[], userId: number): Promise<void> {
-    for (const id of ids) {
-      await this.sql`
-        UPDATE shares SET deleted_at = now(), updated_at = now()
-        WHERE id = ${id} AND user_shares = ${userId}
-      `;
-    }
+    for (const id of ids) void coloCacheDelete(`sharebundle:${id}`);
+    if (ids.length === 0) return;
+    // ⚠️ 必须合成一条语句。原实现 for 循环逐 id UPDATE —— Neon HTTP 驱动下
+    // 每条都是独立 HTTPS 往返（冷态 350~500ms），删 50 个分享就是 50 次往返，
+    // 而删除本身只需要一次扫描。ANY() 把往返压到 1 次。
+    await this.sql`
+      UPDATE shares SET deleted_at = now(), updated_at = now()
+      WHERE id = ANY(${ids}::int[]) AND user_shares = ${userId}
+    `;
   }
 
   /**
@@ -2562,7 +2755,51 @@ export class MetadataRepo {
     return rows.map(normalizeMetadata);
   }
 
-  async upsert(fileId: number, name: string, value: string, isPublic: boolean): Promise<void> {
+  /**
+   * 按 metadata 条件查出一批 file_id（分域部署下跨库搜索用）。
+   *
+   * 为什么需要它：`metadata` 表可能落在独立域库，而 `files` 在主库。
+   * 跨库没法 JOIN，所以搜索时先在**域库**上用本方法把候选 file_id 捞出来，
+   * 再拿回主库做 `f.id = ANY(...)` 过滤。
+   *
+   * 多个条件之间是 AND（每个条件产一个子查询，取交集）。
+   */
+  async fileIdsMatching(metas: MetaFilter[], limit = 20000): Promise<number[]> {
+    if (metas.length === 0) return [];
+    // ⚠️ 合成一条语句。原实现每个过滤条件查一次、再在内存里求交集：
+    // 3 个条件 = 3 次 HTTPS 往返（Neon 驱动每次 350~500ms），而搜索本身就是
+    // 延迟敏感路径。改成「每个条件一个 EXISTS、全部满足才命中」，一次扫描。
+    //
+    // 语义与原实现严格一致：
+    //   - 条件之间是**交集**（AND）；
+    //   - 每个条件内部是 DISTINCT（同名多条元数据只算一次）；
+    //   - exact 用等值，非 exact 用 ILIKE 子串（空值表示「只要有这个键」）；
+    //   - 仍受 limit 约束（限制返回的 file_id 数量，而不是每个条件的中间结果）。
+    const params: unknown[] = [limit];
+    const conditions = metas.map((m) => {
+      const parts = [`name = ${params.length + 1}`];
+      params.push(m.key);
+      if (m.exact) {
+        parts.push(`value = ${params.length + 1}`);
+        params.push(m.value);
+      } else if (m.value !== '') {
+        parts.push(`value ILIKE '%' || ${params.length + 1} || '%' ESCAPE '\\'`);
+        params.push(escapeLike(m.value));
+      }
+      return `EXISTS (SELECT 1 FROM metadata m WHERE m.file_id = f.id
+                      AND m.deleted_at IS NULL AND m.is_public = TRUE
+                      AND ${parts.join(' AND ')})`;
+    });
+    const rows = (await this.sql(
+      `SELECT f.id AS file_id FROM files f
+       WHERE f.deleted_at IS NULL AND ${conditions.join(' AND ')}
+       LIMIT $1`,
+      params,
+    )) as Array<{ file_id: number }>;
+    return rows.map((r) => Number(r.file_id));
+  }
+
+    async upsert(fileId: number, name: string, value: string, isPublic: boolean): Promise<void> {
     await this.sql`
       INSERT INTO metadata (file_id, name, value, is_public)
       VALUES (${fileId}, ${name}, ${value}, ${isPublic})
@@ -2807,9 +3044,13 @@ export class TaskRepo {
   }
 
   async softDeleteMany(ids: number[]): Promise<void> {
-    for (const id of ids) {
-      await this.sql`UPDATE tasks SET deleted_at = now(), updated_at = now() WHERE id = ${id}`;
-    }
+    if (ids.length === 0) return;
+    // 单条 UPDATE：原实现逐 id 一条语句，N 个任务就是 N 次 HTTPS 往返
+    // （Neon HTTP 驱动下每次 350~500ms）。
+    await this.sql`
+      UPDATE tasks SET deleted_at = now(), updated_at = now()
+      WHERE id = ANY(${ids}::int[])
+    `;
   }
 
   async countByStatus(): Promise<Record<string, number>> {

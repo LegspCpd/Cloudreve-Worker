@@ -458,7 +458,20 @@ export class UserService {
     const user = await this.ctx.users.byId(uid);
     if (!user) throw new AppError(CodeNotFound, 'User not found');
 
-    if (user.two_factor_secret && !(await validateTotp(otp, user.two_factor_secret))) {
+    // 这个会话是「密码已通过、还差第二步」的凭据，所以**必须**真的校验 OTP。
+    // 原来的写法是 `if (user.two_factor_secret && !validate)` —— 一旦用户在这期间
+    // 关掉 2FA（本人操作，或管理员在后台强制清除，见 admin-content 的
+    // setTwoFactorSecret(id, null)），条件短路成 false，任何持有 session_id 的人
+    // 都能不填验证码直接登录。2FA 的语义是「拿到第二步凭据之前不算登录成功」，
+    // 不能因为开关被关掉就降级成免验证。
+    if (!user.two_factor_secret) {
+      // 会话已失效（2FA 被关闭）：清掉这条一次性凭据并要求重新走完整登录，
+      // 让用户用当前（无 2FA）的状态重新输密码，而不是在这里空手套 token。
+      await kvFor(this.ctx.env, 'session').delete(`user_2fa_${sessionId}`);
+      logAudit(this.ctx, 'user_login_failed', uid, { reason: '2fa_disabled_midway' });
+      throw new AppError(CodeNotFound, 'Session not found');
+    }
+    if (!(await validateTotp(otp, user.two_factor_secret))) {
       logAudit(this.ctx, 'user_login_failed', uid, { reason: '2fa' });
       throw new AppError(Code2FACodeErr, 'Incorrect 2FA code');
     }

@@ -212,11 +212,15 @@ export class OrderRepo {
     return rows.length;
   }
 
-  /** 到期可重试的订单（含曾在 paid 卡住、尚无幂等键的老订单）。 */
+  /**
+   * 到期可重试的订单。同步回跳只确认收款（paid），异步通知丢失时订单会
+   * 永久停在 paid —— 必须把这类订单也纳入重试队列，否则客户付了钱收不到货。
+   * 幂等键 + payment_grants 账本保证重复领取不会重复发货。
+   */
   async listDueRetries(limit: number): Promise<OrderRow[]> {
     const rows = (await this.sql`
       SELECT * FROM orders
-       WHERE deleted_at IS NULL AND status = 'fulfillment_failed'
+       WHERE deleted_at IS NULL AND status IN ('paid', 'fulfillment_failed')
          AND (next_retry_at IS NULL OR next_retry_at <= now())
          AND fulfill_attempts < 8
        ORDER BY id ASC LIMIT ${limit}
@@ -228,7 +232,7 @@ export class OrderRepo {
   async resetForRetry(id: number): Promise<boolean> {
     const rows = (await this.sql`
       UPDATE orders SET status = 'paid', next_retry_at = now(), updated_at = now()
-       WHERE id = ${id} AND status = 'fulfillment_failed' AND deleted_at IS NULL
+       WHERE id = ${id} AND status IN ('paid', 'fulfillment_failed') AND deleted_at IS NULL
       RETURNING id
     `) as Array<{ id: number }>;
     return rows.length > 0;

@@ -752,7 +752,9 @@ const serveContent = async (c: AppRequest) => {
     }
 
     if (c.req.method === 'HEAD') {
-      return new Response(null, { status: 200, headers });
+      // HEAD 必须和同条件下的 GET 返回相同状态码：带 Range 时是 206，
+      // 否则 Content-Range + 部分 Content-Length 配 200 是自相矛盾的响应。
+      return new Response(null, { status: content.contentRange ? 206 : 200, headers });
     }
     // 限速：代理 URL 的 :speed 段（铸造时编入属主组限速，字节/秒），0 = 不限
     const speed = Number(c.req.param('speed')) || 0;

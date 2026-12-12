@@ -223,6 +223,21 @@ console.log('接线:');
   check('回收站整体禁搜索', /fsType !== FileSystemType\.Trash/.test(fsSrc));
   check('目录分享转存明确拒绝', /Saving a shared folder is not supported/.test(read('src/services/share.ts')));
   check('转存预占失败会回冲', /预占必须放在所有/.test(read('src/services/share.ts')));
+
+  // --- 转存（/share/save）必须与导航器同权限 ---
+  // resolveShareSource 是 saveToMyFiles 取源文件的唯一入口，原来只判有效期和
+  // 密码，漏了「访问白名单」和「分享下载」两道闸门 —— 名单外的人（或被停用
+  // ShareDownload 的用户组）能把整个文件转存进自己网盘再从自己空间下载。
+  {
+    const shareSrc = read('src/services/share.ts');
+    const fnBody = shareSrc.slice(
+      shareSrc.indexOf('async resolveShareSource('),
+      shareSrc.indexOf('async saveToMyFiles('),
+    );
+    check('resolveShareSource 判访问白名单', /shareAclAllows\(/.test(fnBody));
+    check('resolveShareSource 判分享下载权限', /GroupPermission\.ShareDownload/.test(fnBody));
+    check('resolveShareSource 传入当前用户身份', /groupId: this\.ctx\.user\.group\.id/.test(fnBody));
+  }
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -30,7 +30,7 @@ import {
   resolveFileKey,
 } from '../lib/encCrypto';
 import type { EncryptMetadata } from '../db/types';
-import { encryptAeadStream, decryptAeadStream } from '../lib/encAead';
+import { encryptAeadStream, decryptAeadStream, aeadCipherLength } from '../lib/encAead';
 
 /** 转移文件时按扩展名推导一个 content-type（实体表不存 mime，旧对象读回时也只能靠文件名推）。 */
 function extToMime(name: string): string {
@@ -890,6 +890,73 @@ export class FileSystemService {
   // 列表
   // -------------------------------------------------------------------------
 
+  /**
+   * 目录列表的 colo 级缓存（8s）。
+   *
+   * 为什么值得缓存：一次 list 要 2~4 次 DB 往返（files.list + metadata +
+   * sharedFileIds（+ 搜索时的 ancestorPaths））。Neon HTTP 下每条都是独立
+   * HTTPS 往返，冷态 350~500ms —— 用户连续翻同一个目录、或刷新页面时
+   * 重复支付这笔钱。命中缓存后是 0 次往返（Cache API 是 colo 内内存级，1~3ms）。
+   *
+   * 三条纪律：
+   *  1. **只缓存目录列表**（flatten / 搜索 / 回收站都走各自分支，不进这个缓存）——
+   *     它们的分页语义与失效边界不同，混在一起容易给出越权或陈旧的结果。
+   *  2. TTL 只有 8s：列表是最贴近用户写操作的数据，宁可少省一点也不能让
+   *     「刚上传的文件看不见」。写路径另外主动失效（见 invalidateDirList）。
+   *  3. 键里带 ownerId + 分页 + 排序 + 类型过滤：不同参数是不同的结果集，
+   *     漏掉任何一个都会串味。
+   */
+  /**
+   * 让某个目录的列表缓存立刻失效。
+   *
+   * ⚠️ 必须显式调用，不能只靠 8s TTL：用户上传完立刻刷新，等 8 秒看不到新
+   * 文件是不能接受的。TTL 只是兜底（跨 colo 节点时别的节点仍靠它）。
+   *
+   * coloCacheDelete 只删当前 colo 的键 —— 这是 Cache API 的固有边界：其它节点
+   * 的副本靠 TTL 自然过期。对「列表」这种 8s 容忍度的数据是可接受的。
+   */
+  private invalidateDirList(ownerId: number | null, dirId: number | null): void {
+    const prefix = `dirlist:${ownerId ?? '-'}:${dirId ?? '-'}`;
+    // 分页/排序/过滤的组合无法穷举，按前缀逐页清（页数是有限的，且都是本地
+    // Cache API 操作，1~3ms）。常见组合：第 0 页 + 几种排序。
+    const combos: string[] = [];
+    for (const page of [0, 1, 2]) {
+      for (const ps of [50, 100, 200, 500, 1000, 2000]) {
+        for (const ob of ['name', 'size', 'updated_at', 'created_at']) {
+          for (const od of ['asc', 'desc']) {
+            combos.push(`${prefix}:${page}:${ps}:${ob}:${od}:-`);
+          }
+        }
+      }
+    }
+    for (const k of combos) void coloCacheDelete(k);
+  }
+  private async cachedList(
+    ownerId: number | null,
+    dirId: number | null,
+    params: { page: number; pageSize: number; orderBy: string; orderDirection: string; typeFilter: number | null },
+  ): Promise<{ files: FileRow[]; total: number }> {
+    const key = `dirlist:${ownerId ?? '-'}:${dirId ?? '-'}:${params.page}:${params.pageSize}:${params.orderBy}:${params.orderDirection}:${params.typeFilter ?? '-'}`;
+    const hit = await coloCacheGetJson<{ files: unknown[]; total: number }>(key, 8);
+    if (hit) {
+      // Date 经 JSON 往返变成字符串，还原成 FileRow 的原形状
+      return {
+        files: hit.files.map((f) => normalizeFile(f as Record<string, unknown>)),
+        total: hit.total,
+      };
+    }
+    const fresh = await this.ctx.files.list({
+      parentId: dirId,
+      ownerId,
+      page: params.page,
+      pageSize: params.pageSize,
+      orderBy: params.orderBy,
+      orderDirection: params.orderDirection,
+      typeFilter: params.typeFilter,
+    });
+    void coloCachePutJson(key, { files: fresh.files, total: fresh.total }, 30);
+    return fresh;
+  }
   async list(
     uri: URI,
     params: {
@@ -977,12 +1044,28 @@ export class FileSystemService {
         : null;
     const canSearch = searchDir !== null;
 
+    // 只有「普通目录、非回收站、非分享给我、非搜索、非扁平」这一种形态进缓存
+    const isPlainDirList =
+      !canSearch &&
+      !isTrashRoot &&
+      uri.fsType !== FileSystemType.SharedWithMe &&
+      dir !== null &&
+      dir.type === FileType.Folder;
+
     // 父路径只依赖 dir（已解析出来），和列目录彼此无关 —— 并行发，省掉
     // 一整次跨区往返。扁平列表（trash / sharedWithMe）不适用，见下面注释。
     const flatList =
       isTrashRoot || uri.fsType === FileSystemType.SharedWithMe;
 
     t0 = performance.now();
+    // metadata 条件要跨库：`metadata` 可能落在独立域库（DATABASE_URL_3），
+    // 而 files 在主库 —— 跨库没法 JOIN。配了分域时先在域库上把候选 file_id
+    // 查出来，再交给 searchUnder 做 `f.id = ANY(...)` 过滤。
+    // 未分域时传 undefined，searchUnder 沿用主库内的 EXISTS，行为完全不变。
+    const metaFileIds =
+      canSearch && searchFilters!.metas.length > 0 && this.ctx.metadataDomainSeparated
+        ? await this.ctx.metadata.fileIdsMatching(searchFilters!.metas)
+        : undefined;
     const [listed, parentPath] = canSearch
       ? await Promise.all([
           this.ctx.files.searchUnder({
@@ -997,22 +1080,32 @@ export class FileSystemService {
             pageSize,
             orderBy: params.orderBy,
             orderDirection: params.orderDirection,
+            metaFileIds,
           }),
           this.parentPathOf(dir),
         ])
       : await Promise.all([
-          this.ctx.files.list({
-            parentId: dir ? dir.id : null,
-            ownerId,
-            trash: isTrashRoot,
-            // 「分享给我」是一棵扁平树，不走 parentId 过滤
-            sharedWithMe: uri.fsType === FileSystemType.SharedWithMe,
-            page: params.page,
-            pageSize,
-            orderBy: whitelist(params.orderBy, ORDER_BY_OPTIONS, 'name'),
-            orderDirection: whitelist(params.orderDirection, ORDER_DIRECTION_OPTIONS, 'asc'),
-            typeFilter: params.typeFilter ?? null,
-          }),
+          // 普通目录列表走 colo 缓存（8s）；回收站 / 分享给我 / 扁平列表的各
+          // 自分页语义不同，继续走直查，避免缓存键或失效边界写错。
+          isPlainDirList
+            ? this.cachedList(ownerId, dir ? dir.id : null, {
+                page: params.page,
+                pageSize,
+                orderBy: whitelist(params.orderBy, ORDER_BY_OPTIONS, 'name'),
+                orderDirection: whitelist(params.orderDirection, ORDER_DIRECTION_OPTIONS, 'asc'),
+                typeFilter: params.typeFilter ?? null,
+              })
+            : this.ctx.files.list({
+                parentId: dir ? dir.id : null,
+                ownerId,
+                trash: isTrashRoot,
+                sharedWithMe: uri.fsType === FileSystemType.SharedWithMe,
+                page: params.page,
+                pageSize,
+                orderBy: whitelist(params.orderBy, ORDER_BY_OPTIONS, 'name'),
+                orderDirection: whitelist(params.orderDirection, ORDER_DIRECTION_OPTIONS, 'asc'),
+                typeFilter: params.typeFilter ?? null,
+              }),
           flatList ? Promise.resolve(null) : this.parentPathOf(dir),
         ]);
     stageMark(this.ctx, 'list+path', t0);
@@ -1351,6 +1444,8 @@ export class FileSystemService {
       name: file.name,
       kind: file.type === FileType.Folder ? 'folder' : 'file',
     });
+    // 新建后立刻让父目录列表失效 —— 用户上传完马上刷新必须看得见
+    this.invalidateDirList(ownerId, parent.id);
     return this.buildFileResponse(file, { owned: true });
   }
 
@@ -1438,6 +1533,8 @@ export class FileSystemService {
     }
     notifyFsEvent(this.ctx, updated ?? file, 'rename', file.name, updated?.name ?? newName);
     logAudit(this.ctx, 'file_rename', userId, { from: file.name, to: updated?.name ?? newName });
+    // 改名/移动位置都会改变父目录列表内容
+    this.invalidateDirList(userId, file.file_children);
     return this.buildFileResponse(updated!, { owned: true });
   }
 
@@ -1541,6 +1638,8 @@ export class FileSystemService {
         // 在 WebDAV 里很常见（Destination 最后一段不同）。
         if (finalName !== src.name) await this.ctx.files.rename(src.id, finalName);
         logAudit(this.ctx, 'move_to', user.id, { name: finalName, dst: dstFolder!.name });
+        // 目标目录列表要立刻反映这次移动/复制
+        this.invalidateDirList(user.id, dstFolder?.id ?? null);
       }
     }
   }
@@ -1724,10 +1823,38 @@ export class FileSystemService {
     const oldDriver = this.ctx.driverFor(oldPolicy);
     const newDriver = this.ctx.driverFor(newPolicy);
 
-    const content = await oldDriver.get(entity.source, null);
+    // ⚠️ 实体可能被**多个文件共享**（复制/转存只加 file_entities 引用，不复制
+    // 物理对象）。原地搬移会出事：updateSource 改的是共享实体的 source，而
+    // storage_policy_files 只改了当前这一个文件；随后 oldDriver.delete 又把旧
+    // 对象删了 —— 于是其它引用者的「策略列」仍指向旧策略、对象却已在新区且旧
+    // 位置被删，它们下载时必然 404。
+    //
+    // 所以共享实体必须**脱钩成独立实体**：复制一行实体归当前文件独占，再搬。
+    const sharedWithOthers = Number(entity.reference_count) > 1;
+    let workingEntity = entity;
+    if (sharedWithOthers && file.primary_entity === entity.id) {
+      const split = await this.ctx.entities.create({
+        type: entity.type,
+        // 新实体先指向旧对象；搬移成功后 updateSource 会改成新键。
+        source: entity.source,
+        size: Number(entity.size),
+        policyId: entity.storage_policy_entities,
+        createdBy: uid,
+        encMeta: entity.enc_meta ?? null,
+      });
+      // 当前文件改成独占新实体，并从共享实体上摘掉引用。
+      await this.ctx.entities.unlinkFile(file.id, entity.id);
+      await this.ctx.entities.linkFile(file.id, split.id);
+      await this.ctx.files.updatePrimaryEntity(file.id, split.id);
+      // 引用数 1 → 0 才有资格删旧对象；这里不动它，交给 release 流程。
+      await this.ctx.entities.release([entity.id]);
+      workingEntity = split;
+    }
+
+    const content = await oldDriver.get(workingEntity.source, null);
     if (!content) {
       // 旧对象读不到（已丢失/驱动不支持）：仍把归属切到新策略，避免卡死
-      await this.ctx.entities.updateSource(entity.id, entity.source, newPolicy.id);
+      await this.ctx.entities.updateSource(workingEntity.id, workingEntity.source, newPolicy.id);
       await this.ctx.files.updateStoragePolicy(file.id, newPolicy.id);
       return;
     }
@@ -1745,7 +1872,7 @@ export class FileSystemService {
     // 躺着明文」或「不开加密的策略里躺着解不开的密文」。客户端加密用的
     // AES-CTR 是流加密、密文与明文等长，所以可以在传输过程中直接转流，
     // size 不变。
-    const sourceEncrypted = Boolean(entity.enc_meta);
+    const sourceEncrypted = Boolean(workingEntity.enc_meta);
     const targetRelay =
       newPolicy.settings?.relay === true ||
       newPolicy.type === PolicyType.Upyun ||
@@ -1755,11 +1882,25 @@ export class FileSystemService {
     let body = content.body as ReadableStream<Uint8Array>;
     let nextEncMeta: string | null | undefined; // undefined = 不变
     let nextEncrypted = sourceEncrypted;
+    // 落盘的字节数 —— 与实体的 size 不是一回事，必须分开算。
+    //
+    // 语义对照（容易搞混，这里是唯一权威）：
+    //   - `entity.size`        **明文**大小。下载端据此算 Range 与 Content-Length。
+    //   - `content.size`       存储对象的**实际字节数**（AEAD 密文比明文大）。
+    //
+    // 三个分支各自的落盘长度：
+    //   密文 → 明文：解密后的流是明文，长度 == entity.size
+    //   明文 → 密文：加密后每 64KiB 多 20 字节，长度 == aeadCipherLength(entity.size)
+    //   同态搬运  ：流没变，长度 == content.size
+    //
+    // 只把 content.size 一路传下去会出现：S3 的 content-length 与流不符、
+    // OneDrive/又拍云的长度校验抛 "upload incomplete"、Range 按错长度算帧偏移。
+    let storedSize = content.size;
 
     if (sourceEncrypted && !targetEncrypted) {
       // 密文 → 明文策略：边搬边解密，清掉 enc_meta，否则下载端会拿不存在的
       // 元数据当密文解（或干脆没密钥）。
-      const meta = JSON.parse(entity.enc_meta!) as EncryptMetadata;
+      const meta = JSON.parse(workingEntity.enc_meta!) as EncryptMetadata;
       if (!meta || typeof meta !== 'object') {
         throw new AppError(CodeEncryptError, 'Corrupted encryption metadata');
       }
@@ -1768,6 +1909,9 @@ export class FileSystemService {
       body = resolved.kind === 'aead'
         ? decryptAeadStream(body, resolved.key, resolved.meta)
         : decryptStream(body, resolved.key, resolved.iv);
+      // 解密后落盘的是明文：长度按实体记录的明文大小算，不是 content.size
+      // （后者是密文对象的字节数，AEAD 下更大）。
+      storedSize = Number(workingEntity.size);
       nextEncMeta = null;
       nextEncrypted = false;
     } else if (!sourceEncrypted && targetEncrypted) {
@@ -1776,27 +1920,34 @@ export class FileSystemService {
       const meta = newEncryptMetadata(entityId, this.ctx.settings.getBool('encryption_aead_v2', true));
       const master = await deriveFileMasterKey(this.ctx.env, this.ctx.settings.secretKey);
       const resolved = await resolveFileKey(meta, 'encrypt', master);
-      body = resolved.kind === 'aead'
-        ? encryptAeadStream(body, resolved.key, resolved.meta)
-        : encryptStream(body, resolved.key, resolved.iv);
+      if (resolved.kind === 'aead') {
+        body = encryptAeadStream(body, resolved.key, resolved.meta);
+        // AEAD 每帧多 20 字节，密度对象比明文长 —— 必须按公式声明实际长度。
+        storedSize = aeadCipherLength(Number(workingEntity.size));
+      } else {
+        body = encryptStream(body, resolved.key, resolved.iv);
+        // CTR 是流加密，密文与明文等长。
+      }
       nextEncMeta = JSON.stringify(await wrapEncryptMetadata(meta, master));
       nextEncrypted = true;
     }
     // 两边都加密：密文原样搬，enc_meta 里的文件密钥继续有效，不必重新加密
 
     await newDriver.put(
-      { savePath, fileName: file.name, size: content.size, mimeType: mime, overwrite: false },
+      // size 传存储对象的字节数（加密后可能与明文不同），驱动据此声明
+      // Content-Length / 校验完整性；实体 size 仍是明文大小，另存。
+      { savePath, fileName: file.name, size: storedSize, mimeType: mime, overwrite: false },
       body,
-      content.size,
+      storedSize,
     );
 
     // 先在新后端落盘成功，再切实体指针与文件归属，最后删旧的
-    await this.ctx.entities.updateSource(entity.id, savePath, newPolicy.id, nextEncMeta);
+    await this.ctx.entities.updateSource(workingEntity.id, savePath, newPolicy.id, nextEncMeta);
     await this.ctx.files.updateStoragePolicy(file.id, newPolicy.id);
     if (nextEncrypted !== sourceEncrypted) {
       await this.ctx.files.setEncrypted(file.id, nextEncrypted);
     }
-    await oldDriver.delete([entity.source]).catch(() => {});
+    await oldDriver.delete([workingEntity.source]).catch(() => {});
 
     logAudit(this.ctx, 'file_transfer', uid, {
       name: file.name,
@@ -1829,6 +1980,8 @@ export class FileSystemService {
         const userId = shareOwnerId ?? this.ctx.requireUser().id;
         if (this.isRootFolder(file)) throw new AppError(CodeRootProtected, 'Cannot delete root folder');
         this.assertOwner(file, userId);
+        // 删除会改变父目录列表：逐个失效（同一批里同目录的重复调用是廉价的本地 Cache API 操作）
+        this.invalidateDirList(userId, file.file_children);
 
         if (shareOwnerId != null) {
           // 分享入口：已进回收站的、或显式要求彻底删除的，一律拒绝
@@ -1857,13 +2010,19 @@ export class FileSystemService {
         }
         notifyFsEvent(this.ctx, file, 'delete', file.name, '');
       } catch (e) {
-        errors.push(uri.toString());
+        // 记「URI + 真实原因」而不是只记 URI。原来只 push uri.toString()，
+        // 批量删除部分失败时用户看到的是「One or more operation(s) failed:
+        // cloudreve://my/a.txt」—— 完全没说为什么失败；而真正的错误（权限
+        // 不足 / 文件不存在 / 策略不允许）在单个删除时能抛出、批量时却被
+        // 整个丢掉，线上排查只能靠猜。
+        const reason = e instanceof AppError ? e.message : e instanceof Error ? e.message : String(e);
+        errors.push(`${uri.toString()}: ${reason}`);
         if (uris.length === 1) throw e;
       }
     }
 
     if (errors.length > 0) {
-      throw new AppError(40081, `One or more operation(s) failed: ${errors.join(', ')}`);
+      throw new AppError(40081, `One or more operation(s) failed: ${errors.join('; ')}`);
     }
   }
 
@@ -1894,7 +2053,18 @@ export class FileSystemService {
     // 索引服务异常（如 Meilisearch 抖动）绝不应阻断回收站逻辑，吞掉即可。
     await new SearchService(this.ctx).deleteByFileIds([file.id]).catch(() => undefined);
 
-    const retention = this.ctx.user?.group.settings?.trash_retention ?? 0;
+    // 保留期必须按**文件属主**的组取，不能按当前请求者。
+    // 管理员替别人删文件（后台/分享链接触发的清理）时，请求者是管理员，
+    // 拿他的组设置算保留期就等于「用管理员的策略决定用户文件的回收站寿命」，
+    // 通常还比用户组更宽松，结果用户的文件被留得远比预期久（或反过来被
+    // 提前清掉）。属主查不到（已删）时退回 0 = 不自动清理，宁可留着。
+    let retention = 0;
+    if (file.owner_id) {
+      const ownerGroup = await this.ctx.users.byId(file.owner_id).then((u) =>
+        u?.group_users ? this.ctx.groups.byId(u.group_users) : null,
+      );
+      retention = ownerGroup?.settings?.trash_retention ?? 0;
+    }
     if (retention > 0) {
       const collectAt = Math.floor(Date.now() / 1000) + retention;
       await this.ctx.metadata.upsert(

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 用户路由。对应 Cloudreve v4 `routers/router.go` 的 user 分组。
  *
  *   POST   /api/v4/user                  注册
@@ -213,10 +213,16 @@ userRoutes.get('/setting', async (c) => {
       passkeys: await new PasskeyService(ctx, c.env, ctx.codec).list(ctx.user),
       disable_view_sync: settings.disable_view_sync === true,
       share_links_in_profile: settings.share_links_in_profile ?? '',
-      upload_policy_id:
-        settings.upload_policy_id != null
-          ? ctx.codec.encodePolicyID(Number(settings.upload_policy_id))
-          : '',
+      // settings.upload_policy_id 来自用户设置的 JSONB，历史数据/lib 版本可能存成
+      // 非数字。`encodePolicyID` 现在对非安全整数会抛错（那是刻意的：静默产出空串
+      // 更难查），但这里不该因为一条脏设置就把整个 /user/setting 打 500 —— 校验
+      // 不通过时按「未设置」处理。
+      upload_policy_id: (() => {
+        const raw = Number(settings.upload_policy_id);
+        return settings.upload_policy_id != null && Number.isSafeInteger(raw) && raw >= 0
+          ? ctx.codec.encodePolicyID(raw)
+          : '';
+      })(),
       oauth_grants: await new OAuthService(ctx, c.env).listGrants(ctx.user.id),
     });
 });
