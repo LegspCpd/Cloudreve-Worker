@@ -855,14 +855,6 @@ export class ShareService {
     if (share.props?.disable_download === true) {
       throw new AppError(CodeNoPermissionErr, 'Download is disabled for this share');
     }
-    // 限次分享：**先原子预占**再复制。原来读一下 remain_downloads 判 >0、
-    // 复制完才 incrementDownloads，两个并发转存都能通过读检查、都复制成功，
-    // 限次分享等于无限次拷贝。预占失败说明超额，直接拒绝。
-    const reservedDownload = await this.ctx.shares.reserveShareDownload(share.id);
-    if (!reservedDownload) {
-      throw new AppError(CodeRateLimited, 'Download limit for this share has been reached');
-    }
-
     if (file!.type !== FileType.File) {
       // 目录分享不支持实复制转存：上游根本没有目录复制的语义（官方前端的
       // 「保存到我的网盘」走 POST /file/create + sys:shared_redirect 建
@@ -898,7 +890,17 @@ export class ShareService {
     // 用户容量凭空蒸发。名字冲突移到了预占之前；create 的唯一索引兜底
     // 并发撞名，撞上也必须回冲（下面的 catch）。
     let reserved = false;
+    let reservedDownload = false;
     try {
+      // ⚠️ 下载配额也必须放进这个 try。它是「预占式」记账，预占成功后的任何
+      // 一条 throw 都要回冲 —— 之前它留在上面五处已知失败检查之前、且在 try
+      // 之外，非文件分享 / 自己的分享 / 目标类型不对 / 目标不是目录 / 名字冲突
+      // 这五种「什么都没保存」的请求会白白吃掉一次 remain_downloads。
+      // 与 reserveStorage 同理：预占必须排在所有「已知会失败」的检查之后。
+      reservedDownload = await this.ctx.shares.reserveShareDownload(share.id);
+      if (!reservedDownload) {
+        throw new AppError(CodeRateLimited, 'Download limit for this share has been reached');
+      }
       if (file!.type === FileType.File && file!.size > 0) {
         const quotaLimit = this.ctx.maxStorage ?? 0;
         reserved = await this.ctx.users.reserveStorage(
@@ -944,9 +946,13 @@ export class ShareService {
         // 预占了容量但转存没完成：退还，别让用户凭空丢空间
         await this.ctx.users.addStorage(user.id, -Number(file!.size)).catch(() => {});
       }
-      // 下载配额同理：转存失败就不该扣掉分享的下载次数（否则分享者会看到
-      // 配额被「无事发生」地消耗掉）。退还是把 remain 加回去、downloads 减回来。
-      await this.ctx.shares.refundShareDownload(share.id).catch(() => undefined);
+      // 下载配额同理：转存失败就不该扣掉分享的下载次数。
+      // ⚠️ 只在**真的预占成功**时退还 —— reservedDownload 为 false 表示
+      // reserveShareDownload 本身就失败了（限次分享已耗尽），那时没有可退的，
+      // 无条件退还会把 remain_downloads 凭空加回去，等于绕过限次。
+      if (reservedDownload) {
+        await this.ctx.shares.refundShareDownload(share.id).catch(() => undefined);
+      }
       throw e;
     }
   }

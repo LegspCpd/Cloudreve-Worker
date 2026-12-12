@@ -180,104 +180,119 @@ export class DownloadService {
     // TTL 配成 0 时兜到默认 1 小时，不允许签发 expires=0 的凭证。
     const expiresAt = now + (ttl > 0 ? ttl : 3600);
 
-    for (const uri of uris) {
-      // 分享「禁止下载」：真下载请求直接拒。预览（download 不为 true）仍放行，
-      // 因为浏览器要先拿到数据才能显示 —— 见 ShareProps.disable_download 的说明。
-      if (options.download === true && uri.fsType === FileSystemType.Share && uri.id) {
-        const shareId = this.ctx.codec.decodeShareID(uri.id);
-        const share = shareId !== null ? await this.ctx.shares.byId(shareId) : null;
-        if (share?.props?.disable_download === true) {
-          throw new AppError(CodeNoPermissionErr, 'Download is disabled for this share');
-        }
-      }
-      const file = await this.fs.mustResolve(uri);
-      if (file.type !== FileType.File) {
-        throw new AppError(CodeFileNotFound, 'Cannot generate download URL for a folder');
-      }
-
-      let entity: EntityRow;
-      try {
-        entity = await this.primaryEntityOf(file, options.entity);
-      } catch (e) {
-        // 新建但还没写过内容的文件没有 entity（见 EMPTY_CONTENT_URL 注释）。
-        // 只有「预览」需要容错；下载仍按原逻辑报错。
-        if (
-          options.download !== true &&
-          e instanceof AppError &&
-          e.code === CodeEntityNotExist
-        ) {
-          urls.push({ url: EMPTY_CONTENT_URL });
-          continue;
-        }
-        throw e;
-      }
-      const name = file.name;
-
-      // 分享下载配额：**先原子预占再发内容**。原版在 GetEntityUrls 时触发
-      // （downloads +1 / remain -1）。去重窗口避免 HLS 逐切片换签把限次分享的
-      // 配额瞬间扣光。
-      //
-      // 必须预占而不是事后 +1：事后写法下两个并发请求都能通过「remain > 0」
-      // 的读检查、都发出内容，最后才把计数减到 0 —— 限次分享实际可被多下。
-      // 预占失败说明这次是超额的，按「已用完」拒绝，不发内容。
-      if (uri.fsType === FileSystemType.Share && uri.id) {
-        const shareId = this.ctx.codec.decodeShareID(uri.id);
-        if (shareId !== null && shouldCountShareDownload(shareId, String(entity.id))) {
-          const reserved = await this.ctx.shares.reserveShareDownload(shareId);
-          if (!reserved) {
-            throw new AppError(
-              CodeRateLimited,
-              'Download limit for this share has been reached',
-            );
+    // 本次请求里**已成功预占**的分享下载配额。预占发生在发内容之前，
+    // 而后面还有可能失败的步骤（策略缺失、驱动取直链失败）。任一失败都
+    // 要把已预占的退回去 —— 与 share.save() 的语义保持一致：
+    // 「没发出任何内容就不该扣分享者的限次」。
+    const reservedShares: number[] = [];
+    try {
+      for (const uri of uris) {
+        // 分享「禁止下载」：真下载请求直接拒。预览（download 不为 true）仍放行，
+        // 因为浏览器要先拿到数据才能显示 —— 见 ShareProps.disable_download 的说明。
+        if (options.download === true && uri.fsType === FileSystemType.Share && uri.id) {
+          const shareId = this.ctx.codec.decodeShareID(uri.id);
+          const share = shareId !== null ? await this.ctx.shares.byId(shareId) : null;
+          if (share?.props?.disable_download === true) {
+            throw new AppError(CodeNoPermissionErr, 'Download is disabled for this share');
           }
         }
+        const file = await this.fs.mustResolve(uri);
+        if (file.type !== FileType.File) {
+          throw new AppError(CodeFileNotFound, 'Cannot generate download URL for a folder');
+        }
+
+        let entity: EntityRow;
+        try {
+          entity = await this.primaryEntityOf(file, options.entity);
+        } catch (e) {
+          // 新建但还没写过内容的文件没有 entity（见 EMPTY_CONTENT_URL 注释）。
+          // 只有「预览」需要容错；下载仍按原逻辑报错。
+          if (
+            options.download !== true &&
+            e instanceof AppError &&
+            e.code === CodeEntityNotExist
+          ) {
+            urls.push({ url: EMPTY_CONTENT_URL });
+            continue;
+          }
+          throw e;
+        }
+        const name = file.name;
+
+        // 分享下载配额：**先原子预占再发内容**。原版在 GetEntityUrls 时触发
+        // （downloads +1 / remain -1）。去重窗口避免 HLS 逐切片换签把限次分享的
+        // 配额瞬间扣光。
+        //
+        // 必须预占而不是事后 +1：事后写法下两个并发请求都能通过「remain > 0」
+        // 的读检查、都发出内容，最后才把计数减到 0 —— 限次分享实际可被多下。
+        // 预占失败说明这次是超额的，按「已用完」拒绝，不发内容。
+        if (uri.fsType === FileSystemType.Share && uri.id) {
+          const shareId = this.ctx.codec.decodeShareID(uri.id);
+          if (shareId !== null && shouldCountShareDownload(shareId, String(entity.id))) {
+            const reserved = await this.ctx.shares.reserveShareDownload(shareId);
+            if (!reserved) {
+              throw new AppError(
+                CodeRateLimited,
+                'Download limit for this share has been reached',
+              );
+            }
+            reservedShares.push(shareId);
+          }
+        }
+
+        const policy = await this.ctx.policies.byId(entity.storage_policy_entities);
+        if (!policy) throw Err.policyNotAllowed();
+        const driver = this.ctx.driverFor(policy);
+        const caps = driver.capabilities();
+
+        // 直链驱动若无法在直链上带出我们指定的文件名，一律改走站点代理。
+        // OneDrive 即如此：@microsoft.graph.downloadUrl 由微软按存储对象名下发
+        // Content-Disposition，而对象名是 `{uuid}_{originname}` 这类命名规则的产物，
+        // 浏览器会存成「随机前缀_真名」（实测：572b8f78-..._WPS2023...exe）。
+        //
+        // ⚠️ 原来只在 options.download === true 时才走代理，于是「点开预览」和
+        // 其它不带 download 参数的下载路径拿到直链，浏览器另存为时同样带前缀。
+        // 只要驱动声明了无法覆盖直链文件名，就不管下载意图如何都走代理。
+        // 策略开了「由浏览器处理下载」(stream_saver) 时文件名由浏览器侧指定，不必中转。
+        const proxyForFilename =
+          caps.directUrlFilename === false && driver.settings?.stream_saver !== true;
+
+        let url: string;
+        // 加密实体必须走本站代理：直链拿到的是存储里的密文，浏览器无法自行解密。
+        // 按实体的 enc_meta 判断（而非文件的 encrypted 标志），这样下载历史版本时
+        // 也不会因为当前主版本是明文而误发直链。
+        if (!entity.enc_meta && !caps.proxyRequired && !proxyForFilename) {
+          // 驱动可直链
+          url = await driver.source(entity.source, {
+            expire: expiresAt > 0 ? expiresAt * 1000 : undefined,
+            isDownload: options.download === true,
+            displayName: name,
+            speed: 0,
+          });
+        } else {
+          url = await this.buildProxyUrl(
+            entity.id,
+            name,
+            expiresAt,
+            options.download === true,
+            await this.speedLimitFor(file),
+          );
+        }
+
+        const item: EntityUrl = { url };
+        if (driver.settings?.stream_saver) {
+          item.stream_saver_display_name = name;
+        }
+        urls.push(item);
+        logAudit(this.ctx, 'entity_downloaded', this.ctx.user?.id ?? null, { name });
       }
-
-      const policy = await this.ctx.policies.byId(entity.storage_policy_entities);
-      if (!policy) throw Err.policyNotAllowed();
-      const driver = this.ctx.driverFor(policy);
-      const caps = driver.capabilities();
-
-      // 直链驱动若无法在直链上带出我们指定的文件名，一律改走站点代理。
-      // OneDrive 即如此：@microsoft.graph.downloadUrl 由微软按存储对象名下发
-      // Content-Disposition，而对象名是 `{uuid}_{originname}` 这类命名规则的产物，
-      // 浏览器会存成「随机前缀_真名」（实测：572b8f78-..._WPS2023...exe）。
-      //
-      // ⚠️ 原来只在 options.download === true 时才走代理，于是「点开预览」和
-      // 其它不带 download 参数的下载路径拿到直链，浏览器另存为时同样带前缀。
-      // 只要驱动声明了无法覆盖直链文件名，就不管下载意图如何都走代理。
-      // 策略开了「由浏览器处理下载」(stream_saver) 时文件名由浏览器侧指定，不必中转。
-      const proxyForFilename =
-        caps.directUrlFilename === false && driver.settings?.stream_saver !== true;
-
-      let url: string;
-      // 加密实体必须走本站代理：直链拿到的是存储里的密文，浏览器无法自行解密。
-      // 按实体的 enc_meta 判断（而非文件的 encrypted 标志），这样下载历史版本时
-      // 也不会因为当前主版本是明文而误发直链。
-      if (!entity.enc_meta && !caps.proxyRequired && !proxyForFilename) {
-        // 驱动可直链
-        url = await driver.source(entity.source, {
-          expire: expiresAt > 0 ? expiresAt * 1000 : undefined,
-          isDownload: options.download === true,
-          displayName: name,
-          speed: 0,
-        });
-      } else {
-        url = await this.buildProxyUrl(
-          entity.id,
-          name,
-          expiresAt,
-          options.download === true,
-          await this.speedLimitFor(file),
-        );
+    } catch (e) {
+      // 发内容之前失败的：把已预占的分享下载配额退回去。
+      // 语义与 share.save() 一致 —— 「没发出任何内容就不该消耗分享者的限次」。
+      for (const shareId of reservedShares) {
+        await this.ctx.shares.refundShareDownload(shareId).catch(() => undefined);
       }
-
-      const item: EntityUrl = { url };
-      if (driver.settings?.stream_saver) {
-        item.stream_saver_display_name = name;
-      }
-      urls.push(item);
-      logAudit(this.ctx, 'entity_downloaded', this.ctx.user?.id ?? null, { name });
+      throw e;
     }
 
     return { urls, expires: expiresAt > 0 ? new Date(expiresAt * 1000).toISOString() : null };
