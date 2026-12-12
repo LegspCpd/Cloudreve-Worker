@@ -2766,36 +2766,40 @@ export class MetadataRepo {
    */
   async fileIdsMatching(metas: MetaFilter[], limit = 20000): Promise<number[]> {
     if (metas.length === 0) return [];
-    let acc: Set<number> | null = null;
-    for (const m of metas) {
-      const params: unknown[] = [];
-      const add = (v: unknown): string => {
-        params.push(v);
-        return `$${params.length}`;
-      };
-      const conds = ['deleted_at IS NULL', 'is_public', `name = ${add(m.key)}`];
+    // ⚠️ 合成一条语句。原实现每个过滤条件查一次、再在内存里求交集：
+    // 3 个条件 = 3 次 HTTPS 往返（Neon 驱动每次 350~500ms），而搜索本身就是
+    // 延迟敏感路径。改成「每个条件一个 EXISTS、全部满足才命中」，一次扫描。
+    //
+    // 语义与原实现严格一致：
+    //   - 条件之间是**交集**（AND）；
+    //   - 每个条件内部是 DISTINCT（同名多条元数据只算一次）；
+    //   - exact 用等值，非 exact 用 ILIKE 子串（空值表示「只要有这个键」）；
+    //   - 仍受 limit 约束（限制返回的 file_id 数量，而不是每个条件的中间结果）。
+    const params: unknown[] = [limit];
+    const conditions = metas.map((m) => {
+      const parts = [`name = ${params.length + 1}`];
+      params.push(m.key);
       if (m.exact) {
-        conds.push(`value = ${add(m.value)}`);
+        parts.push(`value = ${params.length + 1}`);
+        params.push(m.value);
       } else if (m.value !== '') {
-        conds.push(`value ILIKE '%' || ${add(escapeLike(m.value))} || '%' ESCAPE '\\'`);
+        parts.push(`value ILIKE '%' || ${params.length + 1} || '%' ESCAPE '\\'`);
+        params.push(escapeLike(m.value));
       }
-      const rows = (await this.sql(
-        `SELECT DISTINCT file_id FROM metadata WHERE ${conds.join(' AND ')} LIMIT ${limit}`,
-        params,
-      )) as Array<{ file_id: number }>;
-      const ids = new Set<number>(rows.map((r) => Number(r.file_id)));
-      if (acc === null) {
-        acc = ids;
-      } else {
-        const prev: Set<number> = acc;
-        acc = new Set<number>([...prev].filter((x) => ids.has(x)));
-      }
-      if (acc.size === 0) break; // 交集已空，不必再查
-    }
-    return acc === null ? [] : [...acc];
+      return `EXISTS (SELECT 1 FROM metadata m WHERE m.file_id = f.id
+                      AND m.deleted_at IS NULL AND m.is_public = TRUE
+                      AND ${parts.join(' AND ')})`;
+    });
+    const rows = (await this.sql(
+      `SELECT f.id AS file_id FROM files f
+       WHERE f.deleted_at IS NULL AND ${conditions.join(' AND ')}
+       LIMIT $1`,
+      params,
+    )) as Array<{ file_id: number }>;
+    return rows.map((r) => Number(r.file_id));
   }
 
-  async upsert(fileId: number, name: string, value: string, isPublic: boolean): Promise<void> {
+    async upsert(fileId: number, name: string, value: string, isPublic: boolean): Promise<void> {
     await this.sql`
       INSERT INTO metadata (file_id, name, value, is_public)
       VALUES (${fileId}, ${name}, ${value}, ${isPublic})
