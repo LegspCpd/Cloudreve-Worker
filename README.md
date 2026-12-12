@@ -10,7 +10,7 @@
 ![Runtime](https://img.shields.io/badge/runtime-Cloudflare%20Workers-F38020?logo=cloudflare&logoColor=white)
 ![Language](https://img.shields.io/badge/language-TypeScript-3178C6?logo=typescript&logoColor=white)
 ![Database](https://img.shields.io/badge/database-PostgreSQL-336791)
-![Upstream](https://img.shields.io/badge/aligned%20with-Cloudreve%204.19.1-lightgrey)
+![Upstream](https://img.shields.io/badge/aligned%20with-Cloudreve%204.20.0-lightgrey)
 [![Ask DeepWiki](https://img.shields.io/badge/Ask%20DeepWiki-deepwiki.com-8A2BE2?logo=wikipedia&logoColor=white)](https://deepwiki.com/LegspCpd/Cloudreve-Worker)
 
 [上游主页](https://cloudreve.org) • [上游演示站](https://demo.cloudreve.org) • [上游文档](https://docs.cloudreve.org) • [上游仓库](https://github.com/cloudreve/Cloudreve)
