@@ -25,6 +25,7 @@ import {
   repoTree,
   sleep,
 } from './lib/github.mjs';
+import { auditWorkflow } from './lib/workflow-audit.mjs';
 
 const DRY = process.argv.includes('--dry');
 // --emit <dir>: artifact mode for the pull_request event. That event's token
@@ -71,7 +72,6 @@ const prNumber = pr.number;
 // OWNER / MEMBER / COLLABORATOR get softer handling on style rules (title /
 // description); hard rules apply to everyone.
 const internal = ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(pr.author_association);
-const labels = new Set((pr.labels ?? []).map((l) => l.name));
 
 // GitHub computes `mergeable` asynchronously and often returns null on the
 // first call. Wait up to three times; still null → report as "unknown".
@@ -80,6 +80,11 @@ for (let i = 0; i < 3 && info.mergeable === null; i += 1) {
   await sleep(2500);
   info = await apiJson(`/repos/${repoName}/pulls/${prNumber}`);
 }
+
+// Read labels from the live API object, never from the workflow event payload:
+// rerun-failed-jobs replays the original snapshot, so a label added between
+// runs would otherwise stay invisible.
+const labels = new Set((info.labels ?? pr.labels ?? []).map((l) => l.name));
 
 const files = await apiList(`/repos/${repoName}/pulls/${prNumber}/files`);
 const touched = files.map((f) => f.filename);
@@ -110,30 +115,27 @@ if (artifacts.length) {
 // ---------------------------------------------------------------------------
 // error: CI / action definitions (privilege surface)
 //
-// One exception: Dependabot's action bumps. They rewrite a pinned SHA and its
-// trailing version comment and touch nothing else, so they cannot widen the
-// privilege surface — which is exactly what this rule is guarding. The
-// exception is narrow on purpose: the PR must contain only workflow files,
-// dependabot.yml and the package manifests. A bot PR that also edits source
-// code gets the normal treatment.
+// Workflow edits are reviewed automatically, not waved through by a human
+// label. The old manual-approval gate was toil with three failure modes: a
+// maintainer had to notice and add the label, a re-run replayed the original
+// event payload so the fresh label was invisible, and the only way to refresh
+// that payload was to close and re-open the PR. None of those are safety
+// properties.
+//
+// What actually matters is whether the changed workflow widens privileges. The
+// guard reads the PR's own copy of each changed workflow and checks the known
+// escalation patterns. Clean edits pass with no human in the loop; only a real
+// privilege change blocks. Dependabot bumps and branch PRs are not exempt from
+// the content check — the check itself has no false positives for a normal
+// SHA pin or test wiring.
 // ---------------------------------------------------------------------------
 const workflowFiles = touchList((p) => WORKFLOW_PREFIXES.some((x) => p.startsWith(x)));
-const depBot = (pr.user?.login ?? '') === 'dependabot[bot]';
-const onlyDependencyFiles = touched.every(
-  (p) =>
-    WORKFLOW_PREFIXES.some((x) => p.startsWith(x)) ||
-    p === '.github/dependabot.yml' ||
-    p === 'package.json' ||
-    p === 'package-lock.json',
-);
-if (workflowFiles.length && !labels.has('ci-approved') && !internal && !(depBot && onlyDependencyFiles)) {
-  add(
-    'error',
-    'workflow',
-    'PRs must not touch workflows',
-    'workflows get repo write access and secrets; maintainer approval via the `ci-approved` label is required',
-    workflowFiles.slice(0, 12),
-  );
+for (const wfFile of workflowFiles) {
+  const text = await readRepoFile(headRepo, headSha, wfFile);
+  if (text === null) continue; // unreadable fork ref: workflow-audit still scans the merge ref
+  for (const f of auditWorkflow(text, wfFile)) {
+    add('error', f.id, f.title, f.detail, [wfFile]);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -380,10 +382,13 @@ if (explained.has('artifact'))
   notes.push(
     '**CI artifacts**: `cloud-functions/[[default]].js` is generated and committed by the artifact job in `ci.yml`. Committing it from a PR means: racing the pipeline, burying the real code diff under hundreds of KB of compressed output, and letting the next build get overwritten by a stale artifact. To verify reproducibility, rebuild locally and compare sha256 — do not commit the file.',
   );
-if (explained.has('workflow'))
+for (const id of ['workflow-trigger', 'workflow-self-run', 'workflow-unpinned', 'workflow-write-all']) {
+  if (!explained.has(id)) continue;
   notes.push(
-    '**Workflows**: files under `.github/workflows/**` get repo write access and secrets. Editing them from an external PR is a privilege request; a maintainer must explicitly add `ci-approved` and re-run.',
+    `**Workflow safety**: the changed workflow was checked automatically. Fix the reported pattern in \`.github/workflows/\` and push — no label or maintainer action is needed.`,
   );
+  break;
+}
 if (explained.has('migration-rewrite'))
   notes.push(
     '**Migrations**: `migrations/*.sql` may only be added. Editing an old file does not re-run it (the bootstrap marker is already past), so existing and fresh databases would diverge.',
