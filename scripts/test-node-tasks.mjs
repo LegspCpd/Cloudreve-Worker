@@ -186,7 +186,7 @@ async function main() {
       updated_at: new Date(),
       deleted_at: null,
     };
-    const meta = { siteId: 'site-id', siteUrl: `http://127.0.0.1:${MASTER_PORT}`, version: '4.19.1' };
+    const meta = { siteId: 'site-id', siteUrl: `http://127.0.0.1:${MASTER_PORT}`, version: '4.20.0' };
 
     // --- 派任务 -----------------------------------------------------------
     const state = JSON.stringify({
@@ -196,7 +196,7 @@ async function main() {
       dst: 'cloudreve://my/下载/big.bin',
       master_site_url: `http://127.0.0.1:${MASTER_PORT}`,
       master_site_id: 'site-id',
-      master_site_version: '4.19.1',
+      master_site_version: '4.20.0',
     });
     const body = JSON.stringify({ type: 'remote_download', state });
     const headers = await signNodeRequest(node, meta, {

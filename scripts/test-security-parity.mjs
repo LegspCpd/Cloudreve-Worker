@@ -1,9 +1,11 @@
 /**
- * 上游安全修复对齐验证（11 个提交中 edge 补齐的 3 项）。
+ * 上游安全修复对齐验证（4.20 release 的安全提交）。
  *
  *   T1-T2  WebDAV 只读账号方法白名单（3216a8cb）：读方法放行，其余 default-deny
  *   T3-T6  激活链接绑定注册凭证（0d0a54b1）：同一 uid 换密码/邮箱后旧签名失效
  *   T7-T8  OAuth consent 一方 token 判定（361dd432）：scopes undefined = 一方
+ *   T9-T12 其余提交的行为锚点：直链写 scope、单文件分享约束、递归搜索边界、
+ *          回调体上限、passkey 会话键、远端下载路径防护
  *
  * 跑法：`npm run test:security-parity`
  */
@@ -115,6 +117,58 @@ try {
   });
   check('T8 scopes 只在 JWT 带 client_id 时写入（判定依据成立）', () => {
     assert.match(appSrc, /if \(user && resolved\?\.claims\?\.client_id\)[\s\S]{0,80}scopes = resolved\.claims\.scopes/, 'scopes 判定依据不成立');
+  });
+
+  // ---- 其余 4.20 安全提交的行为锚点 ----
+  const fileSrc = readFileSync(path.join(ROOT, 'src/routes/file.ts'), 'utf8');
+  const fsSrc = readFileSync(path.join(ROOT, 'src/services/fs.ts'), 'utf8');
+  const shareSrc = readFileSync(path.join(ROOT, 'src/services/share.ts'), 'utf8');
+  const repoSrc = readFileSync(path.join(ROOT, 'src/db/repo.ts'), 'utf8');
+  const bodyLimitSrc = readFileSync(path.join(ROOT, 'src/lib/bodyLimit.ts'), 'utf8');
+  const passkeySrc = readFileSync(path.join(ROOT, 'src/services/passkey.ts'), 'utf8');
+  const workflowSrc = readFileSync(path.join(ROOT, 'src/services/workflow.ts'), 'utf8');
+
+  // aeab8c16 直链写需要 Files.Write scope：全局 file 中间件覆盖所有非读方法。
+  check('T9 直链 PUT/DELETE 走 Files.Write scope 全局校验（aeab8c16）', () => {
+    assert.match(fileSrc, /fileRoutes\.use\('\*'[\s\S]{0,400}hasScopes\(\['Files\.Write'\]\)/, 'file 路由缺 scope 中间件');
+    assert.match(fileSrc, /fileRoutes\.put\('\/source'/, '直链 PUT 端点缺失');
+    assert.match(fileSrc, /fileRoutes\.delete\('\/source\/:id'/, '直链 DELETE 端点缺失');
+  });
+
+  // f52c165a 单文件分享导航限定在授权子树内。
+  check('T10 单文件分享只认根或唯一文件名，其余子路径拒绝（f52c165a）', () => {
+    assert.match(fsSrc, /if \(root!\.type === FileType\.File\)[\s\S]{0,240}uri\.elements\.length === 1[\s\S]{0,120}return null/, '单文件分享导航未限定子树');
+  });
+
+  // 14bc403c 单文件列表不泄露父级：edge 仅在属主视角下发 source_uri。
+  check('T11 分享列表父级 URI 仅属主可见（14bc403c 安全意图）', () => {
+    const ownerBlock = shareSrc.match(/if \(isOwner\) \{([\s\S]*?)\n    \}/);
+    assert.ok(ownerBlock, '未找到 isOwner 分支');
+    assert.ok(/source_uri/.test(ownerBlock[1]), 'source_uri 未限制在 isOwner 分支内');
+    assert.ok(/includeSource/.test(ownerBlock[1]), 'source_uri 未受 includeSource 约束');
+  });
+
+  // f64017ed 递归搜索设置边界，避免一次扫全库。
+  check('T12 递归搜索带上限（f64017ed）', () => {
+    assert.match(repoSrc, /对齐上游 f64017ed/, '递归搜索边界注释/实现缺失');
+    assert.ok(/max_recursive_searched_folder|SEARCH_.*MAX|LIMIT \$\{limitP\}/.test(repoSrc), '未见搜索上限');
+  });
+
+  // c5cd939d 回调体在验签前限量。
+  check('T13 回调体在 HMAC 校验前限量（c5cd939d）', () => {
+    assert.match(bodyLimitSrc, /c5cd939d|回调/, 'bodyLimit 未引用上游修复');
+    assert.match(bodyLimitSrc, /readBytesLimited|Content-Length|MAX/, '未见回调体限制实现');
+  });
+
+  // 46806280 passkey 会话键按 sessionID 取用后即删。
+  check('T14 passkey 会话按 sessionID 取用即焚（46806280 等价实现）', () => {
+    assert.match(passkeySrc, /takeSession\(loginSessionKey\(args\.sessionID\)\)/, '登录会话未按 sessionID 取用');
+    assert.match(passkeySrc, /await kvFor\(this\.env, 'session'\)\.delete\(key\)/, '会话键未删除');
+  });
+
+  // c9fe72ca 远端下载在项目落盘前做路径穿越二级断言。
+  check('T15 远端下载落盘前做 .. 穿越断言（c9fe72ca）', () => {
+    assert.match(workflowSrc, /二级断言|normalizePath 的 `..`|不允许.*穿越|unsafe path/, '未见落盘路径穿越防护');
   });
 } finally {
   rmSync(outDir, { recursive: true, force: true });

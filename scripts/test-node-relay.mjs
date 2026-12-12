@@ -138,7 +138,7 @@ async function main() {
       updated_at: new Date(),
       deleted_at: null,
     };
-    const meta = { siteId: 'site-id-123', siteUrl: 'https://pan.example.com', version: '4.19.1' };
+    const meta = { siteId: 'site-id-123', siteUrl: 'https://pan.example.com', version: '4.20.0' };
     const driver = new NodeRelayDriver(policy, async () => ({ node, meta }));
 
     eq('chunkSize 取策略设置', driver.chunkSize, 50);

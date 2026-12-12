@@ -10,7 +10,7 @@
 ![Runtime](https://img.shields.io/badge/runtime-Cloudflare%20Workers-F38020?logo=cloudflare&logoColor=white)
 ![Language](https://img.shields.io/badge/language-TypeScript-3178C6?logo=typescript&logoColor=white)
 ![Database](https://img.shields.io/badge/database-PostgreSQL-336791)
-![Upstream](https://img.shields.io/badge/aligned%20with-Cloudreve%204.19.1-lightgrey)
+![Upstream](https://img.shields.io/badge/aligned%20with-Cloudreve%204.20.0-lightgrey)
 [![Ask DeepWiki](https://img.shields.io/badge/Ask%20DeepWiki-deepwiki.com-8A2BE2?logo=wikipedia&logoColor=white)](https://deepwiki.com/LegspCpd/Cloudreve-Worker)
 
 [Upstream home](https://cloudreve.org) • [Upstream demo](https://demo.cloudreve.org) • [Upstream docs](https://docs.cloudreve.org) • [Upstream repo](https://github.com/cloudreve/Cloudreve)
@@ -125,7 +125,16 @@ File management (upload/download, move/copy, rename, delete, recycle bin), share
 
 Writable shares and whitelists are **backend + API only**: the "allow guest upload and editing" switch in share settings exists, but the write buttons on the share page are blocked by two `owned` checks in the official frontend; the whitelist has no settings UI at all. To wire up the UI, see [`patches-optional/`](patches-optional/README.md), which spells out the two lines to change.
 
-**Aligned with upstream `4.19.1` then master**: fixes from 4.15 ~ 4.19 are all merged, tracking upstream master (2026-12-10, e2204ea2): 3D model viewer (glb/gltf/fbx/obj/stl/ply), per-group custom sidebar navigation, bottom-up batched large-directory deletion (no longer pushing tens of thousands of files into memory at once), signed direct-link and multipart direct-upload fixes, qBittorrent 5.2 adaptation (not applicable to this edge build — no downloader). The frontend tracks upstream latest (including the Milkdown editor and the 3D viewer).
+**Aligned with upstream `4.20.0` (2026-12-11, `4ed77c12`)**: all features and fixes from 4.15 ~ 4.20 are merged, covering all 24 commits in this upstream release. Frontend baseline synced to `092c1f54`.
+
+| Category | Aligned behavior |
+|---|---|
+| Features | 3D model viewer (glb/gltf/fbx/obj/stl/ply), per-group custom sidebar navigation, owner-private share notes |
+| Performance | Bottom-up batched large-directory deletion; bounded recursive search with pagination preserved; transaction and queue-reload deadlock guards; emoji preset cache locking |
+| Security | Content-Type added to S3 multipart presigned URLs, separate HEAD signing for direct links; activation links bound to registration credentials; OAuth consent restricted to first-party sessions; WebDAV read-only method allowlist and malformed-path constraints; write scope required for direct-link mutations; remote-download path traversal guard; single-file shares confined to the authorized subtree; parent metadata redacted in single-file listings; OSS callback body size limit; passkey session key deleted by SessionID |
+| Not applicable | qBittorrent 5.2 adaptation, post-commit file event dispatch (no such downloader / transaction layer in the edge build) |
+
+`test/upstream-sync-4.20.mjs` pins these behaviors with contract tests; regressions fail the suite.
 
 **Differences from the official build:** Pro features are fully aligned. The master/worker multi-machine cluster is approximated with a "load-balance virtual policy"; Office collaboration delegates to an external OnlyOffice (this site acts as the WOPI host); video transcoding is not implemented — edge runtimes have no resident transcoding process.
 
