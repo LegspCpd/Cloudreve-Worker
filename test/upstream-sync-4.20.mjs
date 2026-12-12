@@ -55,6 +55,11 @@ check(
   /const marker = `\$\{last\}#\$\{PATCH_VERSION\}`/.test(provision),
 );
 check('自举版本号已提升（>= v24）', /bootstrap:done:v(2[4-9]|[3-9]\d)/.test(provision));
+// 后端版本号通过 X-Cr-Version 下发，前端据此做版本 gating；必须跟上上游 release tag。
+check(
+  '后端版本已对齐上游 4.20.0',
+  /BACKEND_VERSION = '4\.20\.0'/.test(read('src/lib/version.ts')),
+);
 
 // ---------------------------------------------------------------------------
 // T4-T5 自定义导航按用户组过滤
@@ -62,7 +67,13 @@ check('自举版本号已提升（>= v24）', /bootstrap:done:v(2[4-9]|[3-9]\d)/
 const site = read('src/routes/site.ts');
 check('site config 的 nav items 走过滤函数', /custom_nav_items: filterCustomNavItems\(/.test(site));
 check('过滤时会剔除 group_ids 字段', /group_ids: rawGroupIds, \.\.\.rest/.test(site));
-check('匿名访客按匿名组判定', /groupId && groupId > 0 \? groupId : AnonymousGroupID/.test(site));
+check(
+  '过滤函数带 group_users 两级 fallback（对齐 resolveUserGroupID）',
+  /filterCustomNavItems\(\s*items: unknown\[\]/.test(site) &&
+    /groupUsers: number \| undefined/.test(site) &&
+    /groupId && groupId > 0[\s\S]*?groupUsers && groupUsers > 0[\s\S]*?AnonymousGroupID/.test(site) &&
+    /ctx\.user\?\.group_users/.test(site),
+);
 
 // ---------------------------------------------------------------------------
 // T6-T8 S3 预签名

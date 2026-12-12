@@ -61,9 +61,20 @@ function parseJson<T>(raw: string | undefined | null, fallback: T): T {
  * `group_ids` 只在管理端保存时有意义，**响应里必须抹掉** —— 否则前端会把
  * 内部组 ID 当成展示数据，用户也能借它推断出站点有几组、自己是第几组。
  */
-function filterCustomNavItems(items: unknown[], groupId: number | undefined): unknown[] {
+function filterCustomNavItems(
+  items: unknown[],
+  groupId: number | undefined,
+  groupUsers: number | undefined,
+): unknown[] {
   if (items.length === 0) return [];
-  const viewerGroup = groupId && groupId > 0 ? groupId : AnonymousGroupID;
+  // 对齐上游 resolveUserGroupID 的两级 fallback：先用已加载的组行 id，
+  // 失效时退回 user.group_users，都没有才算匿名组（3）。
+  const viewerGroup =
+    groupId && groupId > 0
+      ? groupId
+      : groupUsers && groupUsers > 0
+        ? groupUsers
+        : AnonymousGroupID;
   const out: unknown[] = [];
   for (const item of items) {
     if (item === null || typeof item !== 'object') continue;
@@ -554,6 +565,7 @@ siteRoutes.get('/config/:section', async (c) => {
         custom_nav_items: filterCustomNavItems(
           parseJson(s.get('custom_nav_items', '[]'), [] as unknown[]),
           ctx.user?.group?.id,
+          ctx.user?.group_users,
         ),
         custom_html: {
           headless_footer: s.get('headless_footer_html', ''),
