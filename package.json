@@ -128,7 +128,8 @@
     "test:list-cache": "node test/list-cache-contract.mjs",
     "test:list-cache-behavior": "node test/list-cache-behavior-contract.mjs",
     "test:bulk-update": "node test/bulk-update-contract.mjs",
-    "test:r2-binding": "node test/r2-binding-contract.mjs"
+    "test:r2-binding": "node test/r2-binding-contract.mjs",
+    "test:lock-owner": "node test/lock-owner-injection-contract.mjs"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.2.2",

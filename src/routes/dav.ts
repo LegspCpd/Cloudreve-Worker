@@ -1197,8 +1197,21 @@ function parseLockInfo(xml: string): { scope: LockScope; owner: string } | null 
   const scope: LockScope = /<(?:\w+:)?shared\b[^>]*>/i.test(xml) ? 'shared' : 'exclusive';
   const owner = /<(?:\w+:)?owner\b[^>]*>([\s\S]*?)<\/(?:\w+:)?owner>/i.exec(xml);
   const rawOwner = owner ? owner[1]!.trim() : '';
-  // owner 内部本身是 XML（通常是 <D:href>）就原样回写；纯文本转义后当文本节点
-  return { scope, owner: rawOwner.includes('<') ? rawOwner : escapeXml(rawOwner) };
+  // ⚠️ owner 会被原样写进响应里的 <D:owner>…</D:owner>，所以**绝不能**把客户端
+  // 给的任意 XML 直接回写 —— 那是 XML 注入：LOOK body 里塞
+  //   <D:owner><D:href>x</D:href><D:evil>…</D:evil></D:owner>
+  // 就会让注入的 <D:evil> 成为 lockdiscovery 的合法子元素，劫持后续客户端解析。
+  //
+  // RFC 4918 §14.12 允许 owner 是任意 XML，但我们只需要「谁持有」这一个语义，
+  // 取其中唯一的 <D:href> 文本即可；形状不符（多个 href、嵌套奇怪结构）就
+  // 退化成整个字符串当文本节点转义。这样既保住了标准客户端的 owner 展示，
+  // 又保证输出里不可能出现客户端控制的标签。
+  const hrefMatch = /^<(?:(\w+):)?href\b[^>]*>([\s\S]*?)<\/(?:(\w+):)?href>$/i.exec(rawOwner);
+  if (hrefMatch && (hrefMatch[1] ?? '') === (hrefMatch[3] ?? '')) {
+    const prefix = hrefMatch[1] ? `${hrefMatch[1]}:` : '';
+    return { scope, owner: `<${prefix}href>${escapeXml(hrefMatch[2]!.trim())}</${prefix}href>` };
+  }
+  return { scope, owner: escapeXml(rawOwner) };
 }
 
 function parseLockToken(header: string | undefined): string | null {
