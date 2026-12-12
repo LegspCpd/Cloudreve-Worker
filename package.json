@@ -130,7 +130,8 @@
     "test:bulk-update": "node test/bulk-update-contract.mjs",
     "test:r2-binding": "node test/r2-binding-contract.mjs",
     "test:lock-owner": "node test/lock-owner-injection-contract.mjs",
-    "test:batch-limits": "node test/batch-limits-contract.mjs"
+    "test:batch-limits": "node test/batch-limits-contract.mjs",
+    "test:dir-epoch": "node test/dir-epoch-contract.mjs"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.2.2",

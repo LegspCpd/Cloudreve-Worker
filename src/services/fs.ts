@@ -102,6 +102,18 @@ import { RATE_LIMITS, hitRateLimit } from '../lib/rateLimit';
 import { CATEGORY_QUERIES, parseSearchFilters, type SearchFilters } from '../lib/searchQuery';
 import { stageMark } from '../lib/timings';
 import { coloCacheDelete, coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
+
+/**
+ * 目录列表的纪元表（进程内）。值每次写操作 +1，缓存的键里带着它。
+ *
+ * 为什么用纪元而不是删键：删键必须知道键长什么样，而列表的键由
+ * 「页 × 页大小 × 排序字段 × 方向 × typeFilter」组合而成，永远枚举不完。
+ * 纪元只关心「这个目录被改过」，不关心缓存里存了多少种视图。
+ *
+ * 进程内 Map 是主副本（isolate 内存，读写零成本），同时写一份到 colo 让
+ * 同节点其它 isolate 也能感知。Map 被回收时从 colo 拉回，最多退化成 0。
+ */
+const dirEpoch = new Map<string, number>();
 import { normalizeFile } from '../db/repo';
 
 /**
@@ -917,27 +929,47 @@ export class FileSystemService {
    */
   /** 公开：上传路径（UploadService）在 createSession 里建好文件行后也要失效。 */
   invalidateDirList(ownerId: number | null, dirId: number | null): void {
-    const prefix = `dirlist:${ownerId ?? '-'}:${dirId ?? '-'}`;
-    // 分页/排序/过滤的组合无法穷举，按前缀逐页清（页数是有限的，且都是本地
-    // Cache API 操作，1~3ms）。常见组合：第 0 页 + 几种排序。
-    const combos: string[] = [];
-    for (const page of [0, 1, 2]) {
-      for (const ps of [50, 100, 200, 500, 1000, 2000]) {
-        for (const ob of ['name', 'size', 'updated_at', 'created_at']) {
-          for (const od of ['asc', 'desc']) {
-            combos.push(`${prefix}:${page}:${ps}:${ob}:${od}:-`);
-          }
-        }
-      }
-    }
-    for (const k of combos) void coloCacheDelete(k);
+    // ⚠️ 用**纪元号**而不是枚举键。
+    //
+    // 原来按「页 × 页大小 × 排序字段 × 方向 × typeFilter」穷举删除，但组合永远
+    // 不可能是完备的：`typeFilter` 有 0/1/null 三种、页大小是用户可控的、排序
+    // 字段也能扩展。漏掉的那一格就会在写完之后继续返回旧列表，直到 TTL。
+    //
+    // 改成：每个目录一个单调递增的版本号，缓存键把它带上。写操作只递增版本号，
+    // 所有历史键（任何分页/排序/过滤组合）立刻不再被查找 —— 不需要知道它们长
+    // 什么样。旧键靠物理 TTL 自然回收，不占额外删除成本。
+    const key = this.dirEpochKey(ownerId, dirId);
+    const next = (dirEpoch.get(key) ?? 0) + 1;
+    dirEpoch.set(key, next);
+    // 写进 colo 让同节点内其它 isolate 也能看到（Cache API 跨 isolate 共享）。
+    // 失败无所谓：本 isolate 的 dirEpoch 已经递增，最坏情况是别的 isolate
+    // 继续命中旧键直到 TTL —— 与之前的行为相同，不会更差。
+    void coloCachePutJson(key, next, 60);
+  }
+
+  /** 目录列表缓存的纪元键（与数据键分开，避免前缀冲突）。 */
+  private dirEpochKey(ownerId: number | null, dirId: number | null): string {
+    return `direpoch:${ownerId ?? '-'}:${dirId ?? '-'}`;
+  }
+
+  /** 读当前纪元；本地没有就从 colo 拉一次（跨 isolate 共享）。 */
+  private async dirEpochOf(ownerId: number | null, dirId: number | null): Promise<number> {
+    const key = this.dirEpochKey(ownerId, dirId);
+    const local = dirEpoch.get(key);
+    if (local !== undefined) return local;
+    const remote = await coloCacheGetJson<number>(key, 60);
+    const value = typeof remote === 'number' && Number.isFinite(remote) ? remote : 0;
+    dirEpoch.set(key, value);
+    return value;
   }
   private async cachedList(
     ownerId: number | null,
     dirId: number | null,
     params: { page: number; pageSize: number; orderBy: string; orderDirection: string; typeFilter: number | null },
   ): Promise<{ files: FileRow[]; total: number }> {
-    const key = `dirlist:${ownerId ?? '-'}:${dirId ?? '-'}:${params.page}:${params.pageSize}:${params.orderBy}:${params.orderDirection}:${params.typeFilter ?? '-'}`;
+    // 键里带纪元号：写操作递增纪元后，任何分页/排序/过滤组合的历史键自动作废。
+    const epoch = await this.dirEpochOf(ownerId, dirId);
+    const key = `dirlist:${ownerId ?? '-'}:${dirId ?? '-'}:${epoch}:${params.page}:${params.pageSize}:${params.orderBy}:${params.orderDirection}:${params.typeFilter ?? '-'}`;
     const hit = await coloCacheGetJson<{ files: unknown[]; total: number }>(key, 8);
     if (hit) {
       // Date 经 JSON 往返变成字符串，还原成 FileRow 的原形状

@@ -45,7 +45,9 @@ const check = (label, ok, detail) => {
 
 // --- 3. TTL 必须短（列表是最贴近写操作的数据）---
 {
-  const m = code.match(/coloCacheGetJson<[^>]*>\(key, (\d+)\)/);
+  // 注意：现在有两个 coloCacheGetJson —— 先读「纪元」（60s），再读「数据」（8s）。
+  // 断言要落在**数据键**上（键名含 dirlist），不能取第一个匹配。
+  const m = code.match(/coloCacheGetJson<[^>]*>\(key, (\d+)\)\s*;\s*\n\s*if \(hit\)/);
   const ttl = m ? Number(m[1]) : -1;
   check('读缓存 TTL <= 30s', ttl > 0 && ttl <= 30, 'ttl=' + ttl);
 }
