@@ -305,6 +305,12 @@ export class UploadService {
       }
     }
 
+    // ⚠️ 上传也要让目录列表缓存失效。createSession 在**这一步**就把文件行写进
+    // 库了（不是等到最后一片上传完），所以不失效的话，页面上看不到刚建的文件，
+    // 要等 8s TTL —— 正是 fs.ts 里那条注释要避免的情形。
+    // 这里拿得到 parent.id 与 user.id，与 fs.create 的失效口径一致。
+    this.fs.invalidateDirList(user.id, parent.id);
+
     // 实体：占位，等上传完成后写入真实大小并清掉 upload_session_id
     const entity = await this.ctx.entities.create({
       type: EntityType.Version,

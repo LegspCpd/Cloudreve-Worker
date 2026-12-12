@@ -94,6 +94,18 @@ export function base32Decode(input: string): Uint8Array<ArrayBuffer> | null {
     }
   }
 
+  // 空结果必须返回 null，不能返回空 Uint8Array。
+  //
+  // 只含填充/空白的密钥（`''`、`'====='`、`'   '`）会被上面全部跳过，
+  // 解出 0 字节。这个空数组一路传到 `hotpCode` 的 `crypto.subtle.importKey`
+  // 会直接抛 `DOMException: Zero-length key is not supported` —— 于是
+  // `validateTotp` 抛 500 而不是返回 false。
+  //
+  // `validateTotp` 只挡了 `!secret`（空字符串），挡不住 `'====='` 这类
+  // 「非空但解不出字节」的脏值；而它被 4 处直接喂数据库里的
+  // `two_factor_secret`。一旦那里存了这种值，用户每次登录 2FA 都是 500，
+  // 永久锁在登录页。Go 侧对应 `ErrValidateSecretInvalidBase32` 也是走 false。
+  if (bytes.length === 0) return null;
   return new Uint8Array(bytes);
 }
 

@@ -43,8 +43,28 @@ export function resolveDavTarget(accountUri: string, pathname: string): URI | nu
   if (base.fsType !== 'my' && base.fsType !== 'share') return null;
   if (!pathname.startsWith(DAV_PREFIX)) return null;
 
-  const rel = safeDecode(pathname.slice(DAV_PREFIX.length));
-  if (rel === null) return null;
+  // 逐段解码，并在解码后拒绝 NUL。
+  //
+  // ⚠️ 这里**不是**穿越防线 —— 真正的防线是下面的账号根检查。说清楚免得误导：
+  // 逐段解码**不能**把 %2F 留在段内，因为段内解码完还是会 join 回一条路径：
+  //   'a%2F..%2F..%2Fetc' -> 解码 'a/../../etc' -> normalizePath -> '/etc'
+  // 与整条解码得到的字符串完全一样。所以别指望这层拦住 ../。
+  //
+  // 这层的实际作用只有两个：
+  //  1. 畸形百分号按「无效路径」处理（safeDecode 返回 null），而不是让
+  //     decodeURIComponent 抛 URIError 变成 500 —— 扫描器随手打一个 /dav/%zz
+  //     不该是一个 500；
+  //  2. 拒绝解码后的 NUL：'a%00b' 会带 \0 进下游名字处理，C 字符串式的截断会
+  //     让「校验的名字」与「实际使用的名字」不一致。
+  const segments = pathname.slice(DAV_PREFIX.length).split('/');
+  const decodedSegs: string[] = [];
+  for (const seg of segments) {
+    const d = safeDecode(seg);
+    if (d === null) return null;
+    if (d.includes('\u0000')) return null;
+    decodedSegs.push(d);
+  }
+  const rel = decodedSegs.join('/');
 
   // `withPath` 内部会做规整（折叠重复斜杠、解析 . 与 ..），所以这里先粗拼，
   // 穿越判断放在规整之后 —— 否则 `/dav/../etc` 这种会被当成合法相对路径。

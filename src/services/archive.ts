@@ -40,6 +40,14 @@ const ARCHIVE_BINDING = 'ARCHIVE_KV';
 const ARCHIVE_PREFIX = 'archive:';
 
 /**
+ * `archiveList` 单次返回的最大条数。
+ *
+ * 每条都要一次 `ns.get`（KV 没有批量取值 API），而 Workers 的免费档每次
+ * 请求只有 50 个子请求预算。20 条已经是「看一眼历史」的合理上限。
+ */
+const MAX_LIST_ENTRIES = 20;
+
+/**
  * 归档条目。
  *
  * `at` 是归档时间（写入方给出，取服务端时间），`kind` 标明归档的是什么
@@ -142,8 +150,12 @@ export async function archiveList<T = unknown>(
 ): Promise<ArchiveEntry<T>[]> {
   const ns = archiveKv(env);
   if (!ns) return [];
+  // ⚠️ limit 必须钳住。每条都要一次 ns.get，而 Workers 有子请求预算
+  // （免费档每次请求 50 个）。调用方传个 10000 就会直接打爆预算，
+  // 整个请求 500 —— 而且是「归档浏览」这种纯诊断功能拖垮业务。
+  const capped = Math.min(Math.max(1, Math.trunc(limit) || 20), MAX_LIST_ENTRIES);
   try {
-    const listed = await ns.list({ prefix: archivePrefix(kind, id), limit });
+    const listed = await ns.list({ prefix: archivePrefix(kind, id), limit: capped });
     const out: ArchiveEntry<T>[] = [];
     for (const k of listed.keys) {
       const raw = await ns.get(k.name, 'json');
@@ -157,15 +169,35 @@ export async function archiveList<T = unknown>(
 }
 
 /**
- * 归档键数量（诊断用）。只翻一页，用于判断「归档区到底有没有在用」。
+ * 归档键数量（诊断用）。
+ *
+ * ⚠️ 返回值带 `capped` 标记：KV 的 `list` 一页最多 1000 个键，这里**只翻一页**
+ * （诊断端点不该为了一个数字烧掉子请求预算）。超过 1000 时只能报「≥1000」。
+ *
+ * 之前直接返回 `keys.length`，管理员看到 `archive_entries: 1000` 会以为归档
+ * 恰好停在 1000 条 —— 实际可能是 5 万条。诊断数字必须能表达「我数不准」，
+ * 否则它比不显示更糟（会让人以为数据丢了，或者以为它没在增长）。
  */
-export async function archiveCount(env: Env, kind?: string): Promise<number> {
+export interface ArchiveCount {
+  /** 实际数到的条数。`capped` 为真时这是下限。 */
+  count: number;
+  /** 一页装满了：真实数量 >= count。 */
+  capped: boolean;
+}
+
+export async function archiveCount(env: Env, kind?: string): Promise<ArchiveCount> {
   const ns = archiveKv(env);
-  if (!ns) return 0;
+  if (!ns) return { count: 0, capped: false };
   try {
-    const listed = await ns.list({ prefix: kind ? `${ARCHIVE_PREFIX}${kind}:` : ARCHIVE_PREFIX, limit: 1000 });
-    return listed.keys.length;
+    const PAGE = 1000;
+    const listed = await ns.list({
+      prefix: kind ? `${ARCHIVE_PREFIX}${kind}:` : ARCHIVE_PREFIX,
+      limit: PAGE,
+    });
+    // list_complete=false 或正好装满一页，都说明可能还有更多。
+    const more = listed.list_complete === false || listed.keys.length >= PAGE;
+    return { count: listed.keys.length, capped: more };
   } catch {
-    return 0;
+    return { count: 0, capped: false };
   }
 }

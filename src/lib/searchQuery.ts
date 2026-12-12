@@ -44,7 +44,7 @@ export interface SearchFilters {
 }
 
 /** 转义 LIKE 的通配符（% 和 _），让用户输入按字面匹配。 */
-function escapeLike(s: string): string {
+export function escapeLike(s: string): string {
   return s.replace(/[\\%_]/g, (c) => `\\${c}`);
 }
 

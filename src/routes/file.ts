@@ -368,6 +368,11 @@ fileRoutes.post('/url', async (c) => {
     archive?: boolean;
   };
   if (!body.uris?.length) return fail(c, Err.param('uris is required'));
+  // 批量上限：缺了它一个请求就能让边缘对每条 URI 各解析/签名一次，
+  // 是唯一一个连非空校验都没有的 uris 端点（会直接 TypeError）。
+  if (body.uris.length > ctx.settings.maxBatchedFile) {
+    return fail(c, new AppError(40074, 'Too many uris'));
+  }
 
   try {
     const service = new FileSystemService(ctx);
@@ -752,7 +757,9 @@ const serveContent = async (c: AppRequest) => {
     }
 
     if (c.req.method === 'HEAD') {
-      return new Response(null, { status: 200, headers });
+      // HEAD 必须和同条件下的 GET 返回相同状态码：带 Range 时是 206，
+      // 否则 Content-Range + 部分 Content-Length 配 200 是自相矛盾的响应。
+      return new Response(null, { status: content.contentRange ? 206 : 200, headers });
     }
     // 限速：代理 URL 的 :speed 段（铸造时编入属主组限速，字节/秒），0 = 不限
     const speed = Number(c.req.param('speed')) || 0;
@@ -843,6 +850,9 @@ fileRoutes.delete('/', async (c) => {
     skip_soft_delete?: boolean;
   };
   if (!body.uris?.length) return fail(c, Err.param('uris is required'));
+  // 批量上限：与其它 uris 端点保持一致。缺了它，一个请求就能让边缘把
+  // 每条 URI 各做一次解析/查库（/metadata 还是 for 循环逐个写），
+  // 既放大延迟也放大连接占用。
   if (body.uris.length > ctx.settings.maxBatchedFile) {
     return fail(c, new AppError(40074, 'Too many uris'));
   }
@@ -862,6 +872,12 @@ fileRoutes.post('/restore', async (c) => {
   if (!ctx.user) return fail(c, Err.loginRequired());
   const body = (await c.req.json().catch(() => ({}))) as { uris?: string[] };
   if (!body.uris?.length) return fail(c, Err.param('uris is required'));
+  // 批量上限：与其它 uris 端点保持一致。缺了它，一个请求就能让边缘把
+  // 每条 URI 各做一次解析/查库（/metadata 还是 for 循环逐个写），
+  // 既放大延迟也放大连接占用。
+  if (body.uris.length > ctx.settings.maxBatchedFile) {
+    return fail(c, new AppError(40074, 'Too many uris'));
+  }
   try {
     await new FileSystemService(ctx).restore(body.uris.map((u) => URI.parse(u)));
     return ok(c);
@@ -915,6 +931,11 @@ fileRoutes.patch('/metadata', async (c) => {
   };
   if (!body.uris?.length || !body.patches?.length) {
     return fail(c, Err.param('uris and patches are required'));
+  }
+  // 批量上限：与其它 uris 端点一致。这里还是 for 循环逐个写库，缺上限时
+  // 一个请求就能把一次批量编辑放大成上千次往返。
+  if (body.uris.length > ctx.settings.maxBatchedFile) {
+    return fail(c, new AppError(40074, 'Too many uris'));
   }
   try {
     const service = new FileSystemService(ctx);
@@ -1092,6 +1113,12 @@ fileRoutes.put('/source', async (c) => {
   if (!ctx.user) return fail(c, Err.loginRequired());
   const body = (await c.req.json().catch(() => ({}))) as { uris?: string[] };
   if (!body.uris?.length) return fail(c, Err.param('uris is required'));
+  // 批量上限：与其它 uris 端点保持一致。缺了它，一个请求就能让边缘把
+  // 每条 URI 各做一次解析/查库（/metadata 还是 for 循环逐个写），
+  // 既放大延迟也放大连接占用。
+  if (body.uris.length > ctx.settings.maxBatchedFile) {
+    return fail(c, new AppError(40074, 'Too many uris'));
+  }
   try {
     const service = new FileSystemService(ctx);
     const download = new DownloadService(ctx, service);

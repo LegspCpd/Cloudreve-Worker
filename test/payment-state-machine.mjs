@@ -143,6 +143,17 @@ check('T6 已付未履行列表包含 stuck 订单', (await repo.listUnfulfilled
 check('T7 手动重置 fulfillment_failed → paid', (await repo.resetForRetry(stuck.id)) === true);
 check('T7 fulfilled 订单不能被重置', (await repo.resetForRetry(order.id)) === false);
 
+// T7b 同步回跳丢异步通知：订单永久停在 paid，也必须能被自动/手动重试恢复。
+const syncStuck = await repo.create({
+  user_id: 1, order_no: 'SYNC-STUCK', product_type: 'credit',
+  product_snapshot: { name: 'credit' }, amount: 100, provider: 'p1',
+});
+await repo.markPaid('SYNC-STUCK', 'TRADE-SYNC');
+check('T7b paid 卡单进入自动重试队列', (await repo.listDueRetries(10)).some((o) => o.order_no === 'SYNC-STUCK'));
+check('T7b 管理员可手动重置 paid 卡单', (await repo.resetForRetry(syncStuck.id)) === true);
+check('T7b 重置后仍可领取履行',
+  (await repo.claimFulfillment('SYNC-STUCK', 'p1:TRADE-SYNC', 'TOK-SYNC', 600))?.status === 'fulfilling');
+
 // ---------------------------------------------------------------------------
 // T8-T12 回调校验：pid 回退 / 必需字段 / 金额格式 / 跨商户订单 / 重复通知
 // 用桩替换仓储与 WAL，只验回调入口的安全判定。

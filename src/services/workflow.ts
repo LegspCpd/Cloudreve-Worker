@@ -96,6 +96,23 @@ const MAX_IMPORT_BYTES = 1024 * 1024 * 1024;
 /** 递归列举目录时的单页大小。 */
 const LIST_PAGE_SIZE = 500;
 
+/**
+ * 打包时允许的最深目录层数。
+ *
+ * `walk` 是递归的，深层嵌套会把 Worker 调用栈打爆（比 Node 更紧）。
+ * 64 层远超任何正常目录结构，同时给数据损坏成环留了余量。
+ */
+const MAX_ARCHIVE_DEPTH = 64;
+
+/**
+ * 单个压缩包允许的最大条目数。
+ *
+ * 与 zip.ts 的 `MAX_ENTRIES`（0xffff）对齐，但**必须在收集阶段就拦住**：
+ * createZipStream 的检查发生在全部条目已经收进内存之后，几十万文件时内存
+ * 早就炸了，那条检查永远跑不到。
+ */
+const MAX_ARCHIVE_ENTRIES = 0xffff;
+
 interface ArchiveItem {
   /** 包内路径；目录以 `/` 结尾 */
   name: string;
@@ -956,7 +973,7 @@ export class WorkflowService {
       const file = await this.fs.mustResolve(uri);
       if (file.type === FileType.Folder) {
         items.push({ name: `${file.name}/`, file, isDir: true });
-        await this.walk(file.id, file.name, items);
+        await this.walk(file.id, file.name, items, 0);
       } else {
         items.push({ name: file.name, file, isDir: false });
       }
@@ -964,7 +981,30 @@ export class WorkflowService {
     return items;
   }
 
-  private async walk(folderId: number, prefix: string, out: ArchiveItem[]): Promise<void> {
+  /**
+   * 递归收集目录。
+   *
+   * ⚠️ 两个上限都不能省：
+   *   - **深度**：这是**递归**函数，一个深层嵌套目录（用户可以先建 1000 层）
+   *     会把调用栈打爆；Workers 的栈空间比 Node 更紧。
+   *   - **条目数**：zip.ts 里 MAX_ENTRIES = 0xffff 的检查发生在
+   *     createZipStream 里，也就是 collect() **已经把全部条目收进内存之后**。
+   *     打包一个几十万文件的目录时，内存先炸，那条检查根本来不及跑。
+   *
+   * 两个超限都明确报错（而不是静默截断成"少几个文件"的包）。
+   */
+  private async walk(
+    folderId: number,
+    prefix: string,
+    out: ArchiveItem[],
+    depth = 0,
+  ): Promise<void> {
+    if (depth > MAX_ARCHIVE_DEPTH) {
+      throw new AppError(
+        CodeFeatureNotEnabled,
+        `Archive path exceeds the ${MAX_ARCHIVE_DEPTH} level depth limit at "${prefix}"`,
+      );
+    }
     const ownerId = this.ctx.requireUser().id;
     let page = 0;
     for (;;) {
@@ -980,9 +1020,18 @@ export class WorkflowService {
         const childPath = `${prefix}/${file.name}`;
         if (file.type === FileType.Folder) {
           out.push({ name: `${childPath}/`, file, isDir: true });
-          await this.walk(file.id, childPath, out);
+          await this.walk(file.id, childPath, out, depth + 1);
         } else {
           out.push({ name: childPath, file, isDir: false });
+        }
+        // 条目数上限：与 zip.ts 的 MAX_ENTRIES 对齐，但必须在**收集阶段**就拦住。
+        // createZipStream 的那条检查发生在全部条目已进内存之后，几十万文件时
+        // 内存早就炸了，检查永远跑不到。
+        if (out.length > MAX_ARCHIVE_ENTRIES) {
+          throw new AppError(
+            CodeFeatureNotEnabled,
+            `Archive would contain more than ${MAX_ARCHIVE_ENTRIES} entries`,
+          );
         }
       }
       if ((page + 1) * LIST_PAGE_SIZE >= total) break;

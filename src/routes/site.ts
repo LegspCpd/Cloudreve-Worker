@@ -11,6 +11,7 @@
  */
 import { Hono } from 'hono';
 import type { AppBindings } from '../middleware/app';
+import { safeFetch } from '../lib/ssrf';
 import { ctxOf } from '../middleware/app';
 import { ok, fail } from '../lib/response';
 import { AppError, Err } from '../lib/errors';
@@ -341,7 +342,7 @@ siteRoutes.get('/archive-status', async (c) => {
   }
 
   // 只读探测：列几页，确认读写真的通（绑定存在但权限/状态异常时也能发现）。
-  let archiveCountNum = 0;
+  let archiveCountNum: { count: number; capped: boolean } = { count: 0, capped: false };
   let unfinished: unknown[] = [];
   try {
     archiveCountNum = await archiveCount(env);
@@ -365,7 +366,9 @@ siteRoutes.get('/archive-status', async (c) => {
     archive_enabled: true,
     wal_enabled: true,
     readable: true,
-    archive_entries: archiveCountNum,
+    archive_entries: archiveCountNum.count,
+    // 数不准时明确告诉管理员，而不是让他以为归档恰好停在这一条数上。
+    archive_entries_capped: archiveCountNum.capped,
     unfinished_operations: unfinished,
     hint:
       unfinished.length === 0
@@ -731,7 +734,9 @@ async function verifyCaptchaInner(
     const secret = ctx.settings.get('captcha_cap_secret_key', '');
     if (!instance || !siteKey || !secret || !ticket) return false;
     try {
-      const res = await fetch(`${instance}/${siteKey}/siteverify`, {
+      // ⚠️ instance 来自站点设置（管理员可填任意地址），裸 fetch 等于开 SSRF
+      // 通道打内网。Turnstile / reCAPTCHA 是硬编码官方域名，只有这一处需要过校验。
+      const res = await safeFetch(`${instance}/${siteKey}/siteverify`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ secret, response: ticket }),

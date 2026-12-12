@@ -52,5 +52,8 @@ edgeone-publish/
 dist-server/
 esa-publish/
 
+# local build scratch (test bundles, node compile cache)
+.tmpbuild/
+
 # local scratch files (issue/PR JSON dumps while diagnosing)
 .tmp-*

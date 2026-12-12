@@ -1106,6 +1106,11 @@ export async function openSevenZip(
     let idx = 0;
     for (const f of files) {
       if (!f.hasStream) continue;
+      // 7z 允许重名条目：后一个会覆盖 Map 里的下标，导致两个条目都读到
+      // 第一份内容，静默丢文件。这里按名字索引时直接拒绝重名。
+      if (streamIndexOf.has(f.name)) {
+        throw new ZipError(`Duplicate entry name in 7z archive: ${f.name}`);
+      }
       streamIndexOf.set(f.name, idx);
       idx += 1;
     }

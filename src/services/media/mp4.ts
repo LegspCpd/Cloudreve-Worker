@@ -87,13 +87,18 @@ function movieDuration(v: DataView, b: Box): number | undefined {
   let timescale: number;
   let duration: number;
   if (version === 1) {
-    if (p + 20 > b.end) return undefined;
+    // ⚠️ 要读到 p+27（duration 的高 4 字节在 p+20、低 4 字节在 p+24），
+    // 所以边界是 p+28 而不是 p+20。原来只检查到 p+19，一个 size 合法但
+    // payload 偏短的 mvhd 会让 u32(p+24) 抛 RangeError —— 而 parseMp4 没有
+    // 外层 try/catch，异常一路冒到调用方，整个媒体解析失败（连宽高都没有）。
+    if (p + 28 > b.end) return undefined;
     timescale = u32(v, p + 16);
     const hi = u32(v, p + 20);
     const lo = u32(v, p + 24);
     duration = hi * 0x100000000 + lo;
   } else {
-    if (p + 12 > b.end) return undefined;
+    // 同理：读 p+12、p+15，边界是 p+16。
+    if (p + 16 > b.end) return undefined;
     timescale = u32(v, p + 8);
     duration = u32(v, p + 12);
   }
@@ -126,10 +131,15 @@ function trackType(v: DataView, hdlr: Box | undefined): Mp4Track['type'] {
 
 /** stsd 的第一个 sample entry：format@+4，video 的 width@+32 height@+34。 */
 function sampleEntry(v: DataView, stsd: Box | undefined): { codec: string; width?: number; height?: number } {
-  const p = fullPayload(stsd!);
+  // ⚠️ 必须先判空再解引用。原来第一行就 fullPayload(stsd!) —— 用非空断言骗过了
+  // 类型检查，而下面那句 `if (!stsd ...)` 排在它之后，永远来不及生效。轨道缺少
+  // stbl/stsd 是合法形态（非音视频轨、或文件被裁剪），此时抛的是 TypeError，
+  // 而 parseMp4 没有外层 try/catch，整个媒体解析连同已读到的宽高一起丢掉。
+  if (!stsd) return { codec: '' };
+  const p = fullPayload(stsd);
   // FullBox(4) + entry_count(4) → 第一个 sample entry
   const e = p + 4;
-  if (!stsd || e + 8 > stsd.end) return { codec: '' };
+  if (e + 8 > stsd.end) return { codec: '' };
   const codec = ascii(v, e + 4, 4);
   let width: number | undefined;
   let height: number | undefined;

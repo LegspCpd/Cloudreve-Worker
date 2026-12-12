@@ -131,11 +131,16 @@ async function doUnwrap(
     key,
     base64ToBytes(meta.key_wrapped!),
   );
-  return {
-    algorithm: meta.algorithm,
-    iv: meta.iv,
+  // 保留完整元数据：v2 AEAD 的 AAD 绑定 version/file_id，且 importAeadKey
+  // 要求 version=2。只重建 algorithm/iv/key 会让所有被信封加密的
+  // AES-GCM-chunked 文件在解密前就被判为“不支持的格式”。
+  const out: EncryptMetadata = {
+    ...meta,
     key_plain_text: bytesToBase64(new Uint8Array(plain)),
   };
+  delete out.key_wrapped;
+  delete out.wrap_iv;
+  return out;
 }
 
 /** AES-CTR 计数器按块递增（16 字节大端）。 */

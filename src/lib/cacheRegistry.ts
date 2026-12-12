@@ -128,7 +128,21 @@ export const CACHE_ENTRIES: readonly CacheEntry[] = [
     id: 'oneshot-session',
     label: '会话类一次性状态（吊销名单 / 2FA / 密码重置 / OIDC state / OAuth code / passkey）',
     role: 'session',
-    prefix: 'session:',
+    // ⚠️ 必须是空前缀，不能写成 `'session:'`。
+    //
+    // `kvRouter` 的 list() 会自动把**角色前缀**叠到调用方传的 prefix 前面
+    // （kvRouter.ts 的 case 'list'：`next.prefix = p(next.prefix ?? '')`），
+    // 所以写 `'session:'` 实际查的是 `session:session:*` —— 而真实键长这样：
+    //   session:oauth_code_xxx / session:oidc_state_xxx / session:authn_session_xxx
+    //   session:user_reset_1 / session:jwt_revoke_xxx / session:user_2fa_xxx
+    //   session:2fa_init_1 / session:captcha:xxx
+    // 一个都匹配不上，等于这条 cacheRegistry 条目形同虚构：清理时它报 0 条，
+    // 而那些「一次性会话」其实一直堆在 KV 里（吊销名单过期才消失）。
+    //
+    // 该 namespace 里除本条外还有 user:/policy:/captcha: 三条各自登记，
+    // 它们同样没有 `session:` 前缀 —— 所以空前缀只多覆盖到本条要管的那批键，
+    // 不会越界（整个 session 角色都是缓存或一次性状态，没有需要长期保留的东西）。
+    prefix: '',
     purge: true,
     // ⚠️ 清理这一类的**副作用**：正在进行的登录流程（OIDC 回跳、OAuth
     // 授权码兑换、2FA 挑战）会失效，用户需要重新发起。这是可接受的：

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 管理后台「内容」端点。对应上游 `routers/router.go` 的
  * `admin/user`、`admin/file`、`admin/entity`、`admin/share`、`admin/queue`、
  * `admin/node`、`admin/oauthClient` 七个分组（`router.go:1048-1237`）。
@@ -27,6 +27,7 @@ import type { AppBindings } from '../middleware/app';
 import { ctxOf } from '../middleware/app';
 import { fail, ok } from '../lib/response';
 import { AppError, CodeFeatureNotEnabled, CodeInvalidActionOnSystemNode, CodeNodeUsedByStoragePolicy, Err } from '../lib/errors';
+import { safeFetch } from '../lib/ssrf';
 import { BACKEND_VERSION } from './site';
 import { FileSystemService } from '../services/fs';
 import { digestPassword, randomString } from '../lib/crypto';
@@ -860,10 +861,18 @@ adminContentRoutes.get('/entity/:id', async (c) => {
   ])) as Record<string, unknown>[];
   if (!rows[0]) return fail(c, new AppError(40077, 'Entity not found'));
 
+  // ⚠️ `files` 表没有 deleted_at：回收站的判定是「file_children IS NULL 且
+  // name <> ''」（见 FileRepo.moveToTrash / listExpiredTrash —— 进回收站时
+  // name 被改成随机 uuid、file_children 置 NULL，但 file_entities 关联仍然
+  // 保留以便恢复）。不排除的话，实体详情里会把回收站文件也列成「关联文件」，
+  // 名字还是一串 uuid，管理员看了完全不知道那是什么，也容易误判实体占用了
+  // 多少空间。
   const files = (await sql(
     `SELECT f.* FROM files f
      JOIN file_entities fe ON fe.file_id = f.id
-     WHERE fe.entity_id = $1 ORDER BY f.id ASC`,
+     WHERE fe.entity_id = $1
+       AND NOT (f.file_children IS NULL AND f.name <> '')
+     ORDER BY f.id ASC`,
     [id],
   )) as Record<string, unknown>[];
 
@@ -934,8 +943,41 @@ adminContentRoutes.post('/entity/batch/delete', async (c) => {
   const ids = idList(body.ids);
   if (ids.length === 0) return fail(c, Err.param('No entity selected'));
   try {
-    await ctx.entities.hardDelete(ids);
-    return ok(c);
+    // 必须走「筛孤儿 → 删物理对象 → 删行」，不能直接 hardDelete：
+    //   1. 直接删行会把**仍被文件引用**的实体带走（reference_count > 0），
+    //      那些文件立刻变成 404，file_entities 里的引用也悬空；
+    //   2. 存储后端里的对象永远不会被删，桶里留一堆孤儿占空间 —— 行删掉后
+    //      连「谁指向这个对象」都不知道了，事后无从清理。
+    // 也不能只调 release()：它会把仍被引用的实体计数减掉（2 → 1）却不删，
+    // 管理员点一次「删除」就悄悄破坏了别人文件的引用，下次删除才真变 404。
+    // 所以先按引用计数筛出孤儿，只处理这些。顺序与正常回收路径
+    // （services/upload.ts capVersionEntities）一致。
+    const uniqueIds = [...new Set(ids)].filter((n) => Number.isSafeInteger(n) && n > 0);
+    const rows = await ctx.entities.byIds(uniqueIds);
+    // 既可删的：引用计数已归零。注意**不能**把它们交给 release() 再删 ——
+    // release 的 WHERE 是 reference_count > 0（它服务的是「刚减到 0」的场景），
+    // 传引用本来就是 0 的行进去什么都不会返回，结果一个都没删。
+    const orphans = rows.filter((e) => Number(e.reference_count) <= 0);
+    for (const entity of orphans) {
+      try {
+        const policy = await ctx.policies.byId(entity.storage_policy_entities);
+        if (policy) await ctx.driverFor(policy).delete([entity.source]);
+      } catch {
+        // 物理删除失败不回滚数据库（与原版一致，留待人工清理）
+      }
+      if (entity.created_by) {
+        await ctx.users.addStorage(entity.created_by, -Number(entity.size)).catch(() => undefined);
+      }
+    }
+    // 仍被文件引用的实体保留在库里，结果里明确区分两类，避免以为全删了。
+    const orphanIdSet = new Set(orphans.map((e) => e.id));
+    const stillReferenced = uniqueIds.filter((id) => !orphanIdSet.has(id));
+    if (orphans.length > 0) await ctx.entities.hardDelete(orphans.map((e) => e.id));
+    return ok(c, {
+      deleted: orphans.length,
+      skipped: stillReferenced.length,
+      skipped_reason: stillReferenced.length ? 'still referenced by files' : undefined,
+    });
   } catch (e) {
     return fail(c, e);
   }
@@ -1543,7 +1585,8 @@ adminContentRoutes.post('/node/test', async (c) => {
 
     let res: Response;
     try {
-      res = await fetch(`${server}/api/v4/slave/ping`, {
+      // server 来自请求体，必须过 SSRF 校验（与 downloader/app 测试同理）
+      res = await safeFetch(`${server}/api/v4/slave/ping`, {
         method: 'POST',
         headers: {
           ...headers,
@@ -1596,7 +1639,10 @@ adminContentRoutes.post('/node/test/downloader', async (c) => {
       if (token) params.push(`token:${token}`);
       let res: Response;
       try {
-        res = await fetch(rpc, {
+        // ⚠️ 必须走 safeFetch：rpc 来自请求体（管理员可填任意地址），
+        // 裸 fetch 等于开一个 SSRF 通道去打内网（云元数据 169.254.169.254、
+        // 本地 Redis/etcd 端口等）。同模块其它出站请求早已用 safeFetch。
+        res = await safeFetch(rpc, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ jsonrpc: '2.0', id: 'cr_edge_test', method: 'aria2.getVersion', params }),
@@ -1641,7 +1687,8 @@ adminContentRoutes.post('/node/test/downloader', async (c) => {
     const sign = await ctx.signer.sign(signString, expires);
     let res: Response;
     try {
-      res = await fetch(`${server}/api/v4/slave/download/test`, {
+      // 同上：server 来自请求体，必须过 SSRF 校验
+      res = await safeFetch(`${server}/api/v4/slave/download/test`, {
         method: 'POST',
         headers: {
           ...headers,

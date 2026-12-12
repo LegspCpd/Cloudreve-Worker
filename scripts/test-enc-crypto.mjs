@@ -107,6 +107,8 @@ try {
     deriveFileMasterKeys,
     wrapEncryptMetadata,
     unwrapEncryptMetadata,
+    newEncryptMetadata,
+    resolveFileKey,
   } = await import(`file://${bundlePath}`);
 
   console.log('\n[1] 元数据形态');
@@ -259,6 +261,19 @@ try {
   let wrongSetRejected = false;
   try { await unwrapEncryptMetadata(wrappedByA, curB, curB); } catch { wrongSetRejected = true; }
   check('集合里无正确上一把密钥时仍报错', wrongSetRejected);
+
+  console.log('\n[9] v2 AEAD 信封元数据保留（version / file_id / AAD 绑定）');
+  const aeadMeta = newEncryptMetadata('file-aead-42', true);
+  const wrappedAead = await wrapEncryptMetadata(aeadMeta, masterA);
+  const unwrappedAead = await unwrapEncryptMetadata(wrappedAead, masterA);
+  check('解封保留 version=2', unwrappedAead.version === 2, String(unwrappedAead.version));
+  check('解封保留 file_id', unwrappedAead.file_id === 'file-aead-42', String(unwrappedAead.file_id));
+  check('解封形态无残留 key_wrapped/wrap_iv',
+    !('key_wrapped' in unwrappedAead) && !('wrap_iv' in unwrappedAead));
+  let resolved = null;
+  try { resolved = await resolveFileKey(wrappedAead, 'decrypt', masterA); } catch (e) { check('信封 AEAD 元数据可解析', false, String(e)); }
+  check('信封 AEAD 元数据可解析为 aead', resolved?.kind === 'aead');
+  check('解析出的 AAD 元数据 file_id 完整', resolved?.meta?.file_id === 'file-aead-42');
 } catch (e) {
   failed += 1;
   console.error('  ERROR', e);

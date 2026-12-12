@@ -31,7 +31,7 @@
 import type { Env } from '../env';
 import { encodeCopyText } from '../lib/pgCopy';
 import { sqlForUrl, withRetry, type Sql } from './index';
-import { backupDatabaseUrls, primaryDatabaseUrl } from './index';
+import { auditDomainUrl, backupDatabaseUrls, metadataDomainUrl, primaryDatabaseUrl } from './index';
 
 /**
  * 需要同步的表，按「被引用 → 引用者」顺序排列。
@@ -69,7 +69,41 @@ const TABLES = [
   'orders',
   'gift_codes',
   'audit_logs',
+  // --- 以下 6 张表此前**漏在清单里**，导致主库→备库同步时整表被跳过 ---
+  // 它们全都在 migrations/ 里有定义、且承载真实业务数据；故障切到备库时
+  // 这部分数据等于凭空消失（用户「登录不上」「付了钱没权益」「举报没了」）。
+  //
+  // 注意 `verifyTables()` 查不出这类问题：它只在清单**范围之内**比对主备库
+  // 有没有这张表 —— 清单本身漏了表，它无从发现。所以清单完整性必须用
+  // test/replicate-tables-contract.mjs 这类测试盯着。
+  'share_reports', // 分享举报（0015）
+  'user_social_bindings', // QQ/微信绑定（0016）—— 丢了就登不上
+  'payment_grants', // 支付权益发放账本（0024）—— 丢了会重复发放
+  'archive_entries', // 归档条目索引（0010）
+  'site_state', // 缓存代际号（0013）—— 主备切换后必须一致
+  'schema_migrations', // 迁移账本（0023）—— 决定备库会不会重跑迁移
 ] as const;
+
+/**
+ * 明确**不同步**的表，以及为什么。
+ *
+ * 这不是「漏了」，是决策。写在这里是为了让下一个读者知道这些表被考虑过，
+ * 而不是被遗忘 —— `verifyTables()` 只比对清单范围之内，看不出清单外的表，
+ * 所以缺一张表在运行时是无声的。
+ *
+ * - `cron_leases`：按**实例**持有的互斥租约。同步过去等于让备库实例抢到别的
+ *   实例的租约，两个实例同时跑 cron。备库从空开始各自竞争才是对的。
+ * - `rate_limits`：窗口 60~3600 秒的计数器。同步旧计数只会让限速在切换后
+ *   短时失准，不涉及可恢复的业务状态。宁可短暂放宽，也不拿旧窗口误伤正常请求。
+ * - `key_values`：KV 兜底表，存的是与环境绑定的东西 —— 自举标记、
+ *   DAV/WOPI **锁行**、缓存代际号。锁行丢失意味着切换瞬间正在进行的
+ *   WebDAV/WOPI 编辑会话丢锁；这是**有意接受**的：锁本来绑定在持有它的那个
+ *   实例上，跨库复制一把锁没有意义（原持有者已不在），客户端重连会重新加锁。
+ *   自举标记丢失则让备库重新自举一次（幂等，代价是一次全表扫描）。
+ *
+ * 若将来 `key_values` 开始存**不可重建**的业务数据，这条决策必须重审。
+ */
+export const NOT_SYNCED_TABLES = ['cron_leases', 'rate_limits', 'key_values'] as const;
 
 /** 每批搬多少行。太大 → 单次响应体过大；太小 → subrequest 数上去了。 */
 const CHUNK_ROWS = 500;
@@ -266,6 +300,22 @@ export async function syncDatabases(env: Env, options: SyncOptions = {}): Promis
       .map((s) => s.trim())
       .filter(Boolean),
   );
+
+  // ⚠️ 分域表必须跳过，否则同步会**清空备库**：
+  //
+  // 配了 AUDIT_DB / METADATA_DB 时，domainBootstrap 搬完存量会执行
+  // `DELETE FROM audit_logs` / `DELETE FROM metadata` 清空主库侧
+  // （见 domainBootstrap.ts 的 copyAndPurge），此后主库上这两张表恒为空
+  // 而数据全在各自的域库。复制流程是「读主库 → TRUNCATE 备库 → 灌入」，
+  // 于是每次构建同步都会拿空表把备库存量冲掉 —— 审计日志与文件元数据
+  // 在备库上凭空消失，且报告里显示「0 行」看起来一切正常。
+  //
+  // 这两张表的数据来源是域库，不在「主库 → 备库」这条链路上；域库自身
+  // 的备份策略由数据库服务商负责，不归本模块管。
+  const shardedTables = new Set<string>();
+  if (auditDomainUrl(env)) shardedTables.add('audit_logs');
+  if (metadataDomainUrl(env)) shardedTables.add('metadata');
+  for (const t of shardedTables) skipSet.add(t);
   const onlySet = options.only?.length ? new Set(options.only) : null;
 
   const report: SyncReport = {
@@ -299,7 +349,11 @@ export async function syncDatabases(env: Env, options: SyncOptions = {}): Promis
     for (const table of TABLES) {
       if (onlySet && !onlySet.has(table)) continue;
       if (skipSet.has(table)) {
-        log(`  - ${table}：按配置跳过`);
+        log(
+          shardedTables.has(table)
+            ? `  - ${table}：跳过（该表已分域，数据在独立域库，不在主备同步链路上）`
+            : `  - ${table}：按配置跳过`,
+        );
         continue;
       }
       const r = await syncTable(primary, backupSql, table);
