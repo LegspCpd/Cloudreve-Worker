@@ -71,7 +71,6 @@ const prNumber = pr.number;
 // OWNER / MEMBER / COLLABORATOR get softer handling on style rules (title /
 // description); hard rules apply to everyone.
 const internal = ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(pr.author_association);
-const labels = new Set((pr.labels ?? []).map((l) => l.name));
 
 // GitHub computes `mergeable` asynchronously and often returns null on the
 // first call. Wait up to three times; still null → report as "unknown".
@@ -80,6 +79,12 @@ for (let i = 0; i < 3 && info.mergeable === null; i += 1) {
   await sleep(2500);
   info = await apiJson(`/repos/${repoName}/pulls/${prNumber}`);
 }
+
+// Read labels from the live API object, never from the workflow event payload.
+// A re-run (rerun-failed-jobs) replays the original payload, so a label added
+// after the first run -- such as `ci-approved` on a workflow change -- would
+// stay invisible and the guard could never pass without opening a new run.
+const labels = new Set((info.labels ?? pr.labels ?? []).map((l) => l.name));
 
 const files = await apiList(`/repos/${repoName}/pulls/${prNumber}/files`);
 const touched = files.map((f) => f.filename);
