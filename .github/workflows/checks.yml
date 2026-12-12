@@ -246,6 +246,25 @@ jobs:
             node "$f"
           done
 
+      # --- scripts/*.mjs suites -------------------------------------------
+      # `for f in test/*.mjs` above only reaches files under test/. These
+      # `test:*` scripts point at scripts/*.mjs and would otherwise never run
+      # in CI at all — they existed in package.json but nothing invoked them.
+      # Keep this list in sync when adding a scripts/-based suite.
+      - name: Script suites (scripts/)
+        run: |
+          set -euo pipefail
+          npm run test:migrations
+          npm run test:node-tasks
+          npm run test:node-pool
+          npm run test:share-og
+          npm run test:dav
+          npm run test:dav-password
+          npm run test:ssrf
+          npm run test:rate-limit
+          npm run test:sse
+          npm run test:multidb
+
   # -------------------------------------------------------------------------
   # Repo structure (push / pull_request / dispatch)
   # -------------------------------------------------------------------------
