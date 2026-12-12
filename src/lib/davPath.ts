@@ -43,8 +43,23 @@ export function resolveDavTarget(accountUri: string, pathname: string): URI | nu
   if (base.fsType !== 'my' && base.fsType !== 'share') return null;
   if (!pathname.startsWith(DAV_PREFIX)) return null;
 
-  const rel = safeDecode(pathname.slice(DAV_PREFIX.length));
-  if (rel === null) return null;
+  // ⚠️ **逐段**解码，不能整条 pathname 一起 decodeURIComponent。
+  //
+  // 整条解码会把编码过的斜杠 %2F 变成真正的路径分隔符：`/dav/a%2F..%2F..%2Fetc`
+  // 解码后是 `a/../../etc`，折叠后跑出到 /etc —— 一个本该留在段内的字符变成了
+  // 目录穿越。逐段解码则 %2F 留在段内作为字面字符，交给下游 validateName 拒绝。
+  //
+  // 同时拒绝 NUL：`/dav/a%00b` 解码后带 \0，下游按 C 字符串处理时会被截断，
+  // 造成「校验的是 a、实际用的是 a\0b」这类校验与使用不一致。
+  const segments = pathname.slice(DAV_PREFIX.length).split('/');
+  const decodedSegs: string[] = [];
+  for (const seg of segments) {
+    const d = safeDecode(seg);
+    if (d === null) return null;
+    if (d.includes('\u0000')) return null;
+    decodedSegs.push(d);
+  }
+  const rel = decodedSegs.join('/');
 
   // `withPath` 内部会做规整（折叠重复斜杠、解析 . 与 ..），所以这里先粗拼，
   // 穿越判断放在规整之后 —— 否则 `/dav/../etc` 这种会被当成合法相对路径。
