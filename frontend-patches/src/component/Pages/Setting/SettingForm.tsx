@@ -1,6 +1,5 @@
 import { Grid2, Typography } from "@mui/material";
-import { useCallback, useEffect, useState } from "react";
-import ProDialog from "../../Admin/Common/ProDialog";
+import { useEffect } from "react";
 
 // 边缘版没有 Pro 许可，所有 Pro 标记与「升级 Pro」弹窗统一隐藏，避免误导用户。
 export const ProChip = (_props: Record<string, unknown>): null => null;
@@ -24,9 +23,7 @@ const SettingForm = ({
   spacing,
   noContainer,
   anchorId,
-  pro,
 }: SettingFormProps) => {
-  const [proOpen, setProOpen] = useState(false);
   useEffect(() => {
     if (anchorId && window.location.hash === `#${anchorId}`) {
       const anchor = document.getElementById(`anchor-${anchorId}`);
@@ -38,16 +35,8 @@ const SettingForm = ({
     }
   }, [anchorId]);
 
-  const handleProClick = useCallback(
-    (e: React.MouseEvent<HTMLDivElement>) => {
-      if (pro) {
-        e.stopPropagation();
-        setProOpen(true);
-      }
-    },
-    [pro],
-  );
-
+  // pro 标记在边缘版完全失效：不做 stopPropagation、不弹 ProDialog，
+  // 所有被标记 pro 的区块与控件都按普通区块正常渲染和交互。
   const inner = (
     <>
       <Grid2
@@ -67,13 +56,11 @@ const SettingForm = ({
             id={anchorId ? `anchor-${anchorId}` : undefined}
           >
             {title}
-            {pro && <ProChip label="Pro" color="primary" size="small" />}
           </Typography>
         )}
-        <div onClick={handleProClick}>{children}</div>
+        <div>{children}</div>
       </Grid2>
       {secondary}
-      {pro && <ProDialog open={proOpen} onClose={() => setProOpen(false)} />}
     </>
   );
   if (noContainer) {
