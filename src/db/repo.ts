@@ -880,7 +880,6 @@ export class GroupRepo {
   }
 
   async softDelete(id: number): Promise<void> {
-    void coloCacheDelete(`sharebundle:${id}`);
     await this.sql`
       UPDATE groups SET deleted_at = now(), updated_at = now() WHERE id = ${id}
     `;
@@ -2691,6 +2690,9 @@ export class ShareRepo {
   }
 
   async softDelete(id: number): Promise<void> {
+    // 删了分享就要让它的 bundle 立刻失效，否则「删完还能打开」直到 15s TTL。
+    // 这与 softDeleteMany / update 保持一致 —— 之前只有单条删除漏了。
+    void coloCacheDelete(`sharebundle:${id}`);
     await this.sql`UPDATE shares SET deleted_at = now(), updated_at = now() WHERE id = ${id}`;
   }
 

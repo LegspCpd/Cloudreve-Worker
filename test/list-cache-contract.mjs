@@ -52,13 +52,20 @@ const check = (label, ok, detail) => {
 
 // --- 4. 写路径必须主动失效 ---
 {
-  check('定义了 invalidateDirList', /private invalidateDirList\(/.test(code));
+  // 方法在 8c1a 之后不再强制 private：UploadService 在 createSession 建完文件行
+  // 也要调用它（维护者指出上传路径没有失效）。所以只断言「方法存在」。
+  check('定义了 invalidateDirList', /(private |public )?invalidateDirList\(/.test(code));
   const sites = (code.match(/this\.invalidateDirList\(/g) || []).length;
   // 定义处 1 次 + create/rename/delete 各 1 次 = 至少 4
   check('create/rename/delete 都调用了失效（>=4 处）', sites >= 4, 'call sites=' + sites);
   check('create 后失效', /file_create[\s\S]{0,300}invalidateDirList/.test(code));
   check('rename 后失效', /buildFileResponse\(updated![\s\S]{0,200}invalidateDirList/.test(code) || /invalidateDirList[\s\S]{0,200}buildFileResponse\(updated!/.test(code));
   check('delete 里失效', /assertOwner\(file, userId\)[\s\S]{0,200}invalidateDirList/.test(code));
+
+  // 上传路径（UploadService.createSession 建完文件行）也要失效 —— 这是维护者
+  // 明确指出的漏点：上传不走 fs.create，之前没有任何失效调用。
+  const upload = readFileSync(path.join(ROOT, 'src/services/upload.ts'), 'utf8');
+  check('上传路径调用 invalidateDirList', /invalidateDirList\(user\.id, parent\.id\)/.test(upload));
 }
 
 // --- 5. 缓存未命中时行为不变（仍是真实查询）---

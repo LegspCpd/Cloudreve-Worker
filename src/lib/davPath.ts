@@ -43,14 +43,19 @@ export function resolveDavTarget(accountUri: string, pathname: string): URI | nu
   if (base.fsType !== 'my' && base.fsType !== 'share') return null;
   if (!pathname.startsWith(DAV_PREFIX)) return null;
 
-  // ⚠️ **逐段**解码，不能整条 pathname 一起 decodeURIComponent。
+  // 逐段解码，并在解码后拒绝 NUL。
   //
-  // 整条解码会把编码过的斜杠 %2F 变成真正的路径分隔符：`/dav/a%2F..%2F..%2Fetc`
-  // 解码后是 `a/../../etc`，折叠后跑出到 /etc —— 一个本该留在段内的字符变成了
-  // 目录穿越。逐段解码则 %2F 留在段内作为字面字符，交给下游 validateName 拒绝。
+  // ⚠️ 这里**不是**穿越防线 —— 真正的防线是下面的账号根检查。说清楚免得误导：
+  // 逐段解码**不能**把 %2F 留在段内，因为段内解码完还是会 join 回一条路径：
+  //   'a%2F..%2F..%2Fetc' -> 解码 'a/../../etc' -> normalizePath -> '/etc'
+  // 与整条解码得到的字符串完全一样。所以别指望这层拦住 ../。
   //
-  // 同时拒绝 NUL：`/dav/a%00b` 解码后带 \0，下游按 C 字符串处理时会被截断，
-  // 造成「校验的是 a、实际用的是 a\0b」这类校验与使用不一致。
+  // 这层的实际作用只有两个：
+  //  1. 畸形百分号按「无效路径」处理（safeDecode 返回 null），而不是让
+  //     decodeURIComponent 抛 URIError 变成 500 —— 扫描器随手打一个 /dav/%zz
+  //     不该是一个 500；
+  //  2. 拒绝解码后的 NUL：'a%00b' 会带 \0 进下游名字处理，C 字符串式的截断会
+  //     让「校验的名字」与「实际使用的名字」不一致。
   const segments = pathname.slice(DAV_PREFIX.length).split('/');
   const decodedSegs: string[] = [];
   for (const seg of segments) {

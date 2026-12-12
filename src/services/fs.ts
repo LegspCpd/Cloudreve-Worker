@@ -915,7 +915,8 @@ export class FileSystemService {
    * coloCacheDelete 只删当前 colo 的键 —— 这是 Cache API 的固有边界：其它节点
    * 的副本靠 TTL 自然过期。对「列表」这种 8s 容忍度的数据是可接受的。
    */
-  private invalidateDirList(ownerId: number | null, dirId: number | null): void {
+  /** 公开：上传路径（UploadService）在 createSession 里建好文件行后也要失效。 */
+  invalidateDirList(ownerId: number | null, dirId: number | null): void {
     const prefix = `dirlist:${ownerId ?? '-'}:${dirId ?? '-'}`;
     // 分页/排序/过滤的组合无法穷举，按前缀逐页清（页数是有限的，且都是本地
     // Cache API 操作，1~3ms）。常见组合：第 0 页 + 几种排序。

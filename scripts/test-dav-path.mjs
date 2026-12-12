@@ -60,6 +60,29 @@ try {
 
   console.log('\n[2] resolveDavTarget —— 拒绝的情况');
   check('畸形百分号 /dav/%zz', resolveDavTarget('cloudreve://my', '/dav/%zz'), null);
+
+  // ---- 编码绕过 ----
+  // 注意这里的**判定依据**：%2F 解码后仍然会 join 回路径分隔符，逐段解码拦不住它
+  // （'a%2F..%2F..%2Fetc' -> 'a/../../etc' -> normalizePath）。真正拦住它的是
+  // 账号根检查，所以这些用例在根账号下必须回到根内 —— 而不是「非 null」。
+  check(
+    '编码斜杠 + .. 跑出根 → 拒（靠账号根检查，不是靠分段解码）',
+    resolveDavTarget('cloudreve://my/davroot', '/dav/a%2F..%2F..%2Fetc'),
+    null,
+  );
+  check(
+    '编码点 %2e%2e 跑出根 → 拒',
+    resolveDavTarget('cloudreve://my/davroot', '/dav/%2e%2e/%2e%2e/etc'),
+    null,
+  );
+  check(
+    '编码斜杠在根账号内仍被规整（不逃出 my 根）',
+    resolveDavTarget('cloudreve://my', '/dav/a%2F..%2F..%2Fetc')?.path,
+    '/etc',
+  );
+  // NUL：解码后带 \0，必须拒绝（否则校验名与实际用名不一致）
+  check('NUL 字节 → 拒', resolveDavTarget('cloudreve://my', '/dav/a%00b'), null);
+  check('编码 NUL → 拒', resolveDavTarget('cloudreve://my', '/dav/%00'), null);
   check('截断的百分号 /dav/a%', resolveDavTarget('cloudreve://my', '/dav/a%'), null);
   check('不在 /dav 下', resolveDavTarget('cloudreve://my', '/api/v4/file'), null);
   check('回收站不能挂载', resolveDavTarget('cloudreve://trash', '/dav'), null);
