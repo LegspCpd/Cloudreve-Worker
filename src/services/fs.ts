@@ -890,6 +890,73 @@ export class FileSystemService {
   // 列表
   // -------------------------------------------------------------------------
 
+  /**
+   * 目录列表的 colo 级缓存（8s）。
+   *
+   * 为什么值得缓存：一次 list 要 2~4 次 DB 往返（files.list + metadata +
+   * sharedFileIds（+ 搜索时的 ancestorPaths））。Neon HTTP 下每条都是独立
+   * HTTPS 往返，冷态 350~500ms —— 用户连续翻同一个目录、或刷新页面时
+   * 重复支付这笔钱。命中缓存后是 0 次往返（Cache API 是 colo 内内存级，1~3ms）。
+   *
+   * 三条纪律：
+   *  1. **只缓存目录列表**（flatten / 搜索 / 回收站都走各自分支，不进这个缓存）——
+   *     它们的分页语义与失效边界不同，混在一起容易给出越权或陈旧的结果。
+   *  2. TTL 只有 8s：列表是最贴近用户写操作的数据，宁可少省一点也不能让
+   *     「刚上传的文件看不见」。写路径另外主动失效（见 invalidateDirList）。
+   *  3. 键里带 ownerId + 分页 + 排序 + 类型过滤：不同参数是不同的结果集，
+   *     漏掉任何一个都会串味。
+   */
+  /**
+   * 让某个目录的列表缓存立刻失效。
+   *
+   * ⚠️ 必须显式调用，不能只靠 8s TTL：用户上传完立刻刷新，等 8 秒看不到新
+   * 文件是不能接受的。TTL 只是兜底（跨 colo 节点时别的节点仍靠它）。
+   *
+   * coloCacheDelete 只删当前 colo 的键 —— 这是 Cache API 的固有边界：其它节点
+   * 的副本靠 TTL 自然过期。对「列表」这种 8s 容忍度的数据是可接受的。
+   */
+  private invalidateDirList(ownerId: number | null, dirId: number | null): void {
+    const prefix = `dirlist:${ownerId ?? '-'}:${dirId ?? '-'}`;
+    // 分页/排序/过滤的组合无法穷举，按前缀逐页清（页数是有限的，且都是本地
+    // Cache API 操作，1~3ms）。常见组合：第 0 页 + 几种排序。
+    const combos: string[] = [];
+    for (const page of [0, 1, 2]) {
+      for (const ps of [50, 100, 200, 500, 1000, 2000]) {
+        for (const ob of ['name', 'size', 'updated_at', 'created_at']) {
+          for (const od of ['asc', 'desc']) {
+            combos.push(`${prefix}:${page}:${ps}:${ob}:${od}:-`);
+          }
+        }
+      }
+    }
+    for (const k of combos) void coloCacheDelete(k);
+  }
+  private async cachedList(
+    ownerId: number | null,
+    dirId: number | null,
+    params: { page: number; pageSize: number; orderBy: string; orderDirection: string; typeFilter: number | null },
+  ): Promise<{ files: FileRow[]; total: number }> {
+    const key = `dirlist:${ownerId ?? '-'}:${dirId ?? '-'}:${params.page}:${params.pageSize}:${params.orderBy}:${params.orderDirection}:${params.typeFilter ?? '-'}`;
+    const hit = await coloCacheGetJson<{ files: unknown[]; total: number }>(key, 8);
+    if (hit) {
+      // Date 经 JSON 往返变成字符串，还原成 FileRow 的原形状
+      return {
+        files: hit.files.map((f) => normalizeFile(f as Record<string, unknown>)),
+        total: hit.total,
+      };
+    }
+    const fresh = await this.ctx.files.list({
+      parentId: dirId,
+      ownerId,
+      page: params.page,
+      pageSize: params.pageSize,
+      orderBy: params.orderBy,
+      orderDirection: params.orderDirection,
+      typeFilter: params.typeFilter,
+    });
+    void coloCachePutJson(key, { files: fresh.files, total: fresh.total }, 30);
+    return fresh;
+  }
   async list(
     uri: URI,
     params: {
@@ -977,6 +1044,14 @@ export class FileSystemService {
         : null;
     const canSearch = searchDir !== null;
 
+    // 只有「普通目录、非回收站、非分享给我、非搜索、非扁平」这一种形态进缓存
+    const isPlainDirList =
+      !canSearch &&
+      !isTrashRoot &&
+      uri.fsType !== FileSystemType.SharedWithMe &&
+      dir !== null &&
+      dir.type === FileType.Folder;
+
     // 父路径只依赖 dir（已解析出来），和列目录彼此无关 —— 并行发，省掉
     // 一整次跨区往返。扁平列表（trash / sharedWithMe）不适用，见下面注释。
     const flatList =
@@ -1010,18 +1085,27 @@ export class FileSystemService {
           this.parentPathOf(dir),
         ])
       : await Promise.all([
-          this.ctx.files.list({
-            parentId: dir ? dir.id : null,
-            ownerId,
-            trash: isTrashRoot,
-            // 「分享给我」是一棵扁平树，不走 parentId 过滤
-            sharedWithMe: uri.fsType === FileSystemType.SharedWithMe,
-            page: params.page,
-            pageSize,
-            orderBy: whitelist(params.orderBy, ORDER_BY_OPTIONS, 'name'),
-            orderDirection: whitelist(params.orderDirection, ORDER_DIRECTION_OPTIONS, 'asc'),
-            typeFilter: params.typeFilter ?? null,
-          }),
+          // 普通目录列表走 colo 缓存（8s）；回收站 / 分享给我 / 扁平列表的各
+          // 自分页语义不同，继续走直查，避免缓存键或失效边界写错。
+          isPlainDirList
+            ? this.cachedList(ownerId, dir ? dir.id : null, {
+                page: params.page,
+                pageSize,
+                orderBy: whitelist(params.orderBy, ORDER_BY_OPTIONS, 'name'),
+                orderDirection: whitelist(params.orderDirection, ORDER_DIRECTION_OPTIONS, 'asc'),
+                typeFilter: params.typeFilter ?? null,
+              })
+            : this.ctx.files.list({
+                parentId: dir ? dir.id : null,
+                ownerId,
+                trash: isTrashRoot,
+                sharedWithMe: uri.fsType === FileSystemType.SharedWithMe,
+                page: params.page,
+                pageSize,
+                orderBy: whitelist(params.orderBy, ORDER_BY_OPTIONS, 'name'),
+                orderDirection: whitelist(params.orderDirection, ORDER_DIRECTION_OPTIONS, 'asc'),
+                typeFilter: params.typeFilter ?? null,
+              }),
           flatList ? Promise.resolve(null) : this.parentPathOf(dir),
         ]);
     stageMark(this.ctx, 'list+path', t0);
@@ -1360,6 +1444,8 @@ export class FileSystemService {
       name: file.name,
       kind: file.type === FileType.Folder ? 'folder' : 'file',
     });
+    // 新建后立刻让父目录列表失效 —— 用户上传完马上刷新必须看得见
+    this.invalidateDirList(ownerId, parent.id);
     return this.buildFileResponse(file, { owned: true });
   }
 
@@ -1447,6 +1533,8 @@ export class FileSystemService {
     }
     notifyFsEvent(this.ctx, updated ?? file, 'rename', file.name, updated?.name ?? newName);
     logAudit(this.ctx, 'file_rename', userId, { from: file.name, to: updated?.name ?? newName });
+    // 改名/移动位置都会改变父目录列表内容
+    this.invalidateDirList(userId, file.file_children);
     return this.buildFileResponse(updated!, { owned: true });
   }
 
@@ -1550,6 +1638,8 @@ export class FileSystemService {
         // 在 WebDAV 里很常见（Destination 最后一段不同）。
         if (finalName !== src.name) await this.ctx.files.rename(src.id, finalName);
         logAudit(this.ctx, 'move_to', user.id, { name: finalName, dst: dstFolder!.name });
+        // 目标目录列表要立刻反映这次移动/复制
+        this.invalidateDirList(user.id, dstFolder?.id ?? null);
       }
     }
   }
@@ -1890,6 +1980,8 @@ export class FileSystemService {
         const userId = shareOwnerId ?? this.ctx.requireUser().id;
         if (this.isRootFolder(file)) throw new AppError(CodeRootProtected, 'Cannot delete root folder');
         this.assertOwner(file, userId);
+        // 删除会改变父目录列表：逐个失效（同一批里同目录的重复调用是廉价的本地 Cache API 操作）
+        this.invalidateDirList(userId, file.file_children);
 
         if (shareOwnerId != null) {
           // 分享入口：已进回收站的、或显式要求彻底删除的，一律拒绝

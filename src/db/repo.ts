@@ -2662,12 +2662,14 @@ export class ShareRepo {
   }
 
   async softDeleteMany(ids: number[], userId: number): Promise<void> {
-    for (const id of ids) {
-      await this.sql`
-        UPDATE shares SET deleted_at = now(), updated_at = now()
-        WHERE id = ${id} AND user_shares = ${userId}
-      `;
-    }
+    if (ids.length === 0) return;
+    // ⚠️ 必须合成一条语句。原实现 for 循环逐 id UPDATE —— Neon HTTP 驱动下
+    // 每条都是独立 HTTPS 往返（冷态 350~500ms），删 50 个分享就是 50 次往返，
+    // 而删除本身只需要一次扫描。ANY() 把往返压到 1 次。
+    await this.sql`
+      UPDATE shares SET deleted_at = now(), updated_at = now()
+      WHERE id = ANY(${ids}::int[]) AND user_shares = ${userId}
+    `;
   }
 
   /**
