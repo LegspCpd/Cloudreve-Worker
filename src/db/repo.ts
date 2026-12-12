@@ -1915,13 +1915,12 @@ export class FileRepo {
 
   async move(ids: number[], dstParentId: number | null): Promise<void> {
     if (ids.length === 0) return;
-    for (const id of ids) {
-      await this.sql`
-        UPDATE files SET file_children = ${dstParentId}, updated_at = now() WHERE id = ${id}
-      `;
-    }
+    // 单条 UPDATE：批量移动（整目录搬移）原来逐 id 一条语句。
+    await this.sql`
+      UPDATE files SET file_children = ${dstParentId}, updated_at = now()
+      WHERE id = ANY(${ids}::int[])
+    `;
   }
-
   async updateParent(id: number, parentId: number | null): Promise<void> {
     await this.sql`
       UPDATE files SET file_children = ${parentId}, updated_at = now() WHERE id = ${id}
@@ -1963,13 +1962,17 @@ export class FileRepo {
    * 原始路径必须由调用方在改名**之前**算出来并写进 `sys:restore_uri` 元数据。
    */
   async moveToTrash(ids: number[]): Promise<void> {
-    for (const id of ids) {
-      await this.sql`
-        UPDATE files
-        SET name = ${uuidv4()}, file_children = NULL, updated_at = now()
-        WHERE id = ${id}
-      `;
-    }
+    if (ids.length === 0) return;
+    // 每行必须拿到**各自**的随机名（回收站里靠 name 区分同名文件），所以不能
+    // 用一个共享的 uuid。用 unnest 把 (id, 新名字) 配成两张对齐的数组，一条
+    // SQL 全部更新。原实现逐 id 往返（删除 100 个文件 = 100 次 350~500ms）。
+    const newNames = ids.map(() => uuidv4());
+    await this.sql`
+      UPDATE files f
+      SET name = v.new_name, file_children = NULL, updated_at = now()
+      FROM (SELECT unnest(${ids}::int[]) AS id, unnest(${newNames}::text[]) AS new_name) v
+      WHERE f.id = v.id
+    `;
   }
 
   /**
@@ -2263,11 +2266,12 @@ export class EntityRepo {
 
   /** 增加引用计数（多个文件共用同一份内容时）。 */
   async retain(ids: number[]): Promise<void> {
-    for (const id of ids) {
-      await this.sql`
-        UPDATE entities SET reference_count = reference_count + 1, updated_at = now() WHERE id = ${id}
-      `;
-    }
+    if (ids.length === 0) return;
+    // 单条 UPDATE：批量 retain（复制目录时一次几百个实体）原来是逐 id 往返。
+    await this.sql`
+      UPDATE entities SET reference_count = reference_count + 1, updated_at = now()
+      WHERE id = ANY(${ids}::int[])
+    `;
   }
 
   /**
@@ -3036,9 +3040,13 @@ export class TaskRepo {
   }
 
   async softDeleteMany(ids: number[]): Promise<void> {
-    for (const id of ids) {
-      await this.sql`UPDATE tasks SET deleted_at = now(), updated_at = now() WHERE id = ${id}`;
-    }
+    if (ids.length === 0) return;
+    // 单条 UPDATE：原实现逐 id 一条语句，N 个任务就是 N 次 HTTPS 往返
+    // （Neon HTTP 驱动下每次 350~500ms）。
+    await this.sql`
+      UPDATE tasks SET deleted_at = now(), updated_at = now()
+      WHERE id = ANY(${ids}::int[])
+    `;
   }
 
   async countByStatus(): Promise<Record<string, number>> {

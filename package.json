@@ -126,7 +126,8 @@
     "test:policy-cache": "node scripts/test-policy-cache.mjs",
     "test:onedrive-cache": "node scripts/test-onedrive-cache.mjs",
     "test:list-cache": "node test/list-cache-contract.mjs",
-    "test:list-cache-behavior": "node test/list-cache-behavior-contract.mjs"
+    "test:list-cache-behavior": "node test/list-cache-behavior-contract.mjs",
+    "test:bulk-update": "node test/bulk-update-contract.mjs"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.2.2",
