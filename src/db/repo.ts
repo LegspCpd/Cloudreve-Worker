@@ -880,6 +880,7 @@ export class GroupRepo {
   }
 
   async softDelete(id: number): Promise<void> {
+    void coloCacheDelete(`sharebundle:${id}`);
     await this.sql`
       UPDATE groups SET deleted_at = now(), updated_at = now() WHERE id = ${id}
     `;
@@ -2401,6 +2402,25 @@ export class ShareRepo {
     owner: UserRow | null;
     ownerGroup: GroupRow | null;
   } | null> {
+    // ⚠️ colo 缓存（15s）。分享页是外链高频入口，每次访问都要这一条 JOIN。
+    // 15s 是权衡：分享属性（密码/过期/白名单）改完最多 15 秒生效，足够短；
+    // 而分享页的重复访问远密于修改。
+    //
+    // **remain_downloads 的陈旧值不影响正确性**：限次预占走的是
+    // reserveShareDownload 的原子 UPDATE（见 services/share.ts），它读的是库
+    // 里的真实值，不看这里的缓存快照。缓存只用于「展示与准入判定」。
+    const cacheKey = `sharebundle:${id}`;
+    const hit = await coloCacheGetJson<Record<string, unknown>>(cacheKey, 15);
+    if (hit) {
+      return {
+        share: normalizeShare(hit.share as Record<string, unknown>),
+        file: hit.file ? normalizeFile(hit.file as Record<string, unknown>) : null,
+        owner: hit.owner ? normalizeUser(hit.owner as Record<string, unknown>) : null,
+        ownerGroup: hit.ownerGroup
+          ? normalizeGroup(hit.ownerGroup as Record<string, unknown>)
+          : null,
+      };
+    }
     const rows = (await this.sql`
       SELECT row_to_json(s.*) AS __share,
              row_to_json(f.*) AS __file,
@@ -2420,12 +2440,15 @@ export class ShareRepo {
     const fileRaw = toJson<Record<string, unknown> | null>(row.__file, null);
     const ownerRaw = toJson<Record<string, unknown> | null>(row.__owner, null);
     const groupRaw = toJson<Record<string, unknown> | null>(row.__group, null);
-    return {
+    const bundle = {
       share: normalizeShare(shareRaw),
       file: fileRaw ? normalizeFile(fileRaw) : null,
       owner: ownerRaw ? normalizeUser(ownerRaw) : null,
       ownerGroup: groupRaw ? normalizeGroup(groupRaw) : null,
     };
+    // 只缓存「分享存在」的情形：不存在的分享要能立刻被创建出来（新建后立即可见）
+    void coloCachePutJson(cacheKey, bundle, 60);
+    return bundle;
   }
 
   async create(args: {
@@ -2457,25 +2480,31 @@ export class ShareRepo {
       props?: Record<string, unknown>;
     },
   ): Promise<void> {
-    if (args.password !== undefined) {
-      await this.sql`UPDATE shares SET password = ${args.password}, updated_at = now() WHERE id = ${id}`;
-    }
-    if (args.expires !== undefined) {
-      await this.sql`UPDATE shares SET expires = ${args.expires}, updated_at = now() WHERE id = ${id}`;
-    }
-    if (args.remainDownloads !== undefined) {
-      await this.sql`
-        UPDATE shares SET remain_downloads = ${args.remainDownloads}, updated_at = now() WHERE id = ${id}
-      `;
-    }
-    if (args.score !== undefined) {
-      await this.sql`UPDATE shares SET score = ${args.score}, updated_at = now() WHERE id = ${id}`;
-    }
-    if (args.props !== undefined) {
-      await this.sql`
-        UPDATE shares SET props = ${JSON.stringify(args.props)}::jsonb, updated_at = now() WHERE id = ${id}
-      `;
-    }
+    // ⚠️ 合成一条 UPDATE。原实现每个字段一条语句 —— 一次改 5 个字段就是 5 次
+    // HTTPS 往返（Neon HTTP 驱动下每次 350~500ms）。用「参数为 NULL 则保留
+    // 原值」的 COALESCE 模式：未传的字段传 null 哨兵，传了就用新值。
+    //
+    // 注意 password / expires / remainDownloads 允许被显式设为 NULL（清空密码、
+    // 取消过期、不限次数），所以不能只靠 COALESCE 判断「是否要改」—— 用额外的
+    // 布尔开关表示「这个字段本次要不要写」。
+    const hasPassword = args.password !== undefined;
+    const hasExpires = args.expires !== undefined;
+    const hasRemain = args.remainDownloads !== undefined;
+    const hasScore = args.score !== undefined;
+    const hasProps = args.props !== undefined;
+    if (!hasPassword && !hasExpires && !hasRemain && !hasScore && !hasProps) return;
+    await this.sql`
+      UPDATE shares SET
+        password         = CASE WHEN ${hasPassword} THEN ${args.password ?? null} ELSE password END,
+        expires          = CASE WHEN ${hasExpires} THEN ${args.expires ?? null} ELSE expires END,
+        remain_downloads = CASE WHEN ${hasRemain} THEN ${args.remainDownloads ?? null} ELSE remain_downloads END,
+        score            = CASE WHEN ${hasScore} THEN ${args.score ?? null} ELSE score END,
+        props            = CASE WHEN ${hasProps} THEN ${JSON.stringify(args.props ?? {})}::jsonb ELSE props END,
+        updated_at       = now()
+      WHERE id = ${id}
+    `;
+    // 分享属性变了（密码/过期/白名单/次数），缓存立刻作废
+    void coloCacheDelete(`sharebundle:${id}`);
   }
 
   /** 用户是否已购买过该分享（用于下载闸门与 UI 展示）。 */
@@ -2662,6 +2691,7 @@ export class ShareRepo {
   }
 
   async softDeleteMany(ids: number[], userId: number): Promise<void> {
+    for (const id of ids) void coloCacheDelete(`sharebundle:${id}`);
     if (ids.length === 0) return;
     // ⚠️ 必须合成一条语句。原实现 for 循环逐 id UPDATE —— Neon HTTP 驱动下
     // 每条都是独立 HTTPS 往返（冷态 350~500ms），删 50 个分享就是 50 次往返，
