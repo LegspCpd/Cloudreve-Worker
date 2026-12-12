@@ -839,7 +839,7 @@ jobs:
           stale-issue-label: 'stale'
           stale-pr-label: 'stale'
           exempt-issue-labels: 'pinned,security,keep,kind/feature,kind/docs'
-          exempt-pr-labels: 'pinned,security,keep,ci-approved'
+          exempt-pr-labels: 'pinned,security,keep'
           remove-stale-when-updated: true
           stale-issue-message: |
             This issue has had no activity for 45 days.

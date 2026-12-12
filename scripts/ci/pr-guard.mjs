@@ -82,8 +82,8 @@ for (let i = 0; i < 3 && info.mergeable === null; i += 1) {
 }
 
 // Read labels from the live API object, never from the workflow event payload:
-// rerun-failed-jobs replays the original snapshot. Kept generic because labels
-// still drive other rules (e.g. release / ci-approved-style external waivers).
+// rerun-failed-jobs replays the original snapshot, so a label added between
+// runs would otherwise stay invisible.
 const labels = new Set((info.labels ?? pr.labels ?? []).map((l) => l.name));
 
 const files = await apiList(`/repos/${repoName}/pulls/${prNumber}/files`);
@@ -116,11 +116,11 @@ if (artifacts.length) {
 // error: CI / action definitions (privilege surface)
 //
 // Workflow edits are reviewed automatically, not waved through by a human
-// label. The old `ci-approved` gate was a manual approval step with three
-// failure modes: a maintainer had to notice and add the label, a re-run replayed
-// the original event payload so the fresh label was invisible, and the only
-// way to refresh that payload was to close and re-open the PR. None of those
-// are safety properties — they are toil.
+// label. The old manual-approval gate was toil with three failure modes: a
+// maintainer had to notice and add the label, a re-run replayed the original
+// event payload so the fresh label was invisible, and the only way to refresh
+// that payload was to close and re-open the PR. None of those are safety
+// properties.
 //
 // What actually matters is whether the changed workflow widens privileges. The
 // guard reads the PR's own copy of each changed workflow and checks the known
