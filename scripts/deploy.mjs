@@ -21,6 +21,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { decideR2Binding, stripR2Binding, addR2Binding, R2_BUCKET as BIND_BUCKET } from './lib/r2-binding.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TOML_PATH = path.join(ROOT, 'wrangler.toml');
@@ -187,63 +188,61 @@ if (bindingsNeedingWork.length === 0) {
 
 console.log('▶ 2/6 checking R2 (optional, unbound by default)…');
 {
-  // R2 只是内置的对象存储后端之一，**不是必选项**：免费账号经常没开 R2、
-  // 也没绑支付方式，硬绑会让部署卡在「创建 bucket」那一步，或者给站点留下
-  // 一个删不掉的默认存储。存储完全可以走任意 S3 兼容端点（COS/OBS/MinIO…）。
+  // R2 is one of several storage backends and is NOT required. Many accounts
+  // (especially new ones without a payment method) have no R2 at all. A binding
+  // to a bucket that does not exist makes `wrangler deploy` fail outright with
+  // code 10085, so the binding must only be present when the bucket is usable.
   //
-  //   R2_BIND=1 → 确保 bucket 存在并绑上
-  //   R2_BIND=0 → 确保把绑定摘掉（想彻底不要 R2 时用）
-  //   未设置    → 跟随 wrangler.toml 现状：有绑定就确保 bucket，没有就跳过
+  //   R2_BIND=1 → require R2: ensure the bucket exists and keep/add the binding
+  //   R2_BIND=0 → never bind R2: strip the binding
+  //   unset     → auto: bind only if the bucket exists or can be created
+  //
+  // The auto default is what makes a fresh account deploy cleanly while an
+  // existing deployment that already has R2 keeps its binding (and its files).
   const mode = (process.env.R2_BIND ?? '').trim();
   let toml = readFileSync(TOML_PATH, 'utf8');
-  const hasBinding = /^\[\[r2_buckets\]\]/m.test(toml);
-  const shouldBind = mode === '1' ? true : mode === '0' ? false : hasBinding;
 
-  if (!shouldBind) {
-    if (hasBinding) {
-      const stripped = toml.replace(/\n\[\[r2_buckets\]\][^\[]*(?=\n\[|$)/g, '\n');
-      if (stripped !== toml) {
-        writeFileSync(TOML_PATH, stripped);
-        console.log('  removed [[r2_buckets]] - this deploy has no R2.');
-      } else {
-        console.log('  ⚠ could not remove [[r2_buckets]] - please check wrangler.toml manually.');
-      }
-    } else {
-      console.log('  R2 not bound (optional; the app runs without it - use any S3-compatible endpoint).');
-      console.log('  To enable built-in R2: set R2_BIND=1 when deploying, or uncomment');
-      console.log('  [[r2_buckets]] in wrangler.toml.');
-    }
-  } else {
+  // A successful list is authoritative. Only create when the bucket is missing.
+  let bucketExists = false;
+  let createSucceeded = false;
+  let createOutput = '';
+  if (mode !== '0') {
     const list = run(NPX, npxArgs(['r2', 'bucket', 'list']));
-    let exists = false;
     if (list.code === 0) {
       const arr = extractJsonArray(list.stdout);
-      exists = Array.isArray(arr) && arr.some((b) => b?.name === R2_BUCKET);
+      bucketExists = Array.isArray(arr) && arr.some((b) => b?.name === R2_BUCKET);
     }
-    if (exists) {
+    if (bucketExists) {
       console.log(`  ${R2_BUCKET} already exists.`);
     } else {
       const created = run(NPX, npxArgs(['r2', 'bucket', 'create', R2_BUCKET]));
-      if (created.code !== 0 && !/already exists|10041/i.test(created.all)) {
-        // 创建失败不挡部署：摘掉绑定继续发，代价只是内置 R2 不可用
-        // （头像功能受影响，存储请走 S3 兼容策略）。
-        console.error(`  ⚠ failed to create R2 bucket (exit ${created.code}) - keeping the binding instead.`);
-        console.error(`    details: ${created.all.trim().split('\n').filter((l) => l.trim()).slice(-2).join(' | ')}`);
-        console.error('    If this deployment does not use R2 at all, set R2_BIND=0 to remove it explicitly.');
-        // 绑定保留：桶通常早就存在，只是当前 token 没有 R2 的 list/create 权限。
-        // 以前这里会把 [[r2_buckets]] 从 toml 删掉再部署，`wrangler deploy` 随即
-        // 把线上绑定一起移除，头像和 R2 策略上的文件就全部读不出来了。
-      } else {
+      createSucceeded = created.code === 0;
+      createOutput = created.all;
+      if (createSucceeded || /already exists|10041/i.test(created.all)) {
         console.log(`  ${R2_BUCKET} ready.`);
+      } else {
+        console.error(`  ⚠ R2 bucket unavailable (exit ${created.code}) - deploying without R2.`);
+        console.error(`    details: ${created.all.trim().split('\n').filter((l) => l.trim()).slice(-2).join(' | ')}`);
       }
     }
-    if (!hasBinding) {
-      const t = readFileSync(TOML_PATH, 'utf8');
-      if (!/^\[\[r2_buckets\]\]/m.test(t)) {
-        writeFileSync(TOML_PATH, `${t.trimEnd()}\n\n[[r2_buckets]]\nbinding = "R2"\nbucket_name = "${R2_BUCKET}"\n`);
-        console.log('  wrote R2 binding into wrangler.toml.');
-      }
-    }
+  }
+
+  const decision = decideR2Binding({ mode, bucketExists, createSucceeded, createOutput });
+  if (decision.error) throw new Error(decision.error);
+
+  const next = decision.bind ? addR2Binding(toml, BIND_BUCKET) : stripR2Binding(toml);
+  if (next !== toml) {
+    writeFileSync(TOML_PATH, next);
+    console.log(
+      decision.bind
+        ? '  wrote R2 binding into wrangler.toml.'
+        : '  removed [[r2_buckets]] - this deploy has no usable R2 bucket.',
+    );
+  }
+  if (mode === '0') {
+    console.log('  R2 disabled by R2_BIND=0 (use any S3-compatible endpoint instead).');
+  } else if (!decision.bind) {
+    console.log('  R2 not usable on this account - continuing without the binding.');
   }
 }
 

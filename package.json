@@ -75,7 +75,8 @@
     "test:load-balance": "node scripts/test-load-balance.mjs",
     "test:edge-cache": "node scripts/test-edge-cache.mjs",
     "test:policy-cache": "node scripts/test-policy-cache.mjs",
-    "test:onedrive-cache": "node scripts/test-onedrive-cache.mjs"
+    "test:onedrive-cache": "node scripts/test-onedrive-cache.mjs",
+    "test:r2-binding": "node test/r2-binding-contract.mjs"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.2.2",
