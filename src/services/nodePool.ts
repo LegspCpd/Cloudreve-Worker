@@ -21,6 +21,8 @@ export const NodeCapability = {
   CreateArchive: 1,
   ExtractArchive: 2,
   RemoteDownload: 3,
+  /** 视频转码（edge 自建：节点跑 FFmpeg，产物直传回存储桶；上游无对应位）。 */
+  Transcode: 4,
 } as const;
 
 /**

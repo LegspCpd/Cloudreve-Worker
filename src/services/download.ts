@@ -115,7 +115,7 @@ export const DIRECT_LINK_PREFIX = '/f';
  * data URL，查看器就以空白打开；用户编辑后保存会经 `overwriteContent` 建出
  * 首个 entity。下载请求不走这条（没有内容可下，照旧报错）。
  */
-const EMPTY_CONTENT_URL = 'data:text/plain;charset=utf-8,';
+export const EMPTY_CONTENT_URL = 'data:text/plain;charset=utf-8,';
 
 // ---------------------------------------------------------------------------
 // 客户端加密的解密原语见 lib/encCrypto.ts（与前端 EncryptedBlob 的 AES-256-CTR 对称）

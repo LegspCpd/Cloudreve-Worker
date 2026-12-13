@@ -27,6 +27,8 @@ import { FileSystemService } from './fs';
 import { UploadService } from './upload';
 import type { EncryptMetadata, EntityRow, FileRow, TaskRow } from '../db/types';
 import { EntityType, FileType } from '../lib/boolset';
+import { FileSystemType } from '../services/uri';
+import { DownloadService, EMPTY_CONTENT_URL } from './download';
 import { decryptFull, decryptStream, importCtrKey, deriveFileMasterKeys } from '../lib/encCrypto';
 import { AppError, CodeFeatureNotEnabled, CodeUnsupportedArchiveType, Err } from '../lib/errors';
 import { createZipStream, type ZipEntry } from '../lib/zip';
@@ -58,7 +60,7 @@ import { openSevenZip } from '../lib/sevenzip';
 import { extractXz } from '../lib/xz';
 import { extractBzip2 } from '../lib/bzip2';
 import { joinUnder, URI, validateName } from './uri';
-import { dispatchRemoteDownload, markDispatched } from './nodeTasks';
+import { dispatchRemoteDownload, dispatchTranscode, markDispatched } from './nodeTasks';
 import { assertSafeRemoteUrl, safeFetch, UnsafeRemoteUrlError, type SsrfOptions } from '../lib/ssrf';
 
 /**
@@ -436,6 +438,104 @@ export class WorkflowService {
       });
       throw e;
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // 视频转码（edge 自建，跑在从节点上）
+  // -------------------------------------------------------------------------
+
+  /** 允许转码的源扩展名。转码输出统一为 H.264 + AAC 的 MP4。 */
+  static readonly TRANSCODE_SOURCE_EXTS = ['mp4', 'mkv', 'avi', 'mov', 'flv', 'webm', 'ts', 'm4v', 'wmv'];
+
+  /** 画质档 → FFmpeg 缩放参数（agent 端直接消费）。 */
+  static readonly TRANSCODE_PRESETS: Record<string, string> = {
+    '480p': '480',
+    '720p': '720',
+    '1080p': '1080',
+  };
+
+  /**
+   * 创建视频转码任务。
+   *
+   * 转码**只能跑在从节点上**：FFmpeg 是原生二进制，Workers 无法执行，也
+   * 没有请求内回落 —— 没有具备 `transcode` 能力位的节点时直接明确报错，
+   * 而不是建一个永远跑不完的任务。
+   *
+   * 数据流（产物最终进存储桶，不在节点磁盘驻留）：
+   *   1. Worker 签发源文件的**带签名下载直链**（TTL 24h，任务可能跑很久）；
+   *   2. 节点下载源 → FFmpeg 转码（H.264 + AAC + faststart，产物 ≤5GB）；
+   *   3. 节点按 `dst` 调 statelessUpload/prepare 拿**S3 系预签名 PUT URL**，
+   *      产物直接 PUT 进对象存储桶；
+   *   4. 节点调既有回调端点转正实体 + 记账（浏览器直传同款链路）。
+   */
+  async createTranscode(args: { uri: string; preset?: string }): Promise<TaskRow> {
+    const user = this.ctx.requireUser();
+    const preset = args.preset && args.preset in WorkflowService.TRANSCODE_PRESETS
+      ? args.preset
+      : '720p';
+
+    const uri = URI.parse(args.uri);
+    if (uri.fsType !== FileSystemType.My) {
+      throw Err.param('Transcode is only supported for files in your own drive');
+    }
+    const file = await this.fs.mustResolve(uri);
+    if (file.type !== FileType.File) throw Err.param('Only files can be transcoded');
+    const ext = (file.name.split('.').pop() ?? '').toLowerCase();
+    if (!WorkflowService.TRANSCODE_SOURCE_EXTS.includes(ext)) {
+      throw Err.param(`Unsupported source format "${ext}"`);
+    }
+
+    // 源 URL：下载直链，TTL 24h。getUrls 走完整鉴权（属主才到得了这里），
+    // 返回的是驱动的真实可下载地址（对象存储直链或 Worker 代理端点）。
+    const urls = await new DownloadService(this.ctx, this.fs).getUrls([uri], {
+      download: true,
+      ttlSeconds: 24 * 3600,
+    });
+    const srcUrl = urls.urls[0]?.url;
+    if (!srcUrl || srcUrl === EMPTY_CONTENT_URL) {
+      throw Err.param('Source file has no downloadable content');
+    }
+
+    // 产物落点：与源文件同目录，`<名>_<档位>.mp4`。目录名从源 uri 推，
+    // 不让调用方自由指定（省掉一整套 dst 越权校验面）。
+    const parentUri = uri.parent();
+    const dst = `${parentUri.toString().replace(/\/+$/, '')}/${validateName(
+      `${file.name.slice(0, file.name.length - ext.length - 1)}_${preset}.mp4`,
+    )}`;
+
+    const task = await this.ctx.tasks.create({
+      type: 'transcode',
+      userId: user.id,
+      publicState: { summary: { props: { src: file.name, dst, preset } } },
+    });
+
+    let dispatch: Awaited<ReturnType<typeof dispatchTranscode>> = null;
+    try {
+      dispatch = await dispatchTranscode(this.ctx.env, {
+        taskId: task.id,
+        userId: user.id,
+        srcUrl,
+        dst,
+        preset,
+        fileName: file.name,
+      });
+    } catch (e) {
+      await this.ctx.tasks.updateStatus(task.id, 'error', {
+        error: e instanceof Error ? e.message : String(e),
+      });
+      throw e;
+    }
+    if (!dispatch) {
+      await this.ctx.tasks.updateStatus(task.id, 'error', {
+        error: 'No slave node with the transcode capability is available. Install FFmpeg on a node and enable the "transcode" capability flag.',
+      });
+      throw new AppError(
+        CodeFeatureNotEnabled,
+        'Video transcoding requires a slave node with FFmpeg and the transcode capability',
+      );
+    }
+    await markDispatched(this.ctx, task.id, dispatch);
+    return (await this.ctx.tasks.byId(task.id))!;
   }
 
   // -------------------------------------------------------------------------

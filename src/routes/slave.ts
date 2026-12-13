@@ -43,7 +43,7 @@ import { Hono } from 'hono';
 import type { Context } from 'hono';
 import type { AppBindings } from '../middleware/app';
 import { fail, ok } from '../lib/response';
-import { AppError, CodeNoPermissionErr, Err } from '../lib/errors';
+import { AppError, CodeNoPermissionErr, CodeUploadSessionExpired, Err } from '../lib/errors';
 import { logAudit, logAuditByEnv } from '../services/audit';
 import { PolicyRepo } from '../db/repo';
 import { getSql } from '../db';
@@ -230,7 +230,10 @@ slaveRoutes.put('/statelessUpload/prepare', async (c) => {
     const ctx = await ctxForNode(c, userId);
     const upload = new UploadService(ctx, new FileSystemService(ctx));
     const node = c.get('slaveNode');
-    const session = await upload.prepareStatelessUpload({
+    // createSession 的响应里带 S3 系直传凭据（upload_urls / ak / keyTime /
+    // completeURL），内部会话对象带 SavePath / ChunkSize。转码任务要直接把
+    // 产物 PUT 进对象存储桶（不落节点磁盘），所以两类字段都要透传。
+    const credential = await upload.createSession({
       uri,
       size,
       ...(node?.id ? { nodeId: node.id } : {}),
@@ -238,6 +241,10 @@ slaveRoutes.put('/statelessUpload/prepare', async (c) => {
       ...(props.last_modified !== undefined ? { lastModified: Number(props.last_modified) } : {}),
       ...(props.policy_id !== undefined ? { policyId: String(props.policy_id) } : {}),
     });
+    const session = await upload.loadSession(credential.session_id);
+    if (!session) {
+      throw new AppError(CodeUploadSessionExpired, 'Upload session was not persisted');
+    }
 
     logAudit(ctx, 'slave_upload_prepare', userId, {
       node_id: node?.id ?? 0, uri, size, session_id: session.id,
@@ -245,6 +252,8 @@ slaveRoutes.put('/statelessUpload/prepare', async (c) => {
 
     // 回给节点的形状与我们从主站发给从节点的一致（Go 字段名），节点照抄回传即可。
     // `Props.SavePath` 是关键：节点要把字节写到自己磁盘的这个位置。
+    // `Props.UploadUrls` 等直传凭据只在 S3 系直传策略上有值 —— 节点把它们
+    // 当普通预签名 URL 用（PUT 一个文件），写完照常走 complete 或回调端点。
     return ok(c, {
       UID: session.uid,
       FileID: session.fileId,
@@ -260,6 +269,15 @@ slaveRoutes.put('/statelessUpload/prepare', async (c) => {
         MimeType: session.mimeType,
         ExpireAt: new Date(session.expireAt).toISOString(),
         ClientSideEncrypted: false,
+        ...(credential.upload_urls?.length ? { UploadUrls: credential.upload_urls } : {}),
+        ...(credential.credential ? { Credential: credential.credential } : {}),
+        ...(credential.ak ? { Ak: credential.ak } : {}),
+        ...(credential.keyTime ? { KeyTime: credential.keyTime } : {}),
+        ...(credential.completeURL ? { CompleteURL: credential.completeURL } : {}),
+        ...(credential.callback ? { Callback: credential.callback } : {}),
+        // 策略类型（local/s3/oss/...）：节点据此选收尾路径 —— 直传型 PUT 后
+        // 调 /callback/<driver>/...，中转型写 SavePath 后调 statelessUpload/complete。
+        Driver: credential.storage_policy?.type ?? '',
       },
     });
   } catch (e) {

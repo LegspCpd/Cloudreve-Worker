@@ -91,6 +91,48 @@ export async function dispatchRemoteDownload(
 }
 
 /**
+ * 把视频转码任务丢给具备 `transcode` 能力的从节点（edge 自建任务类型）。
+ *
+ * 转码只能跑在节点上：FFmpeg 是原生二进制，Workers 运行时无法执行，也不做
+ * 请求内回落 —— 没有节点时调用方直接拿到明确报错。
+ *
+ * `state` 的字段与 agent 端 `startTask('transcode', ...)` 一一对应：
+ *   - src_url：源文件的**签名直链**（任务可能跑几十分钟，TTL 由签发方定）；
+ *   - dst：产物落点 URI（`cloudreve://my/...`），节点转码完后按它 prepare；
+ *   - preset：画质档（720p / 1080p），agent 映射成 FFmpeg 参数。
+ */
+export async function dispatchTranscode(
+  env: Env,
+  args: {
+    taskId: number;
+    userId: number;
+    srcUrl: string;
+    dst: string;
+    preset: string;
+    fileName: string;
+  },
+): Promise<DispatchResult | null> {
+  const node = await pickNode(env, NodeCapability.Transcode);
+  if (!node) return null;
+
+  const meta = await siteMeta(env);
+  const state = JSON.stringify({
+    node_id: node.id,
+    user_id: args.userId,
+    src_url: args.srcUrl,
+    dst: args.dst,
+    preset: args.preset,
+    file_name: args.fileName,
+    master_site_url: meta.siteUrl,
+    master_site_id: meta.siteId,
+    master_site_version: meta.version,
+  });
+
+  const nodeTaskId = await createNodeTask(node, meta, { type: 'transcode', state });
+  return { nodeTaskId, nodeId: node.id };
+}
+
+/**
  * 同步已分派任务的状态（cron 调用）。
  *
  * 从节点回报的进度（`private_state` / `progress`）原样并进任务的

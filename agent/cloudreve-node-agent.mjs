@@ -27,6 +27,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import http from 'node:http';
 import { Readable, Transform } from 'node:stream';
+import { spawn } from 'node:child_process';
 import path from 'node:path';
 
 // ---------------------------------------------------------------------------
@@ -68,6 +69,20 @@ const PORT = Number(args.port ?? env.NODE_PORT ?? 8666);
 const HOST = args.host ?? env.NODE_HOST ?? '0.0.0.0';
 const SECRET = args.secret ?? env.NODE_SECRET ?? env.NODE_NODE_SECRET ?? '';
 const NODE_ID = args['node-id'] ?? env.NODE_ID ?? '0';
+
+/**
+ * 视频转码（edge 自建任务类型）。
+ *
+ * --enable-transcode / NODE_ENABLE_TRANSCODE=1 才接任务；FFmpeg 路径用
+ * --ffmpeg-path / NODE_FFMPEG_PATH 覆盖（默认 PATH 里找 `ffmpeg`）。
+ * 转码是重 CPU 操作，跑在节点这台真实服务器上；产物经主站下发的
+ * 预签名 PUT URL 直接进对象存储桶，不在节点磁盘驻留。
+ */
+const ENABLE_TRANSCODE =
+  args['enable-transcode'] === 'true' || env.NODE_ENABLE_TRANSCODE === '1';
+const FFMPEG_PATH = args['ffmpeg-path'] ?? env.NODE_FFMPEG_PATH ?? 'ffmpeg';
+const TRANSCODE_MAX_SOURCE_BYTES = 8 * 1024 * 1024 * 1024; // 源文件上限 8GB
+const TRANSCODE_MAX_OUTPUT_BYTES = 5 * 1024 * 1024 * 1024; // 单 PUT 上限 5GB（R2/S3 限制）
 
 if (!SECRET) {
   console.error('[node-agent] 缺少 --secret（或环境变量 NODE_SECRET）');
@@ -602,6 +617,8 @@ function startTask(type, stateRaw) {
           st.node_id,
         );
         console.log(`[node-agent] 远程下载完成 ${st.url} → ${savePath}（${size} B）`);
+      } else if (type === 'transcode') {
+        await runTranscodeTask(JSON.parse(stateRaw), id);
       } else {
         throw new Error(`unsupported task type: ${type}`);
       }
@@ -636,6 +653,153 @@ function startTask(type, stateRaw) {
   })();
 
   return id;
+}
+
+// ---------------------------------------------------------------------------
+// 视频转码（edge 自建任务类型）
+// ---------------------------------------------------------------------------
+
+/** 按画质档取目标高度（与主站 WorkflowService.TRANSCODE_PRESETS 一致）。 */
+const TRANSCODE_PRESETS = { '480p': 480, '720p': 720, '1080p': 1080 };
+
+/** 一次性清理函数注册表：进程退出 / 任务失败时兜底删临时文件。 */
+function tmpPathFor(name) {
+  // 统一放 ROOT 下，避免部署盘 /tmp 与数据盘分离导致跨盘 rename 或权限问题
+  return path.join(ROOT, `_transcode_tmp_${process.pid}_${name}`);
+}
+
+function runFfmpeg(args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(FFMPEG_PATH, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderrTail = '';
+    child.stderr.on('data', (d) => {
+      // 只留尾部：ffmpeg 的日志极长，出错时真正有用的是最后几十行
+      stderrTail = (stderrTail + d.toString()).slice(-4000);
+    });
+    child.on('error', (e) => reject(new Error(`failed to launch ffmpeg (${FFMPEG_PATH}): ${e.message}`)));
+    child.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`ffmpeg exited with code ${code}: ${stderrTail.slice(-800)}`));
+    });
+  });
+}
+
+/**
+ * 转码任务主体：
+ *   1. safeFetch 下载源文件（流式 + 硬上限，SSRF 校验与远程下载同一套）；
+ *   2. FFmpeg 转码（H.264 + AAC + faststart，产物 ≤5GB）；
+ *   3. prepare 拿会话 —— S3 系直传策略返回 UploadUrls，产物 PUT 直接进
+ *      存储桶后调 /callback/<driver>/... 转正；中转/节点策略写 SavePath
+ *      后调 statelessUpload/complete（与远程下载同款）。
+ * 全程不把产物留在节点磁盘：直传路径连落盘都发生在存储桶侧。
+ */
+async function runTranscodeTask(st, taskId) {
+  if (!ENABLE_TRANSCODE) {
+    throw new Error('transcode is not enabled on this node (start with --enable-transcode)');
+  }
+  const height = TRANSCODE_PRESETS[st.preset] ?? 720;
+  const srcPath = tmpPathFor(`src_${taskId}`);
+  const outPath = tmpPathFor(`out_${taskId}.mp4`);
+
+  // 1. 下载源（safeFetch：SSRF 校验 + 逐跳重定向 + DNS 解析后校验）
+  console.log(`[node-agent] 转码任务 #${taskId}：下载源 ${st.src_url}`);
+  const controller = new AbortController();
+  const res = await safeFetch(st.src_url, { signal: controller.signal });
+  if (!res.ok || !res.body) throw new Error(`failed to fetch source: HTTP ${res.status}`);
+  let seen = 0;
+  const limit = new Transform({
+    transform(chunk, _enc, cb) {
+      seen += chunk.length;
+      if (seen > TRANSCODE_MAX_SOURCE_BYTES) {
+        controller.abort();
+        cb(new Error(`source exceeds ${TRANSCODE_MAX_SOURCE_BYTES} bytes`));
+        return;
+      }
+      cb(null, chunk);
+    },
+  });
+  await new Promise((resolve, reject) => {
+    const out = fs.createWriteStream(srcPath);
+    Readable.fromWeb(res.body).pipe(limit).pipe(out);
+    out.on('finish', resolve);
+    out.on('error', reject);
+  });
+  console.log(`[node-agent] 转码任务 #${taskId}：源文件 ${seen} B，开始 FFmpeg → ${height}p`);
+
+  // 2. FFmpeg 转码。faststart 把 moov 挪到文件头（网盘播放必须）；
+  //    音频统一转 AAC（源可能是 AC3/DTS，浏览器放不了）。
+  try {
+    await runFfmpeg([
+      '-y', '-i', srcPath,
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23',
+      '-vf', `scale=-2:'min(ih,${height})'`,
+      '-c:a', 'aac', '-b:a', '128k',
+      '-movflags', '+faststart',
+      outPath,
+    ]);
+  } finally {
+    await fsp.rm(srcPath, { force: true }).catch(() => {});
+  }
+  const outSize = (await fsp.stat(outPath)).size;
+  if (outSize > TRANSCODE_MAX_OUTPUT_BYTES) {
+    throw new Error(`transcoded output is ${outSize} bytes, exceeding the ${TRANSCODE_MAX_OUTPUT_BYTES} byte single-PUT limit`);
+  }
+  console.log(`[node-agent] 转码任务 #${taskId}：FFmpeg 完成，产物 ${outSize} B，开始上传`);
+
+  // 3. 建上传会话。注意 prepare 走 masterRpc 的签名 RPC。
+  const session = await masterRpc(
+    st.master_site_url,
+    'PUT',
+    'statelessUpload/prepare',
+    {
+      upload_request: { props: { uri: st.dst, size: outSize, mime_type: 'video/mp4' } },
+      user_id: st.user_id,
+    },
+    st.node_id,
+  );
+  const props = session?.Props ?? {};
+  const sessionId = props.UploadSessionID;
+  if (!sessionId) throw new Error('master did not return a usable upload session');
+
+  if (Array.isArray(props.UploadUrls) && props.UploadUrls.length > 0) {
+    // 4a. 直传存储桶：单 PUT 预签名 URL。S3 系策略的回调按 driver 分路径，
+    //     OneDrive 是 POST、其余 GET（与官方前端发送方式一致）。
+    const putRes = await fetch(props.UploadUrls[0], {
+      method: 'PUT',
+      body: fs.createReadStream(outPath),
+      headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(outSize) },
+    });
+    if (!putRes.ok) {
+      throw new Error(`storage PUT failed: HTTP ${putRes.status}`);
+    }
+    const driver = String(props.Driver || 's3');
+    const base = String(st.master_site_url || '').replace(/\/+$/, '');
+    const callbackUrl = `${base}/api/v4/callback/${driver}/${sessionId}/${props.CallbackSecret}`;
+    const cbRes = await fetch(callbackUrl, { method: driver === 'onedrive' ? 'POST' : 'GET' });
+    if (!cbRes.ok) {
+      throw new Error(`upload callback failed: HTTP ${cbRes.status}`);
+    }
+    console.log(`[node-agent] 转码任务 #${taskId} 完成：产物已直传存储桶（${outSize} B）`);
+  } else {
+    // 4b. 中转/节点存储策略：产物写 SavePath，主站 statelessUpload/complete 转正。
+    const savePath = props.SavePath;
+    if (!savePath) throw new Error('master did not return a usable upload session');
+    const abs = resolveInRoot(savePath);
+    await fsp.mkdir(path.dirname(abs), { recursive: true });
+    await fsp.rename(outPath, abs).catch(async () => {
+      // 跨盘 rename 失败退化为复制
+      await fsp.copyFile(outPath, abs);
+      await fsp.rm(outPath, { force: true });
+    });
+    await masterRpc(
+      st.master_site_url,
+      'POST',
+      'statelessUpload/complete',
+      { upload_session: { Props: { UploadSessionID: sessionId } }, user_id: st.user_id },
+      st.node_id,
+    );
+    console.log(`[node-agent] 转码任务 #${taskId} 完成：${savePath}（${outSize} B）`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -930,6 +1094,10 @@ async function handle(req, res) {
     const state = String(body.state ?? '{}');
     if (!type) {
       sendEnvelope(res, 40001, 'task type is required');
+      return;
+    }
+    if (type === 'transcode' && !ENABLE_TRANSCODE) {
+      sendEnvelope(res, 40001, 'transcode is not enabled on this node (start with --enable-transcode)');
       return;
     }
     const id = startTask(type, state);

@@ -208,6 +208,34 @@ workflowRoutes.post('/extract', async (c) => {
 });
 
 // ---------------------------------------------------------------------------
+// 视频转码（edge 自建，跑在从节点上）
+// ---------------------------------------------------------------------------
+
+/**
+ * `POST /workflow/transcode` —— 创建视频转码任务。
+ *
+ * body: { uri: "cloudreve://my/视频.mp4", preset?: "480p"|"720p"|"1080p" }
+ * 产物与源文件同目录（`<名>_<档位>.mp4`），H.264 + AAC + faststart。
+ * 只能在具备 transcode 能力位的从节点上跑（FFmpeg 是原生二进制，Workers
+ * 无法执行）；没有可用节点时任务直接报错，不会挂一个永远不结束的任务。
+ * 进度与状态走既有任务轮询（GET /workflow/progress/:id）。
+ */
+workflowRoutes.post('/transcode', async (c) => {
+  const ctx = ctxOf(c);
+  const body = (await c.req.json().catch(() => ({}))) as { uri?: string; preset?: string };
+  if (!body.uri) return fail(c, Err.param('uri is required'));
+  try {
+    const task = await new WorkflowService(ctx, new FileSystemService(ctx)).createTranscode({
+      uri: body.uri,
+      ...(body.preset ? { preset: body.preset } : {}),
+    });
+    return ok(c, taskToResponse(ctx.codec, task));
+  } catch (e) {
+    return fail(c, e);
+  }
+});
+
+// ---------------------------------------------------------------------------
 // 远程下载
 // ---------------------------------------------------------------------------
 
