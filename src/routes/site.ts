@@ -99,6 +99,48 @@ siteRoutes.get('/ping', (c) => {
 });
 
 /**
+ * 诊断端点：定时任务心跳（审计清单 #47）。
+ *
+ * Cron Trigger 配错或没部署时，定时任务（缓存刷新 / 回收站清理 / 支付重试 /
+ * 每日备份）从外部看只是「悄悄不跑」。这个端点读 cron 与支付重试两条 KV
+ * 心跳键 —— 管理员部署后访问一次即可确认调度是否生效，不需要去翻日志。
+ * 心跳只含时间戳与任务名，无敏感字段。
+ */
+siteRoutes.get('/cron-status', async (c) => {
+  const ctx = ctxOf(c);
+  if (!ctx.user || !ctx.isAdmin) return fail(c, Err.adminRequired());
+  c.header('Cache-Control', 'no-cache');
+  const { CRON_STATUS_KEY } = await import('../services/cron');
+  const { PAYMENT_RETRY_STATUS_KEY } = await import('../services/paymentRetry');
+  const read = async (key: string) => {
+    try {
+      const raw = await kvFor(c.env, 'site').get(key);
+      return raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  };
+  const cron = await read(CRON_STATUS_KEY);
+  const paymentRetry = await read(PAYMENT_RETRY_STATUS_KEY);
+  const staleHours = (at: unknown) =>
+    typeof at === 'string'
+      ? Math.round((Date.now() - new Date(at).getTime()) / 3600000)
+      : null;
+  return ok(c, {
+    cron,
+    payment_retry: paymentRetry,
+    hint: {
+      cron: cron === null
+        ? '定时任务从未运行过：检查 Cron Trigger 是否已部署（wrangler.toml 的 triggers.crons / EdgeOne 定时任务配置）。'
+        : undefined,
+      payment_retry: paymentRetry && staleHours(paymentRetry.at) !== null && (staleHours(paymentRetry.at) ?? 0) > 1
+        ? '支付重试超过 1 小时没有运行：*/2 * * * * 的 Cron Trigger 可能未生效。'
+        : undefined,
+    },
+  });
+});
+
+/**
  * 诊断端点：回显当前 Worker 实际拿到的 KV 绑定。
  *
  * 存在的意义：多 KV 的绑定是**编译期**决定的（`wrangler.toml` 的

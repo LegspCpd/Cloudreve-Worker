@@ -474,6 +474,11 @@ export class PaymentService {
     return done;
   }
 
+  /** 重试后仍卡在「已付未履行」的订单数（告警邮件与 cron 状态用）。 */
+  async countDueRetries(): Promise<number> {
+    return this.orders.countDueRetries();
+  }
+
   // -------------------------------------------------------------------------
   // 履行（订单与礼品卡共用）
   // -------------------------------------------------------------------------

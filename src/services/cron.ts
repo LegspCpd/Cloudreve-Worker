@@ -18,6 +18,9 @@ import { loadSettings } from '../settings/provider';
 import { HashIDCodec } from '../lib/hashid';
 import { JWTService } from '../lib/jwt';
 import { describeError } from '../lib/errors';
+
+/** cron 心跳键（GET /site/cron-status 读取，无敏感字段）。 */
+export const CRON_STATUS_KEY = 'cron:last_run:v1';
 import { warmAllCaches } from './cacheWarmer';
 import { applyDomainDownFromKv } from '../db/shard';
 import { ensureDomainShards } from '../db/domainBootstrap';
@@ -183,8 +186,24 @@ async function runCronTasksInner(env: Env): Promise<void> {
   try {
     const { retryPaymentFulfillments } = await import('./paymentRetry');
     const retried = await retryPaymentFulfillments(env);
-    if (retried > 0) console.log(`payment fulfillment retried: ${retried}`);
+    if (retried.done > 0) console.log(`payment fulfillment retried: ${retried.done}`);
+    if (retried.remaining > 0) {
+      console.warn(`payment fulfillment: ${retried.remaining} order(s) still stuck after retry`);
+    }
   } catch (e) {
     console.error('payment fulfillment retry failed', describeError(e));
+  }
+
+  // cron 心跳（审计清单 #47）：部署后「Cron Trigger 到底有没有生效」靠
+  // 这里回答 —— GET /site/cron-status 读这把键。KV 写失败只影响可见性，
+  // 不影响任务本身。
+  try {
+    await kvFor(env, 'site').put(
+      CRON_STATUS_KEY,
+      JSON.stringify({ at: new Date().toISOString(), task: 'cron:tick' }),
+      { expirationTtl: 7 * 24 * 3600 },
+    );
+  } catch (e) {
+    console.error('cron status write failed', describeError(e));
   }
 }

@@ -228,6 +228,17 @@ export class OrderRepo {
     return rows.map(normalizeOrder);
   }
 
+  /** 到期可重试的订单数（cron 告警用：> 0 说明还有钱收了货没发）。 */
+  async countDueRetries(): Promise<number> {
+    const rows = (await this.sql`
+      SELECT COUNT(*)::int AS n FROM orders
+       WHERE deleted_at IS NULL AND status IN ('paid', 'fulfillment_failed')
+         AND (next_retry_at IS NULL OR next_retry_at <= now())
+         AND fulfill_attempts < 8
+    `) as Array<Record<string, unknown>>;
+    return Number(rows[0]?.n ?? 0);
+  }
+
   /** 管理员手动重试：重置为 paid（保留幂等键由 claim 覆盖）。 */
   async resetForRetry(id: number): Promise<boolean> {
     const rows = (await this.sql`

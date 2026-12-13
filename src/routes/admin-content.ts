@@ -33,6 +33,7 @@ import { FileSystemService } from '../services/fs';
 import { digestPassword, randomString } from '../lib/crypto';
 import { logAudit } from '../services/audit';
 import { assertSafeRedirectUri } from '../services/oauth';
+import { describeError } from '../lib/errors';
 import { getSql, type Sql } from '../db';
 import { invalidateNodeCache } from '../db/nodes';
 import { resolveDomainHandle } from '../db/shard';
@@ -1914,4 +1915,95 @@ adminContentRoutes.post('/oauthClient/batch/delete', async (c) => {
     ids,
   );
   return ok(c);
+});
+
+interface ProdCheckItem {
+  id: string;
+  ok: boolean;
+  /** error = 必须处理；warn = 建议处理；info = 仅供确认 */
+  level: 'error' | 'warn' | 'info';
+  message: string;
+}
+
+/**
+ * `GET /admin/system/prodCheck` —— 生产配置体检（审计清单 #12/#21/#52）。
+ *
+ * Workers 没有真正的「启动拦截」可用（每个请求都是活的），所以生产配置
+ * 的强制检查做成管理端体检端点：管理员部署后访问一次，关键项缺失时
+ * 逐条给出 `error` 级结论。脚本化的 `check:prod-env` 没有线上环境可查，
+ * 唯有这里能读到真实的 env、settings 与库内状态。
+ */
+adminContentRoutes.get('/system/prodCheck', async (c) => {
+  const { ctx, sql } = withCtx(c);
+  const checks: ProdCheckItem[] = [];
+  const push = (id: string, ok: boolean, level: ProdCheckItem['level'], okMsg: string, badMsg: string) => {
+    checks.push({ id, ok, level, message: ok ? okMsg : badMsg });
+  };
+
+  // 站点安全密钥：为空 = JWT 可被伪造（lib/settings 自带自愈 + 禁改，
+  // 但体检要如实报告当前值）。
+  push('secret_key', ctx.settings.secretKey.trim() !== '', 'error',
+    '站点安全密钥已配置。',
+    '站点安全密钥为空：访问令牌可被伪造。后台设置里保存任意页面即可自动生成。');
+  push('hash_id_salt', ctx.settings.hashIdSalt.trim() !== '', 'error',
+    'hashid 盐已配置。',
+    'hashid 盐为空：分享/文件 ID 可被枚举。后台设置里保存任意页面即可自动生成。');
+
+  // 客户端文件加密主密钥（审计 #12）：回落 secret_key 意味着「拿到库 =
+  // 拿到文件密钥材料」，独立 env 密钥才能把两者解耦。
+  const masterKey = (c.env as { ENCRYPTION_MASTER_KEY?: string }).ENCRYPTION_MASTER_KEY?.trim() ?? '';
+  push('encryption_master_key', masterKey !== '', 'warn',
+    '客户端加密主密钥已独立配置（不入库），库泄露不会直接波及文件密钥。',
+    'ENCRYPTION_MASTER_KEY 未配置：文件加密主密钥回落为站点 secret_key 派生。数据库泄露时文件密钥可被推导，强烈建议在部署环境配置独立密钥（配置后新文件即用新密钥，轮换见 docs/key-rotation.md）。');
+
+  const backupKey = (c.env as { BACKUP_ENCRYPTION_KEY?: string }).BACKUP_ENCRYPTION_KEY?.trim() ?? '';
+  push('backup_encryption_key', backupKey !== '', 'warn',
+    '备份快照加密密钥已配置，每日快照正常加密落 R2。',
+    'BACKUP_ENCRYPTION_KEY 未配置：每日数据库快照被禁用（拒绝明文落 R2）。配置后备份自动恢复。');
+
+  // 存储策略与管理员存在性。
+  try {
+    const policies = (await sql('SELECT COUNT(*)::int AS n FROM storage_policies WHERE deleted_at IS NULL')) as Array<Record<string, unknown>>;
+    const n = Number(policies[0]?.n ?? 0);
+    push('storage_policies', n > 0, 'error',
+      `已配置 ${n} 个存储策略。`,
+      '没有任何存储策略：新用户将没有可用的上传目标。');
+  } catch (e) {
+    push('storage_policies', false, 'warn', '', `无法查询存储策略：${describeError(e)}`);
+  }
+  try {
+    const admins = (await sql(
+      `SELECT COUNT(*)::int AS n FROM users u
+        JOIN groups g ON g.id = u.group_users
+       WHERE u.deleted_at IS NULL AND u.status = 'active' AND get_bit(g.permissions, 0) = 1`,
+    )) as Array<Record<string, unknown>>;
+    const n = Number(admins[0]?.n ?? 0);
+    push('admin_users', n > 0, 'error',
+      `存在 ${n} 个管理员账号。`,
+      '没有管理员账号：站点将无人管理。配置 ADMIN_EMAIL/ADMIN_PASSWORD 后访问站点自动注入兜底管理员。');
+  } catch (e) {
+    push('admin_users', false, 'warn', '', `无法查询管理员：${describeError(e)}`);
+  }
+
+  // SMTP：支付收据、找回密码、卡单告警都依赖它。
+  push('smtp', ctx.settings.smtp.host.trim() !== '', 'warn',
+    'SMTP 已配置（收据邮件、找回密码、卡单告警可用）。',
+    'SMTP 未配置：找回密码邮件、支付收据与卡单管理员告警都无法发出。');
+
+  // 注册开关：空库放行首个注册者是上游同款行为，部署完成后应关闭注册
+  // 或立即创建自己的账号，避免 *.workers.dev 地址被抢注接管。
+  push('register_enabled', true, 'info',
+    ctx.settings.registerEnabled
+      ? '注册已开放。请确认这是有意的——空库部署的 *.workers.dev 地址存在首注册者接管窗口。'
+      : '注册已关闭（首个注册者接管风险已消除）。',
+    ctx.settings.registerEnabled
+      ? '注册已开放。请确认这是有意的——空库部署的 *.workers.dev 地址存在首注册者接管窗口。'
+      : '注册已关闭（首个注册者接管风险已消除）。');
+
+  const errors = checks.filter((x) => !x.ok && x.level === 'error').length;
+  const warns = checks.filter((x) => !x.ok && x.level === 'warn').length;
+  return ok(c, {
+    summary: { errors, warns, passed: checks.filter((x) => x.ok).length },
+    checks,
+  });
 });
