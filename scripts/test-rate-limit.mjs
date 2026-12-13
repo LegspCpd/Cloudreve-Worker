@@ -125,6 +125,39 @@ try {
   // 出口 IP 在同一网段轮换，阈值从原来的 5/3 放大到 20，否则正常用户互相误伤。
   check('注册 20/min', RATE_LIMITS.registerByIp.limit === 20);
   check('找回密码 20/5min', RATE_LIMITS.resetByIp.limit === 20 && RATE_LIMITS.resetByIp.windowSec === 300);
+  // 分享密码是匿名可访问的爆破面：同一分享 10 次/分钟，按分享 id 分桶。
+  check(
+    '分享密码 10/min',
+    RATE_LIMITS.sharePassword.limit === 10 && RATE_LIMITS.sharePassword.windowSec === 60,
+  );
+
+  // 三个密码校验入口都是独立的匿名面，导航器的限速管不到 info / save。
+  // 少接一个就是一个无限速爆破预言机，静态钉住每个入口都调了 hitRateLimit。
+  console.log('\n[9] 分享密码限速接线');
+  const { readFileSync } = await import('node:fs');
+  const shareSrc = readFileSync(path.join(ROOT, 'src/services/share.ts'), 'utf8');
+  const fsSrc = readFileSync(path.join(ROOT, 'src/services/fs.ts'), 'utf8');
+  const countNear = (src, anchor, needle, span = 700) => {
+    const i = src.indexOf(anchor);
+    return i >= 0 && src.slice(i, i + span).includes(needle);
+  };
+  check(
+    'share/info 密码校验接了限速',
+    countNear(shareSrc, 'unlocked 会直接回显对错', 'hitRateLimit(this.ctx.env') ||
+      countNear(shareSrc, '密码校验：所有者不受限', 'hitRateLimit(this.ctx.env'),
+  );
+  check(
+    'share/save 密码校验接了限速',
+    countNear(shareSrc, '/share/save 是独立的匿名入口', 'hitRateLimit(this.ctx.env'),
+  );
+  check(
+    '分享导航器密码校验接了限速',
+    countNear(fsSrc, '分享密码没有其他防护', 'hitRateLimit(this.ctx.env'),
+  );
+  // 三处必须用同一个策略 + 同一个分享 id 分桶，否则阈值不一致可被挑软柿子。
+  const gateCalls = (shareSrc.match(/RATE_LIMITS\.sharePassword/g) || []).length +
+    (fsSrc.match(/RATE_LIMITS\.sharePassword/g) || []).length;
+  check('三处共用 sharePassword 策略', gateCalls === 3, `found ${gateCalls}`);
 
   console.log(`\n${failed === 0 ? '全部通过' : `${failed} 项不通过`}（${passed} 项通过，${failed} 项失败）`);
   process.exitCode = failed === 0 ? 0 : 1;
