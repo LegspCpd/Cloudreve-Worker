@@ -325,6 +325,34 @@ try {
   );
   const png = safeContentType('image/png', 'a.png');
   check('普通图片不受影响', png.contentType === 'image/png' && !png.forceAttachment);
+  // XML 家族：浏览器会执行 XML 文档里 XHTML 命名空间的脚本，同源直出就是
+  // 存储型 XSS。之前 executable 只处理了 html/js，.xml 映射成 application/xml
+  // 被内联放行 —— 补齐后的回归钉子。
+  const xmlCases = [
+    ['application/xml', 'a.xml'],
+    ['text/xml', 'a.xml'],
+    ['application/xml', 'a.bin'],
+    ['application/xml', 'a.plist'],
+    ['text/xml', 'a.xsl'],
+    ['application/xslt+xml', 'a.xslt'],
+    ['application/atom+xml', 'feed.atom'],
+    ['application/xml', 'a.XML'], // 扩展名小写化后仍命中
+  ];
+  for (const [ct, name] of xmlCases) {
+    const r = safeContentType(ct, name);
+    check(
+      `XML 家族降级 ${ct} / ${name}`,
+      r.contentType === 'text/plain; charset=utf-8' && r.forceAttachment === true,
+      `got ${r.contentType}`,
+    );
+  }
+  const svgAgain = safeContentType('image/svg+xml', 'a.svg');
+  check('SVG 不被 xml 判断误抓', svgAgain.contentType === 'image/svg+xml');
+  const docx = safeContentType(
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'a.docx',
+  );
+  check('OOXML 文档不受影响', docx.contentType.includes('wordprocessingml') && !docx.forceAttachment);
 } catch (e) {
   failed += 1;
   console.error('\n  ERROR', e instanceof Error ? e.message : e);

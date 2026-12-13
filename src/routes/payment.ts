@@ -21,7 +21,8 @@ import { Hono } from 'hono';
 import type { AppBindings } from '../middleware/app';
 import { ctxOf } from '../middleware/app';
 import { fail, ok } from '../lib/response';
-import { Err } from '../lib/errors';
+import { AppError, CodeRateLimited, Err } from '../lib/errors';
+import { hitRateLimit, RATE_LIMITS } from '../lib/rateLimit';
 import { readBodyLimited, readJsonLimited } from '../lib/bodyLimit';
 import { PaymentService, orderPublic } from '../services/payment';
 import type { VasProductType } from '../db/types';
@@ -138,6 +139,12 @@ paymentRoutes.post('/redeem', async (c) => {
   }
   if (typeof body?.code !== 'string' || body.code.length > 128) {
     return fail(c, Err.param('Invalid gift code'));
+  }
+  // 兑换限速：码空间虽大，无限速的连续提交仍是免费的碰撞探测。
+  const gate = await hitRateLimit(c.env, { ...RATE_LIMITS.redeemByUser, id: String(ctx.user.id) });
+  if (!gate.ok) {
+    c.header('Retry-After', String(gate.retryAfter));
+    return fail(c, new AppError(CodeRateLimited, `Too many attempts, retry in ${gate.retryAfter}s`));
   }
   try {
     const res = await new PaymentService(ctx).redeemGiftCode(body.code);

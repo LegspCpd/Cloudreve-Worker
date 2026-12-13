@@ -206,28 +206,51 @@ export function clientIp(
 export const RATE_LIMITS = {
   /** 同一邮箱登录：10 次 / 分钟（正常用户不会打这么快） */
   loginByEmail: { bucket: 'login:email', limit: 10, windowSec: 60 },
-  /** 同一网段登录：200 次 / 分钟（桶按 /24 或 /32 归一，需给共享出口留余量） */
+  /**
+   * 同一网段登录：100 次 / 分钟（桶按 /24 或 /32 归一）。
+   * 早期注释写 200 —— 实际值一直是 100，以这里为准。
+   */
   loginByIp: { bucket: 'login:ip', limit: 100, windowSec: 60 },
   /** 同一 2FA 会话：6 次 / 分钟（6 位 TOTP 打满要 100 万年） */
   twoFactor: { bucket: 'login:2fa', limit: 6, windowSec: 60 },
-  /** 同一 IP 注册：5 次 / 分钟 */
+  /**
+   * 同一 IP 注册：20 次 / 分钟。设计初值 5，因 IP 桶在不可信来路下退化成
+   * 全站共享桶、可信来路也按 /24 归一（NAT 出口一整栋楼共用），5 会把正常
+   * 用户挤死，放大到 20；防滥用主力是邮箱维度的校验与验证码。
+   */
   registerByIp: { bucket: 'register:ip', limit: 20, windowSec: 60 },
-  /** 同一 IP 发找回密码邮件：3 次 / 5 分钟（防被当成邮件轰炸机） */
+  /**
+   * 同一邮箱发找回密码邮件：3 次 / 5 分钟（设计初值，邮件轰炸的**主防线**）。
+   * 邮箱维度没有共享出口误伤问题，可以直接用紧值；IP 桶只是第二道粗闸。
+   */
+  resetByEmail: { bucket: 'reset:email', limit: 3, windowSec: 300 },
+  /**
+   * 同一 IP 发找回密码邮件：20 次 / 5 分钟（设计初值 3/5min —— 纯 IP 桶
+   * 在共享出口（校园网/公司 NAT）下会误伤，且 IP 桶在不可信来路下退化成
+   * 共享桶、单人可打满，故放宽；真正的邮件轰炸防护靠上面的邮箱维度桶）。
+   */
   resetByIp: { bucket: 'reset:ip', limit: 20, windowSec: 300 },
   /** 同一分享 + IP 猜密码：10 次 / 分钟 */
   sharePassword: { bucket: 'share:pwd', limit: 10, windowSec: 60 },
   /**
-   * 同一 IP 的 WebDAV 认证**失败**：30 次 / 分钟。
-   * 定得比登录宽：客户端拿到 401 会重试几轮，且多人共用一个出口 IP 很常见；
-   * 30 次/分钟已足够把在线爆破压到无意义的速率。
+   * 同一用户兑换礼品卡：10 次 / 分钟。兑换码是 16 位随机（36^16 量级），
+   * 单靠码空间穷举不现实，但没有任何限速时打字机式连续提交仍是免费的
+   * 碰撞探测 + 无谓的 DB 写放大；10/分钟对真实用户（一次兑一两张）足够。
+   */
+  redeemByUser: { bucket: 'redeem:user', limit: 10, windowSec: 60 },
+  /**
+   * 同一 IP 的 WebDAV 认证**失败**：100 次 / 分钟（早期注释写 30）。
+   * 客户端拿到 401 会连续重试几轮（Windows 资源管理器尤其如此），30 会把
+   * 正常挂载弹死；100 已足够把在线爆破压到无意义（弱口令字典 100/分钟
+   * 要打满 2^40 量级的真实密钥空间遥遥无期）。
    */
   davAuthByIp: { bucket: 'dav:auth:ip', limit: 100, windowSec: 60 },
   /**
-   * 同一 IP 的第三方登录回调：20 次 / 分钟。
+   * 同一 IP 的第三方登录回调：60 次 / 分钟（早期注释写 20）。
    *
    * 每次回调都会拿 code 去 IdP 换 token、再拉一次 userinfo，打满会烧掉
-   * 应用配额（QQ 互联、各类 OIDC 提供方都有日调用上限）。正常用户一分钟
-   * 只走一次，20 次足够覆盖重试。
+   * 应用配额（QQ 互联、各类 OIDC 提供方都有日调用上限）。多浏览器标签 /
+   * 重试叠加下 20 偏紧，放宽到 60。
    */
   socialCallbackByIp: { bucket: 'social:cb:ip', limit: 60, windowSec: 60 },
 } as const;

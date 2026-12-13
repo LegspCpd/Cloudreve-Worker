@@ -49,12 +49,24 @@ export function safeContentType(raw: string | undefined, name: string): {
     ct.includes('application/xhtml') ||
     ct.includes('javascript') ||
     ct.includes('ecmascript') ||
+    // XML 家族：浏览器会把 XML 文档里 XHTML 命名空间的 <script> 当真脚本
+    // 执行（application/xml、text/xml、任意 +xml 都一样）。文件经 Worker
+    // 代理或节点中继**同源**直出时，这就是存储型 XSS，等同账号接管。
+    // ⚠️ 必须精确匹配而不是 includes('xml')：Office 的 MIME
+    // （vnd.openxmlformats-...）里也有 xml 子串，宽匹配会把 docx/xlsx/pptx
+    // 全部误降级。svg 走专门的 CSP sandbox 分支，同样排除。
+    ct.startsWith('text/xml') ||
+    ct.startsWith('application/xml') ||
+    (ct.endsWith('+xml') && !ct.includes('svg')) ||
     ext === 'html' ||
     ext === 'htm' ||
     ext === 'shtml' ||
     ext === 'xhtml' ||
     ext === 'js' ||
-    ext === 'mjs';
+    ext === 'mjs' ||
+    ext === 'xml' ||
+    ext === 'xsl' ||
+    ext === 'xslt';
 
   if (executable) {
     return {

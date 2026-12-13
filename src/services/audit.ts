@@ -97,6 +97,8 @@ export const AUDIT_LOG_TYPES = {
   slave_credential_issued: 73,
   /** 安全类开关（OAuth 外站回调、OIDC 未验签、邮箱自动关联…）被改动 */
   settings_security_change: 74,
+  /** 已轮换的 refresh token 再次出现（被盗特征），整个会话被吊销 */
+  refresh_token_reuse_detected: 75,
 } as const;
 
 export type AuditLogTypeName = keyof typeof AUDIT_LOG_TYPES;

@@ -1450,6 +1450,12 @@ async function upsertNode(c: Context<AppBindings>, id: number | null, requireExi
   if (type !== 'master' && type !== 'slave') throw Err.param('Invalid node type');
   const status = String(body.status ?? 'active');
   if (status !== 'active' && status !== 'suspended') throw Err.param('Invalid node status');
+  // 从节点密钥必须非空：空密钥会让入站验签形同虚设（HMAC 用空串即可伪造，
+  // 节点 ID 是小整数极易枚举）。master 型节点不用 slave_key，不受限。
+  const slaveKey = String(body.slave_key ?? '').trim();
+  if (type === 'slave' && !slaveKey) {
+    throw Err.param('Slave node key is required');
+  }
 
   const settings = JSON.stringify((body.settings as Record<string, unknown>) ?? {});
 
@@ -1461,7 +1467,7 @@ async function upsertNode(c: Context<AppBindings>, id: number | null, requireExi
         name,
         type,
         String(body.server ?? ''),
-        String(body.slave_key ?? ''),
+        slaveKey,
         status,
         num(body.weight),
         String(body.capabilities ?? ''),
@@ -1483,7 +1489,7 @@ async function upsertNode(c: Context<AppBindings>, id: number | null, requireExi
       name,
       type,
       String(body.server ?? ''),
-      String(body.slave_key ?? ''),
+      slaveKey,
       status,
       num(body.weight),
       String(body.capabilities ?? ''),

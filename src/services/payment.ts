@@ -19,7 +19,7 @@ import type { OrderRow, VasProductType } from '../db/types';
 import { GiftCodeRepo, OrderRepo } from '../db/payment';
 import { AppError, Err } from '../lib/errors';
 import { md5 } from '../lib/md5';
-import { randomString } from '../lib/crypto';
+import { randomString, sha256Hex, timingSafeEqual } from '../lib/crypto';
 import { MailService } from './mail';
 import { logAudit } from './audit';
 import { walDone, walFail, walStart } from './wal';
@@ -286,7 +286,8 @@ export class PaymentService {
     if (!provider) throw new AppError(40019, 'Unknown payment provider pid');
 
     const sign = params.sign ?? '';
-    if (!sign || epaySign(params, provider.key).toLowerCase() !== sign.toLowerCase()) {
+    // 恒时比较：MD5 签名虽弱，比较也不该给时序侧信道留缝（oauth/2FA 同款）
+    if (!sign || !timingSafeEqual(epaySign(params, provider.key).toLowerCase(), sign.toLowerCase())) {
       throw new AppError(40019, 'Invalid payment signature');
     }
 
@@ -575,7 +576,13 @@ export class PaymentService {
     // 先原子占卡，再履行；履行失败则把卡退回（未使用），保证不吞卡
     const claimed = await this.giftCodes.redeem(clean, user.id);
     if (!claimed) throw new AppError(40056, 'Gift code not found or already used');
-    logAudit(this.ctx, 'redeem_gift_code', user.id, { code: clean, product_type: claimed.product_type });
+    // 审计日志只记指纹不记明文：兑换码本质是货币凭据，日志（可能进备份、
+    // 被管理面板导出、被日志平台收集）里躺一堆未兑换的明文码等于送钱。
+    const codeFingerprint = (await sha256Hex(clean)).slice(0, 16);
+    logAudit(this.ctx, 'redeem_gift_code', user.id, {
+      code_fingerprint: codeFingerprint,
+      product_type: claimed.product_type,
+    });
 
     try {
       // 礼品卡同样走幂等发放：账本键用卡 id，退回再兑换不会重复发放

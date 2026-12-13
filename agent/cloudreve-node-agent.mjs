@@ -22,10 +22,11 @@
  * ④ 不要改写路径（签名是对路径算的）。
  */
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import http from 'node:http';
-import { Readable } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
 import path from 'node:path';
 
 // ---------------------------------------------------------------------------
@@ -284,12 +285,155 @@ async function masterRpc(masterSiteUrl, method, path, payload, nodeId) {
   return json.data;
 }
 
+// [agent-ssrf-block:start] —— test/agent-ssrf-parity.mjs 提取本段与主站做双向比对
+// ---------------------------------------------------------------------------
+// SSRF 校验 —— 与主站 src/lib/ssrf.ts 逐行对齐（含 CVE-2026-79913 修复）
+//
+// 之前的简化版拦不住三类绕过（均为实际可复现的 SSRF）：
+//   ① IPv4 藏在 IPv6 里：`[::ffff:7f00:1]`、`[64:ff9b::7f00:1]`（NAT64）、
+//      `[2002:7f00:1::]`（6to4）、`[::7f00:1]`（IPv4-compatible）—— 判断
+//      IPv6 段时没把封装拆出来，实际路由会解包到 127.0.0.1；
+//   ② 域名正则写错：`^(localhost|\.localhost|.*\.local|\.internal)$` 要求
+//      字符串以 `.internal` 结尾且**整段**匹配，`metadata.google.internal`
+//      这种真实元数据域名根本进不了名单（还有 `127.0.0.1.nip.io`）；
+//   ③ 只校验初始 URL：fetch 默认跟随 302，公网地址可以 302 到内网。
+// 这里的算法必须与主站保持一致 —— `test/agent-ssrf-parity.mjs` 用同一批
+// 攻击向量对两份实现做双向比对，漂移会直接红。
+// ---------------------------------------------------------------------------
+
+function ipv4ToInt(parts) {
+  return ((parts[0] << 24) >>> 0) + (parts[1] * 0x10000) + (parts[2] * 0x100) + parts[3];
+}
+
+function parseIpv4(raw) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(raw);
+  if (!m) return null;
+  const parts = m.slice(1).map(Number);
+  if (parts.some((n) => n > 255)) return null;
+  return parts;
+}
+
+function parseIpv6(raw) {
+  let s = raw;
+  if (s.startsWith('[') && s.endsWith(']')) s = s.slice(1, -1);
+  if (!s.includes(':')) return null;
+  const v4Tail = /^(.*:)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(s);
+  if (v4Tail) {
+    const quad = parseIpv4(v4Tail[2]);
+    if (!quad) return null;
+    const hi = ((quad[0] << 8) | quad[1]).toString(16);
+    const lo = ((quad[2] << 8) | quad[3]).toString(16);
+    s = `${v4Tail[1]}${hi}:${lo}`;
+  }
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - head.length - tail.length;
+  if (halves.length === 2 && missing < 0) return null;
+  const groups = halves.length === 2 ? [...head, ...Array(missing).fill('0'), ...tail] : head;
+  if (groups.length !== 8) return null;
+  const out = [];
+  for (const g of groups) {
+    if (!/^[0-9a-fA-F]{1,4}$/.test(g)) return null;
+    out.push(Number.parseInt(g, 16));
+  }
+  return out;
+}
+
+function hextetsToIpv4(hi, lo) {
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
 /**
- * 从机侧的 SSRF 兜底检查。
- *
- * 权威校验在主站（`src/lib/ssrf.ts`，含 CVE-2026-79913 的 IPv4-in-IPv6 拆解），
- * 但节点跑在真实网络里、能直连内网，所以在真正发请求前再拦一道 ——
- * 只要主机名是 IP 字面量且落在私网/回环/链路本地，就直接拒绝。
+ * 把「封装了 IPv4 的 IPv6」还原成那个 IPv4 字符串（对齐主站 effectiveIp）：
+ * IPv4-mapped `::ffff:a.b.c.d`、NAT64 `64:ff9b::/96`、IPv4-compat `::/96`、
+ * 6to4 `2002::/16`、Teredo `2001:0::/32`（末 32 位按位取反）。
+ */
+function effectiveIp(raw) {
+  const v4 = parseIpv4(raw);
+  if (v4) return raw;
+  const h = parseIpv6(raw);
+  if (!h) return raw;
+  const [h0, h1, h2, h3, h4, h5, h6, h7] = h;
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) {
+    return hextetsToIpv4(h6, h7);
+  }
+  if (h0 === 0x64 && h1 === 0xff9b && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) {
+    return hextetsToIpv4(h6, h7);
+  }
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) {
+    if (h6 === 0 && h7 <= 1) return raw; // :: / ::1 本身就是特殊地址，别当 IPv4
+    return hextetsToIpv4(h6, h7);
+  }
+  if (h0 === 0x2002) return hextetsToIpv4(h1, h2);
+  if (h0 === 0x2001 && h1 === 0x0000) {
+    return hextetsToIpv4(h6 ^ 0xffff, h7 ^ 0xffff);
+  }
+  return raw;
+}
+
+function isBlockedIpv4(dotted) {
+  const parts = parseIpv4(dotted);
+  if (!parts) return false;
+  const n = ipv4ToInt(parts);
+  const inRange = (base, bits) => {
+    const b = ipv4ToInt(parseIpv4(base));
+    const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
+    return (n & mask) === (b & mask);
+  };
+  return (
+    inRange('0.0.0.0', 8) ||
+    inRange('10.0.0.0', 8) ||
+    inRange('100.64.0.0', 10) ||
+    inRange('127.0.0.0', 8) ||
+    inRange('169.254.0.0', 16) ||
+    inRange('172.16.0.0', 12) ||
+    inRange('192.0.0.0', 24) ||
+    inRange('192.0.2.0', 24) ||
+    inRange('192.88.99.0', 24) ||
+    inRange('192.168.0.0', 16) ||
+    inRange('198.18.0.0', 15) ||
+    inRange('198.51.100.0', 24) ||
+    inRange('203.0.113.0', 24) ||
+    inRange('224.0.0.0', 4) ||
+    inRange('240.0.0.0', 4)
+  );
+}
+
+function isBlockedIpv6(raw) {
+  const h = parseIpv6(raw);
+  if (!h) return false;
+  const h0 = h[0];
+  const allZeroExceptLast = h.slice(0, 7).every((x) => x === 0);
+  if (allZeroExceptLast && (h[7] === 0 || h[7] === 1)) return true;
+  if ((h0 & 0xfe00) === 0xfc00) return true;
+  if ((h0 & 0xffc0) === 0xfe80) return true;
+  if ((h0 & 0xff00) === 0xff00) return true;
+  if (h0 === 0x2001 && h[1] === 0x0db8) return true;
+  return false;
+}
+
+const BLOCKED_HOST_SUFFIXES = ['localhost', '.localhost', '.local', '.internal', '.localdomain', '.home.arpa'];
+
+function isBlockedHostname(host) {
+  const h = host.toLowerCase().replace(/\.$/, '');
+  if (h === '') return true;
+  if (h === 'metadata.google.internal' || h === 'metadata') return true;
+  if (BLOCKED_HOST_SUFFIXES.some((s) => (s.startsWith('.') ? h.endsWith(s) : h === s))) return true;
+  // 纯数字 / 0x 十六进制的「伪 IP」（2130706433 = 127.0.0.1、0x7f000001）：
+  // 标准点分十进制解析不出来就一律拒绝，浏览器会替我们把它解释成 IP。
+  const looksLikeNumericHost = /^[\d.]+$/.test(h) || /^0x[0-9a-f]+$/i.test(h);
+  if (looksLikeNumericHost) {
+    if (!parseIpv4(h)) return true;
+    return isBlockedIpv4(h);
+  }
+  return false;
+}
+
+/**
+ * 从机侧的 SSRF 兜底检查，行为对齐主站 assertSafeRemoteUrl：
+ * 拆封装、全量 CIDR、域名黑名单、伪 IP 主机名、拒绝带凭据的 URL。
  */
 function assertSafeRemoteUrl(raw) {
   let u;
@@ -301,48 +445,98 @@ function assertSafeRemoteUrl(raw) {
   if (u.protocol !== 'http:' && u.protocol !== 'https:') {
     throw new Error('only http(s) is allowed');
   }
+  if (u.username || u.password) {
+    throw new Error('url must not contain credentials');
+  }
   if (ALLOW_PRIVATE_FETCH) return u;
-  const host = u.hostname.replace(/^\[|\]$/g, '');
-  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (v4) {
-    const [a, b] = [Number(v4[1]), Number(v4[2])];
-    const blocked =
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 100 && b >= 64 && b <= 127) ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 198 && (b === 18 || b === 19)) ||
-      a >= 224;
-    if (blocked) throw new Error('refusing to fetch a private/loopback address');
+  const host = u.hostname;
+  const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  if (parseIpv4(bare)) {
+    if (isBlockedIpv4(bare)) throw new Error('refusing to fetch a private/loopback address');
     return u;
   }
-  if (host.includes(':')) {
-    const lower = host.toLowerCase();
-    if (lower === '::1' || lower === '::') throw new Error('refusing to fetch a loopback address');
-    if (/^f[cd][0-9a-f]{2}:/.test(lower) || /^fe[89ab][0-9a-f]:/.test(lower)) {
-      throw new Error('refusing to fetch a private address');
+  if (bare.includes(':')) {
+    const inner = effectiveIp(bare);
+    if (parseIpv4(inner)) {
+      if (isBlockedIpv4(inner)) throw new Error('refusing to fetch a private/loopback address');
+      return u;
     }
+    if (isBlockedIpv6(bare)) throw new Error('refusing to fetch a private address');
+    return u;
   }
-  if (/^(localhost|\.localhost|.*\.local|\.internal)$/.test(host.toLowerCase())) {
-    throw new Error('refusing to fetch a local hostname');
-  }
+  if (isBlockedHostname(bare)) throw new Error('refusing to fetch a local/internal hostname');
   return u;
 }
 
-/** 远端文件大小：HEAD 拿不到就用 Range 探测（CDN 常见）。 */
+/**
+ * 解析后校验（连接侧）：域名必须在真正连接前解析 A/AAAA 并逐条检查，
+ * 防「域名解析到 127.0.0.1 / 169.254.169.254」的 DNS rebinding。
+ * （校验与连接各解析一次仍有 TOCTOU 窗口，主站同样如此 —— 纵深一层。）
+ */
+async function assertResolvableHost(hostname) {
+  if (ALLOW_PRIVATE_FETCH) return;
+  const bare = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
+  if (parseIpv4(bare) || bare.includes(':')) return; // IP 字面量，URL 级已判
+  let addresses = [];
+  try {
+    addresses = await dns.lookup(bare, { all: true });
+  } catch {
+    throw new Error('remote hostname could not be resolved');
+  }
+  if (addresses.length === 0) throw new Error('remote hostname has no dns records');
+  for (const { address } of addresses) {
+    const inner = effectiveIp(address);
+    if (parseIpv4(inner)) {
+      if (isBlockedIpv4(inner)) throw new Error('remote hostname resolves to a private address');
+      continue;
+    }
+    if (isBlockedIpv6(address)) throw new Error('remote hostname resolves to a private ipv6 address');
+  }
+}
+
+/** 允许跟随的最大重定向跳数（与主站 safeFetch 一致）。 */
+const MAX_REDIRECTS = 5;
+
+/**
+ * 带 SSRF 校验的 fetch：redirect: 'manual' + **逐跳**重新校验。
+ * fetch 默认自动跟随 302，公网地址可以一跳 302 到 `http://169.254.169.254/`。
+ */
+async function safeFetch(raw, init = {}) {
+  let current = assertSafeRemoteUrl(raw).toString();
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    await assertResolvableHost(new URL(current).hostname);
+    const res = await fetch(current, { ...init, redirect: 'manual' });
+    const isRedirect = res.status >= 300 && res.status < 400;
+    const location = isRedirect ? res.headers.get('Location') : null;
+    if (!isRedirect || !location) return res;
+    let next;
+    try {
+      next = new URL(location, current).toString();
+    } catch {
+      throw new Error('redirected to an invalid url');
+    }
+    current = assertSafeRemoteUrl(next).toString();
+    try {
+      await res.body?.cancel();
+    } catch {
+      /* 丢弃上一跳响应体，避免连接泄漏 */
+    }
+  }
+  throw new Error('too many redirects');
+}
+
+/** 远端文件大小：HEAD 拿不到就用 Range 探测（CDN 常见）。全部走 safeFetch。 */
 async function remoteSize(url) {
-  const head = await fetch(url, { method: 'HEAD' }).catch(() => null);
+  const head = await safeFetch(url, { method: 'HEAD' }).catch(() => null);
   let size = Number(head?.headers.get('content-length') ?? 0);
   if (size > 0) return size;
-  const probe = await fetch(url, { method: 'GET', headers: { Range: 'bytes=0-0' } }).catch(() => null);
+  const probe = await safeFetch(url, { method: 'GET', headers: { Range: 'bytes=0-0' } }).catch(() => null);
   const range = probe?.headers.get('content-range');
   const total = range ? Number(range.split('/')[1]) : 0;
   if (total > 0) return total;
   return Number(probe?.headers.get('content-length') ?? 0);
 }
+// [agent-ssrf-block:end]
 
 /** 后台跑一个任务，状态写进 tasks 表。 */
 function startTask(type, stateRaw) {
@@ -353,6 +547,7 @@ function startTask(type, stateRaw) {
 
   (async () => {
     let sessionId = null;
+    let abs = null;
     try {
       if (type === 'remote_download') {
         // 先取到会话 id，失败时才能通知主站放弃
@@ -368,14 +563,31 @@ function startTask(type, stateRaw) {
         const savePath = session?.Props?.SavePath;
         if (!savePath || !sessionId) throw new Error('master did not return a usable upload session');
 
-        const abs = resolveInRoot(savePath);
+        abs = resolveInRoot(savePath);
         await fsp.mkdir(path.dirname(abs), { recursive: true });
-        const res = await fetch(st.url);
+        const controller = new AbortController();
+        const res = await safeFetch(st.url, { signal: controller.signal });
         if (!res.ok || !res.body) throw new Error(`failed to fetch remote file: HTTP ${res.status}`);
+        // 流式计数 + 硬上限：恶意源站可以声明小 Content-Length 然后
+        // 无限吐数据，等写完再 stat 对比就晚了 —— 磁盘已经被写满。
+        // 超过声明 size（+1MB 容差）立刻中止连接。
+        const MAX_OVERSHOOT = 1 << 20;
+        let seen = 0;
+        const counter = new Transform({
+          transform(chunk, _enc, cb) {
+            seen += chunk.length;
+            if (seen > size + MAX_OVERSHOOT) {
+              controller.abort();
+              cb(new Error(`remote sent more than the declared ${size} bytes`));
+              return;
+            }
+            cb(null, chunk);
+          },
+        });
         // fetch 的 body 是 web ReadableStream，没有 .pipe —— 要转成 Node 流
         await new Promise((resolve, reject) => {
           const out = fs.createWriteStream(abs);
-          Readable.fromWeb(res.body).pipe(out);
+          Readable.fromWeb(res.body).pipe(counter).pipe(out);
           out.on('finish', resolve);
           out.on('error', reject);
         });
@@ -396,6 +608,10 @@ function startTask(type, stateRaw) {
       const t = tasks.get(id);
       if (t) t.status = 'completed';
     } catch (err) {
+      // 失败清理：不删的话每次下载失败都在磁盘留一个孤儿文件
+      if (abs) {
+        await fsp.rm(abs, { force: true }).catch(() => {});
+      }
       const t = tasks.get(id);
       if (t) {
         t.status = 'error';

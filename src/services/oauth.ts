@@ -294,6 +294,32 @@ export class OAuthService {
     return rows[0] ? ((rows[0].scopes as string[]) ?? []) : null;
   }
 
+  /**
+   * 刷新令牌时的授权校验（user.refresh() 调用）。
+   *
+   * refresh token 上的 claims 必须落到新 token 里，否则 `checkScope` 对无
+   * scopes 的 token 全量放行 —— 只读授权的应用刷新一次就拿到完整权限。
+   * 这里按 guid 找应用并确认该用户的 grant 仍有效，返回**库里的** scopes
+   * （撤销 deleted_at、管理员收窄 scope 都即时生效，比沿用旧 claims 更严）
+   * 以及 refresh TTL 覆盖值，保持与首发的 `refresh_token_ttl` 一致。
+   *
+   * 应用不存在 / 已禁用 / grant 已撤销 → null，调用方必须拒绝刷新。
+   */
+  async activeRefreshGrant(
+    clientGuid: string,
+    userId: number,
+  ): Promise<{ scopes: string[]; refreshTTLSeconds: number | null } | null> {
+    const app = await this.clientByGUID(clientGuid);
+    if (!app || !app.is_enabled) return null;
+    const scopes = await this.grantScopes(userId, app.id);
+    if (scopes === null) return null;
+    const override = Number(app.props.refresh_token_ttl ?? 0);
+    return {
+      scopes,
+      refreshTTLSeconds: override > 0 ? override : null,
+    };
+  }
+
   /** 应用信息（授权同意页展示用）。未知客户端先走自动注册。 */
   async getAppRegistration(appGUID: string, userId: number | null): Promise<AppRegistration> {
     const app = await this.clientByGUID(appGUID, true);

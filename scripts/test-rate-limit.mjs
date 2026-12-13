@@ -125,6 +125,12 @@ try {
   // 出口 IP 在同一网段轮换，阈值从原来的 5/3 放大到 20，否则正常用户互相误伤。
   check('注册 20/min', RATE_LIMITS.registerByIp.limit === 20);
   check('找回密码 20/5min', RATE_LIMITS.resetByIp.limit === 20 && RATE_LIMITS.resetByIp.windowSec === 300);
+  // 邮箱维度是邮件轰炸的主防线（IP 桶在不可信来路下退化成共享桶、挡不住
+  // 针对特定邮箱的轰炸），必须存在且按设计初值 3/5min。
+  check(
+    '找回密码邮箱维度 3/5min',
+    RATE_LIMITS.resetByEmail?.limit === 3 && RATE_LIMITS.resetByEmail.windowSec === 300,
+  );
   // 分享密码是匿名可访问的爆破面：同一分享 10 次/分钟，按分享 id 分桶。
   check(
     '分享密码 10/min',

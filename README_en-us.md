@@ -92,7 +92,7 @@ Only `DATABASE_URL` is required; everything else is optional. Location: Workers 
 | `HYPERDRIVE` | No | A Cloudflare binding, not a variable. Recommended for non-Neon Postgres; edge connection pool |
 | `SITE_URL` | Recommended | Public site URL; falls back to the panel's siteURL when unset |
 | `JWT_SECRET` | No | Token signing secret; auto-generated and stored in the database when unset |
-| `ADMIN_EMAIL` + `ADMIN_PASSWORD` | No | Fallback admin, both must be set to take effect; for recovering admin access. Store as a Secret |
+| `ADMIN_EMAIL` + `ADMIN_PASSWORD` | No | Fallback admin, both must be set to take effect; for recovering admin access. Store as a Secret. **Set these at deploy time**: an empty database lets the first registrant take over as admin, and a `*.workers.dev` subdomain can be claimed by someone else before you are |
 | `FRONTEND_URL` | No | Only when the frontend is deployed separately; reverse proxy takes priority |
 | `CORS_ALLOW_ORIGINS` | No | Allowed CORS origins, comma-separated; unnecessary for same-origin |
 | `R2_PUBLIC_BASE` | No | R2 public domain; direct links become unsigned when set |
@@ -109,7 +109,7 @@ SMTP mail, storage policies, full-text search, group permissions, and WebDAV acc
 
 **Multi-KV:** with `KV_COUNT=2..5` namespaces are split by role (site cache / sessions / uploads / external credentials / bootstrap flag) to ease concurrent write rate limits.
 
-**Backup databases:** read-only cold standby, **not active-active**. Data written during failover is overwritten by the primary on the next sync. With several configured, failover follows `DATABASE_URL_2`, `_3`… in order; the last one never serves traffic and is backup only.
+**Backup databases:** read-only cold standby, **not active-active**. Data written during failover is overwritten by the primary on the next sync. With several configured, failover follows `DATABASE_URL_2`, `_3`… in order; the last one never serves traffic and is backup only. ⚠️ Sync is a **full-database overwrite**: if the primary is accidentally pointed at an empty or wrong database, the next sync wipes the last valid data out of the standby too — verify the target before changing connection strings, and pause writes first if you suspect a misconfiguration.
 
 ## Features
 

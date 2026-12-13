@@ -92,7 +92,7 @@ Cloudreve v4 的后端，用 TypeScript 照着重写，跑在 Cloudflare Workers
 | `HYPERDRIVE` | 否 | Cloudflare 绑定，不是变量。非 Neon 的 Postgres 建议配，边缘连接池 |
 | `SITE_URL` | 建议 | 站点对外地址；不设回落到后台 siteURL |
 | `JWT_SECRET` | 否 | 令牌签名密钥；不设自动生成入库 |
-| `ADMIN_EMAIL` + `ADMIN_PASSWORD` | 否 | 兜底管理员，两个都配才生效，用于找回管理员权限，建议存成 Secret |
+| `ADMIN_EMAIL` + `ADMIN_PASSWORD` | 否 | 兜底管理员，两个都配才生效，用于找回管理员权限，建议存成 Secret。**建议部署时就配好**：空库放行第一个注册者接管管理权，`*.workers.dev` 地址存在被抢注的窗口 |
 | `FRONTEND_URL` | 否 | 前端单独部署到别处才填，反代优先 |
 | `CORS_ALLOW_ORIGINS` | 否 | 允许跨域的源，逗号分隔；同源不用配 |
 | `R2_PUBLIC_BASE` | 否 | R2 公共域名，配了直链不带签名 |
@@ -109,7 +109,7 @@ Cloudreve v4 的后端，用 TypeScript 照着重写，跑在 Cloudflare Workers
 
 **多 KV：** `KV_COUNT=2..5` 后按角色拆分（站点缓存 / 会话 / 上传 / 外部凭据 / 自举标记），缓解并发写入限速。
 
-**备库：** 只读冷备，**不是双活**。切到备库期间写入的数据，下次同步会被主库覆盖。配多个时按 `DATABASE_URL_2`、`_3`… 的顺序切，最后一个永远只做备份不接流量。
+**备库：** 只读冷备，**不是双活**。切到备库期间写入的数据，下次同步会被主库覆盖。配多个时按 `DATABASE_URL_2`、`_3`… 的顺序切，最后一个永远只做备份不接流量。⚠️ 同步是**整库覆盖**：如果主库被误指向空库或错库，下一次同步会把备库里最后的有效数据也冲掉——改连接串前先确认指向，怀疑指错时先停写再核对。
 
 ## 功能
 

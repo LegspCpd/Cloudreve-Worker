@@ -472,6 +472,13 @@ userRoutes.post('/reset', async (c) => {
     c.header('Retry-After', String(resetGate.retryAfter));
     return fail(c, new AppError(CodeRateLimited, `Too many requests, retry in ${resetGate.retryAfter}s`));
   }
+  // 邮箱维度限速（3/5min）：IP 桶在不可信来路下退化成全站共享桶、单人
+  // 可打满，挡不住针对**特定邮箱**的邮件轰炸 —— 邮箱桶才是主防线。
+  const mailGate = await hitRateLimit(c.env, { ...RATE_LIMITS.resetByEmail, id: body.email.toLowerCase() });
+  if (!mailGate.ok) {
+    c.header('Retry-After', String(mailGate.retryAfter));
+    return fail(c, new AppError(CodeRateLimited, `Too many reset emails for this address, retry in ${mailGate.retryAfter}s`));
+  }
   if (ctx.settings.forgetCaptcha) {
     const passed = await verifyCaptcha(ctx, body.ticket, body.captcha);
     if (!passed) {

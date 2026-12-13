@@ -368,6 +368,12 @@ export async function verifyNodeSignature(args: {
   /** 原始正文；分片上传与 GET/DELETE 传空 */
   body?: string | Uint8Array | null;
 }): Promise<SignatureCheck> {
+  // 空密钥 fail-closed：出站签名侧 nodeSecret() 明确拒绝空串，入站验签必须
+  // 同样拒绝 —— 否则管理员误建空密钥节点时，任何人都能用空串算出合法 HMAC
+  // （节点 ID 是小整数，极易枚举），等价于把从机 RPC 完全公开。
+  if (!(args.slaveKey ?? '').trim()) {
+    return { ok: false, reason: 'node has no slave key configured' };
+  }
   const method = args.method.toUpperCase();
   const url = new URL(args.url);
   const headers: Record<string, string> = {};

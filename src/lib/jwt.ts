@@ -26,6 +26,8 @@ export const AuthorizationHeader = 'Authorization';
 export const TokenHeaderPrefix = 'Bearer ';
 export const TokenHeaderPrefixCr = 'Bearer Cr ';
 export const RevokeTokenPrefix = 'jwt_revoke_';
+/** refresh token 已使用标记（轮换后旧 token 若再次出现 = 复用/被盗）。 */
+export const UsedRefreshPrefix = 'jwt_refresh_used_';
 
 export interface Claims {
   token_type: TokenType;
@@ -36,6 +38,8 @@ export interface Claims {
   state_hash?: string;
   /** 仅 refresh token */
   root_token_id?: string;
+  /** 仅 refresh token：本条 token 的唯一 id，轮换检测用（旧 token 无此字段） */
+  jti?: string;
   scopes?: string[];
   client_id?: string;
 }
@@ -157,6 +161,7 @@ export class JWTService {
       exp: refreshExp,
       state_hash: bytesToStandardBase64(args.stateHash),
       root_token_id: rootTokenId,
+      jti: crypto.randomUUID(),
       ...(args.clientId ? { client_id: args.clientId } : {}),
       ...(args.scopes?.length ? { scopes: args.scopes } : {}),
     });

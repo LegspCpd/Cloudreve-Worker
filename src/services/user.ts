@@ -36,7 +36,7 @@ import {
 } from '../lib/errors';
 import { checkPassword, digestPassword, sha256Hex } from '../lib/crypto';
 import { md5 } from '../lib/md5';
-import { hashUserState, RevokeTokenPrefix, type Claims } from '../lib/jwt';
+import { hashUserState, RevokeTokenPrefix, UsedRefreshPrefix, type Claims } from '../lib/jwt';
 import { randomString } from '../lib/crypto';
 import { generateTotpSecret, validateTotp } from '../lib/totp';
 import { MailService } from './mail';
@@ -515,16 +515,25 @@ export class UserService {
     logAudit(this.ctx, secret ? 'enable_2fa' : 'disable_2fa', user.id);
   }
 
-  /** 签发 token 对。 */
-  async issueToken(user: UserRow, rootTokenId?: string): Promise<LoginResult['token']> {
+  /**
+   * 签发 token 对。OAuth 客户端的 token 必须透传 scopes/clientId：
+   * `checkScope` 对无 scopes 的 claims 全量放行，刷新时丢掉这两个字段
+   * 等于把只读授权升级成完整权限。
+   */
+  async issueToken(
+    user: UserRow,
+    rootTokenId?: string,
+    oauth?: { scopes: string[]; clientId: string; refreshTTLSeconds?: number | null },
+  ): Promise<LoginResult['token']> {
     const subject = this.ctx.codec.encodeUserID(user.id);
     const stateHash = await hashUserState(user.email, user.password ?? '', this.ctx.settings.siteId);
     return this.ctx.jwt.issue({
       subject,
       stateHash,
       accessTTLSeconds: this.ctx.settings.accessTokenTTL,
-      refreshTTLSeconds: this.ctx.settings.refreshTokenTTL,
+      refreshTTLSeconds: oauth?.refreshTTLSeconds ?? this.ctx.settings.refreshTokenTTL,
       rootTokenId,
+      ...(oauth ? { scopes: oauth.scopes, clientId: oauth.clientId } : {}),
     });
   }
 
@@ -556,7 +565,52 @@ export class UserService {
     const revoked = await kvFor(this.ctx.env, 'session').get(`${RevokeTokenPrefix}${claims.root_token_id}`);
     if (revoked) throw new AppError(40020, 'Invalid refresh token');
 
-    return this.issueToken(user, claims.root_token_id);
+    // 轮换与复用检测：refresh token 一次性。旧 token（无 jti 的存量签发）
+    // 直接跳过，渐进迁移。复用一条已轮换的 refresh token 是**被盗**的标准
+    // 特征 —— 正常客户端只会在轮换瞬间同时持有新旧两条，旧的那条不会再发；
+    // 攻击者拿到的旧条在受害者刷新后仍可反复使用。检测到即吊销整个会话
+    // （root_token_id 进黑名单），新旧两条全部作废，逼攻击者重新登录。
+    if (claims.jti) {
+      const sessionKv = kvFor(this.ctx.env, 'session');
+      const reuse = await sessionKv.get(`${UsedRefreshPrefix}${claims.jti}`);
+      if (reuse) {
+        const nowSec = Math.floor(Date.now() / 1000);
+        await sessionKv.put(`${RevokeTokenPrefix}${claims.root_token_id}`, '1', {
+          expirationTtl: Math.max(60, (claims.exp ?? nowSec + 3600) - nowSec),
+        });
+        logAudit(this.ctx, 'refresh_token_reuse_detected', uid, {
+          root_token_id: claims.root_token_id,
+        });
+        throw new AppError(40020, 'Invalid refresh token');
+      }
+      await sessionKv.put(`${UsedRefreshPrefix}${claims.jti}`, '1', {
+        expirationTtl: Math.max(60, (claims.exp ?? Math.floor(Date.now() / 1000)) - Math.floor(Date.now() / 1000)),
+      });
+    }
+
+    // OAuth 客户端的 refresh token：grant 必须仍然有效（用户/管理员撤销后
+    // 不能再刷新），且新 token 带上库里的 scopes 与 client_id —— checkScope
+    // 对无 scopes 的 claims 全量放行，沿用原实现会在刷新时把只读授权放大
+    // 成完整权限。scopes 取库值，撤销/收窄都即时生效；grant 正常但 scopes
+    // 异常为空时回退旧 claims，两者都为空则 fail-closed 拒绝刷新。
+    let oauth: { scopes: string[]; clientId: string; refreshTTLSeconds?: number | null } | undefined;
+    if (claims.client_id) {
+      const { OAuthService } = await import('./oauth');
+      const grant = await new OAuthService(this.ctx, this.ctx.env).activeRefreshGrant(
+        claims.client_id,
+        uid,
+      );
+      if (!grant) throw new AppError(40020, 'Invalid refresh token');
+      const scopes = grant.scopes.length ? grant.scopes : (claims.scopes ?? []);
+      if (scopes.length === 0) throw new AppError(40020, 'Invalid refresh token');
+      oauth = {
+        scopes,
+        clientId: claims.client_id,
+        refreshTTLSeconds: grant.refreshTTLSeconds,
+      };
+    }
+
+    return this.issueToken(user, claims.root_token_id, oauth);
   }
 
   /** 注销：把 root token 加入吊销名单。 */
