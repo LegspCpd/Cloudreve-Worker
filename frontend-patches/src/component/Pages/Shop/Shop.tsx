@@ -139,7 +139,11 @@ const Shop = () => {
   const [trackingOrder, setTrackingOrder] = useState<OrderInfo | null>(null);
 
   const symbol = shop?.currency.symbol ?? "¥";
-  const priceLabel = (fen: number) => symbol + (fen / 100).toFixed(2);
+  // 货币可配置不同的最小单位比例（currency.unit，三位小数货币为 1000）。
+  // priceLabel 接收最小单位金额，按与后端订单相同的比例折回主币。
+  const unit = shop?.currency.unit && shop.currency.unit > 0 ? shop.currency.unit : 100;
+  const moneyDecimals = Math.max(0, Math.min(6, Math.round(Math.log10(unit))));
+  const priceLabel = (minor: number) => symbol + (minor / unit).toFixed(moneyDecimals);
 
   const loadShop = useCallback(() => {
     api<ShopInfo>("GET", "/payment/shop")
@@ -248,7 +252,7 @@ const Shop = () => {
                           <CardContent>
                             <Typography variant="subtitle2">{p.name}</Typography>
                             <Typography variant="h6" color="primary">
-                              {priceLabel(Math.round(p.price * 100))}
+                              {priceLabel(Math.round(p.price * unit))}
                             </Typography>
                             <Typography variant="body2" color="text.secondary">
                               {fmtBytes(p.size)} · {fmtDuration(p.duration)}
@@ -280,7 +284,7 @@ const Shop = () => {
                           <CardContent>
                             <Typography variant="subtitle2">{p.name}</Typography>
                             <Typography variant="h6" color="primary">
-                              {priceLabel(Math.round(p.price * 100))}
+                              {priceLabel(Math.round(p.price * unit))}
                             </Typography>
                             <Typography variant="body2" color="text.secondary">
                               {p.group_name || "用户组 " + p.group_id} · {fmtDuration(p.duration)}
@@ -312,7 +316,7 @@ const Shop = () => {
                           <CardContent>
                             <Typography variant="subtitle2">{p.name}</Typography>
                             <Typography variant="h6" color="primary">
-                              {priceLabel(Math.round(p.price * 100))}
+                              {priceLabel(Math.round(p.price * unit))}
                             </Typography>
                             <Typography variant="body2" color="text.secondary">
                               {p.credit} 积分

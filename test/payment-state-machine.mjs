@@ -173,6 +173,7 @@ const stubFiles = {
   async markFailed(_id, token){ return token === globalThis.__PAY_TOKEN; }
   async byId(){return globalThis.__PAY_ORDER;} async listUnfulfilled(){return [];} async listDueRetries(){return [];}
   async reclaimExpiredLeases(){return 0;} async resetForRetry(){return true;}
+  async cancelUnpaid(_no, reason){ globalThis.__PAY_CANCELED = reason; return 1; }
 }
 export class GiftCodeRepo {}`,
   'payment-wal-stub.mjs': `export const walStart = async()=>({}); export const walDone = async()=>{}; export const walFail = async()=>{};`,
@@ -251,11 +252,19 @@ setOrder({ ...goodOrder(), status: 'fulfilled', provider_trade_no: 'TRADE-9' });
 await svc.handleEpayCallback(base());
 check('T13b 同一 trade_no 重复通知仍幂等放行', globalThis.__PAY_CLAIMED === 0);
 
-// T14 非 TRADE_SUCCESS（退款/关闭）只留痕、不履行、不抛错
+// T14 非成功状态（退款/关闭）只留痕、不履行、不抛错
 setOrder(goodOrder());
 globalThis.__PAY_CLAIMED = 0;
+globalThis.__PAY_CANCELED = null;
 const refund = await svc.handleEpayCallback(base({ trade_status: 'TRADE_CLOSED' }));
 check('T14 退款/关闭通知不触发履行', refund === null && globalThis.__PAY_CLAIMED === 0);
+check('T14b 关闭通知取消未履行订单（避免钱退了还发货）', globalThis.__PAY_CANCELED === 'TRADE_CLOSED');
+
+// T14c TRADE_FINISHED 也是成功终态，必须正常发货（旧实现当成非成功直接忽略）
+setOrder(goodOrder());
+globalThis.__PAY_CLAIMED = 0;
+const finished = await svc.handleEpayCallback(base({ trade_status: 'TRADE_FINISHED' }));
+check('T14c TRADE_FINISHED 正常领取履行', finished !== null && globalThis.__PAY_CLAIMED === 1);
 
 // T15 账本命中（权益已发过）时不重复发放、也不报错
 setOrder(goodOrder());

@@ -28,7 +28,11 @@ const payDb = read('src/db/payment.ts');
 check('1 回调无 pid 回退', !paySvc.includes("cfg.providers.find((p) => p.type === 'epay')"));
 check('1 订单商户与回调一致', paySvc.includes('order.provider !== provider.id'));
 check('1 成功通知必需字段', ['trade_status', 'out_trade_no', 'money', 'trade_no'].every((f) => paySvc.includes(f)));
-check('1 金额严格格式', paySvc.includes('^\\d{1,10}(\\.\\d{1,2})?$'));
+// 金额正则改为随订单 unit 的小数位动态生成（unit=1000 需放行 3 位小数），
+// 仍是严格格式校验，不再写死两位小数。
+check('1 金额严格格式（随 unit 小数位）',
+  paySvc.includes('moneyDecimals(orderUnit)') && paySvc.includes('new RegExp(`^\\\\d{1,10}')
+  && !paySvc.includes('^\\d{1,10}(\\.\\d{1,2})?$'));
 check('1 状态机含 fulfilling / fulfillment_failed', paySvc.includes("'fulfilling'") && paySvc.includes("'fulfillment_failed'"));
 check('1 markFailed 只对已领取（fulfilling）生效', payDb.includes("status = 'fulfilling' AND fulfill_token"));
 check('1 幂等键领取履行权', payDb.includes('claimFulfillment'));

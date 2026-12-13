@@ -37,11 +37,13 @@ check('负数归零', yuanToMinor(-5, 100) === 0);
 // 三处必须都用 unit，不能有残留的硬编码 100
 check('下单用 cfg.currency.unit', /const unit = cfg\.currency\.unit;/.test(src));
 check('下单金额按 unit 换算', /yuanToMinor\(p\.price, unit\)/.test(src));
-check('回跳 money 按 unit 折回', /priceFen \/ unit/.test(src));
+check('回跳 money 按 unit 折回（不再写死两位小数）',
+  src.includes('money: minorToGatewayMoney(priceFen, unit)') && !src.includes('(priceFen / unit).toFixed(2)'));
 check('订单快照固化 currency_unit', (src.match(/currency_unit: unit/g) || []).length === 3,
   '快照写入次数 ' + (src.match(/currency_unit: unit/g) || []).length);
 check('回调按快照 unit 校验',
-  src.includes('const orderUnit = Number(') && src.includes('currency_unit ?? 100'));
+  src.includes('const orderUnitRaw = Number(') && src.includes('currency_unit ?? 100'));
+check('回调 money 正则随 unit 小数位', src.includes('moneyDecimals(orderUnit)'));
 
 // 关键：不能再有写死的 *100 / /100 金额换算残留
 const hardcoded = [];
@@ -49,7 +51,8 @@ const lines = src.split('\n');
 for (let i = 0; i < lines.length; i += 1) {
   const l = lines[i];
   if (/\/\*|^\s*\*|\/\//.test(l)) continue;
-  if (/\*\s*100\b|\/\s*100\b/.test(l) && !/unit|yuanToMinor|scale/.test(l)) {
+  // minorToGatewayMoney / moneyDecimals 内部按 log10(unit) 算小数位，属于合规换算
+  if (/\*\s*100\b|\/\s*100\b/.test(l) && !/unit|yuanToMinor|scale|log10|minorToGatewayMoney|moneyDecimals/.test(l)) {
     hardcoded.push((i + 1) + ': ' + l.trim());
   }
 }

@@ -249,6 +249,32 @@ export class OrderRepo {
     return rows.map(normalizeOrder);
   }
 
+  /**
+   * 网关明确关闭 / 退款时，取消尚未履行的订单，避免 cron 的 retryDue 把它
+   * 当作「已付未履行」重新发货（钱退了却把货送出去）。
+   *
+   * 只动 pending / paid / fulfillment_failed 且 fulfilled_at 为空的行：
+   *   - fulfilled 已发货，权益可能已被使用，不做自动回退；
+   *   - fulfilling 正在发货，交给履行流程的租约/令牌判定，不在这里抢占；
+   *   - 已 fulfillment_failed 但账本已 applied 的（权益已落地）同样不动 ——
+   *     它不在未履行队列的实发范围内，取消只影响状态展示。
+   * 返回实际取消的行数供审计留痕。
+   */
+  async cancelUnpaid(orderNo: string, reason: string): Promise<number> {
+    const rows = (await this.sql`
+      UPDATE orders
+         SET status = 'canceled',
+             error = ${'gateway closed: ' + String(reason ?? '').slice(0, 120)},
+             next_retry_at = NULL, fulfill_lease_until = NULL,
+             fulfill_token = NULL, updated_at = now()
+       WHERE order_no = ${orderNo} AND deleted_at IS NULL
+         AND fulfilled_at IS NULL
+         AND status IN ('pending', 'paid', 'fulfillment_failed')
+      RETURNING id
+    `) as { id: number }[];
+    return rows.length;
+  }
+
   // -------------------------------------------------------------------------
   // 权益发放（幂等）
   //
