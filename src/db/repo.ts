@@ -1920,9 +1920,10 @@ export class FileRepo {
       WHERE id = ANY(${ids}::int[])
     `;
   }
-  async updateParent(id: number, parentId: number | null): Promise<void> {
+  async updateParent(id: number, parentId: number | null, newName?: string): Promise<void> {
     await this.sql`
-      UPDATE files SET file_children = ${parentId}, updated_at = now() WHERE id = ${id}
+      UPDATE files SET file_children = ${parentId}, name = COALESCE(${newName ?? null}::text, name),
+        updated_at = now() WHERE id = ${id}
     `;
   }
 

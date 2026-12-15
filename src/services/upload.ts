@@ -299,7 +299,7 @@ export class UploadService {
     // 库了（不是等到最后一片上传完），所以不失效的话，页面上看不到刚建的文件，
     // 要等 8s TTL —— 正是 fs.ts 里那条注释要避免的情形。
     // 这里拿得到 parent.id 与 user.id，与 fs.create 的失效口径一致。
-    this.fs.invalidateDirList(user.id, parent.id);
+    await this.fs.invalidateDirList(user.id, parent.id);
 
     // 实体：占位，等上传完成后写入真实大小并清掉 upload_session_id
     const entity = await this.ctx.entities.create({
@@ -313,7 +313,7 @@ export class UploadService {
     }).catch(async (error) => {
       if (newFileCreated) {
         await this.ctx.files.deleteEmptyUpload(fileRow.id, user.id).catch(() => {});
-        this.fs.invalidateDirList(user.id, parent.id);
+        await this.fs.invalidateDirList(user.id, parent.id);
       }
       throw error;
     });
@@ -612,7 +612,7 @@ export class UploadService {
     await evictUserCache(session.uid).catch(() => {});
     // 按版本保留策略裁剪历史版本（原版 `dbfs/upload.go:305-351` 的 CapEntities）
     const target = await this.ctx.files.byId(session.fileId);
-    if (target) this.fs.invalidateDirList(session.uid, target.file_children);
+    if (target) await this.fs.invalidateDirList(session.uid, target.file_children);
     await this.capVersionEntities(session.fileId, session.uid, target?.name ?? null);
 
     logAudit(this.ctx, 'entity_uploaded', session.uid, {
@@ -870,7 +870,7 @@ export class UploadService {
       throw error;
     }
     await evictUserCache(actorId).catch(() => {});
-    this.fs.invalidateDirList(actorId, file.file_children);
+    await this.fs.invalidateDirList(actorId, file.file_children);
     // 新旧实体同在一张 file_entities 里，按版本保留策略裁剪（与上传提交同一条路径）
     await this.capVersionEntities(file.id, file.owner_id, file.name);
 
@@ -910,7 +910,7 @@ export class UploadService {
     if (session.newFileCreated) {
       await this.ctx.files.deleteEmptyUpload(session.fileId, session.uid);
     }
-    if (parentId != null) this.fs.invalidateDirList(session.uid, parentId);
+    if (parentId != null) await this.fs.invalidateDirList(session.uid, parentId);
     await this.deleteSessionRecord(session.id);
   }
 

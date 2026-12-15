@@ -5,7 +5,7 @@
 // 只删了以 ':-' 结尾的键，于是文件/文件夹分类视图在写完之后继续返回旧结果
 // 直到 TTL。页大小同理（用户可控）。
 //
-// 修法：每个目录一个纪元号，缓存键带上它。写操作只 +1，所有历史键立刻作废，
+// 修法：每个目录一个纪元号，缓存键带上它。写操作换新标识，所有历史键立刻作废，
 // 不需要知道它们长什么样。这个测试验证「任何组合都会失效」。
 //
 // 跑法：npm run test:dir-epoch
@@ -24,9 +24,9 @@ const check = (label, ok, detail) => { if (ok) { passed += 1; console.log('ok  '
 {
   check('不再有穷举 combos 的删除循环', !/const combos: string\[\] = \[\]/.test(code));
   check('不再有 for (const k of combos) 删除', !/for \(const k of combos\)/.test(code));
-  check('定义了 dirEpoch 表', /const dirEpoch = new Map<string, number>\(\)/.test(code));
+  check('不保留逐目录的进程级计数器', !/const dirEpoch = new Map/.test(code));
   check('有 dirEpochKey / dirEpochOf 辅助', /dirEpochKey\(/.test(code) && /dirEpochOf\(/.test(code));
-  check('invalidateDirList 递增纪元', /invalidateDirList[\s\S]{0,900}dirEpoch\.set\(key, next\)/.test(code));
+  check('invalidateDirList 等待新纪元写入', /await coloCachePutJson\(key, crypto\.randomUUID\(\), 60\)/.test(code));
 }
 
 // --- 2. 缓存键必须带纪元 ---
@@ -51,8 +51,7 @@ const check = (label, ok, detail) => { if (ok) { passed += 1; console.log('ok  '
     (ofBody.match(/return local;/g) || []).length + ' `return local` found');
   check('不再有 local !== undefined 即返回的短路',
     !/const local = dirEpoch\.get\(key\);\s*\n\s*if \(local !== undefined\) return local;/.test(code));
-  check('取本地与 colo 的较大值（本地递增不回退）',
-    /Math\.max\(local, remoteValue\)/.test(code));
+  check('不同 isolate 共享同一纪元键', ofBody.includes('this.dirEpochKey(ownerId, dirId)'));
 }
 
 // --- 3. 行为模拟：任意组合在纪元递增后都 miss ---

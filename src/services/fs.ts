@@ -103,18 +103,6 @@ import { CATEGORY_QUERIES, parseSearchFilters, type SearchFilters } from '../lib
 import { stageMark } from '../lib/timings';
 import { coloCacheDelete, coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
 
-/**
- * 目录列表的纪元表（进程内）。值每次写操作 +1，缓存的键里带着它。
- *
- * 为什么用纪元而不是删键：删键必须知道键长什么样，而列表的键由
- * 「页 × 页大小 × 排序字段 × 方向 × typeFilter」组合而成，永远枚举不完。
- * 纪元只关心「这个目录被改过」，不关心缓存里存了多少种视图。
- *
- * 进程内 Map 只是**本 isolate 的加速层**；真值在 colo 里，每次 dirEpochOf 都会读
- * （1~3ms，colo 内内存级）。这样别的 isolate 递增纪元后，本 isolate 立刻能看到，
- * 而不是等缓存 TTL 自然过期。
- */
-const dirEpoch = new Map<string, number>();
 import { normalizeFile } from '../db/repo';
 
 /**
@@ -929,55 +917,21 @@ export class FileSystemService {
    * 的副本靠 TTL 自然过期。对「列表」这种 8s 容忍度的数据是可接受的。
    */
   /** 公开：上传路径（UploadService）在 createSession 里建好文件行后也要失效。 */
-  invalidateDirList(ownerId: number | null, dirId: number | null): void {
-    // ⚠️ 用**纪元号**而不是枚举键。
-    //
-    // 原来按「页 × 页大小 × 排序字段 × 方向 × typeFilter」穷举删除，但组合永远
-    // 不可能是完备的：`typeFilter` 有 0/1/null 三种、页大小是用户可控的、排序
-    // 字段也能扩展。漏掉的那一格就会在写完之后继续返回旧列表，直到 TTL。
-    //
-    // 改成：每个目录一个单调递增的版本号，缓存键把它带上。写操作只递增版本号，
-    // 所有历史键（任何分页/排序/过滤组合）立刻不再被查找 —— 不需要知道它们长
-    // 什么样。旧键靠物理 TTL 自然回收，不占额外删除成本。
+  async invalidateDirList(ownerId: number | null, dirId: number | null): Promise<void> {
+    // Different isolates can both start at zero. A fresh token avoids reusing
+    // another writer's cache keys, without a read/modify/write race or a
+    // process-wide map of every directory ever touched.
     const key = this.dirEpochKey(ownerId, dirId);
-    const next = (dirEpoch.get(key) ?? 0) + 1;
-    dirEpoch.set(key, next);
-    // 写进 colo 让同节点内其它 isolate 也能看到（Cache API 跨 isolate 共享）。
-    // 失败无所谓：本 isolate 的 dirEpoch 已经递增，最坏情况是别的 isolate
-    // 继续命中旧键直到 TTL —— 与之前的行为相同，不会更差。
-    void coloCachePutJson(key, next, 60);
+    await coloCachePutJson(key, crypto.randomUUID(), 60);
   }
 
-  /** 目录列表缓存的纪元键（与数据键分开，避免前缀冲突）。 */
   private dirEpochKey(ownerId: number | null, dirId: number | null): string {
     return `direpoch:${ownerId ?? '-'}:${dirId ?? '-'}`;
   }
 
-  /**
-   * 读当前纪元。
-   *
-   * ⚠️ **每次都读 colo**，不能「本地有值就直接返回」。
-   *
-   * 之前那样写有个真实缺陷（reviewer 指出）：纪元是 per-directory 的，写操作发生在
-   * 某个 isolate 里。如果本 isolate 缓存了纪元 N，而另一个 isolate 把该目录改成
-   * N+1，本 isolate 仍会返回 N —— 于是它继续命中纪元 N 下的旧数据键，直到 8s TTL。
-   * 也就是说 colo 里的那份只有「冷 isolate」会读到，注释里「让同节点其它 isolate
-   * 也能感知」的说法对热 isolate 并不成立。
-   *
-   * 现在：先读 colo（1~3ms，colo 内内存级），和本地取较大值。写入路径的本地
-   * 递增不会因为 colo 里还是旧值而回退（取 max），跨 isolate 的递增也能立刻被
-   * 看到。读失败就当 0 —— 最坏退化成「只能看到本地递增」，不比之前更差。
-   */
-  private async dirEpochOf(ownerId: number | null, dirId: number | null): Promise<number> {
-    const key = this.dirEpochKey(ownerId, dirId);
-    const local = dirEpoch.get(key) ?? 0;
-    const remote = await coloCacheGetJson<number>(key, 60);
-    const remoteValue =
-      typeof remote === 'number' && Number.isFinite(remote) ? remote : 0;
-    // 取较大值：本 isolate 刚递增过而 colo 还没写回时，不能因为读到旧值就回退。
-    const value = Math.max(local, remoteValue);
-    if (value !== local) dirEpoch.set(key, value);
-    return value;
+  private async dirEpochOf(ownerId: number | null, dirId: number | null): Promise<string> {
+    const epoch = await coloCacheGetJson<string | number>(this.dirEpochKey(ownerId, dirId), 60);
+    return String(epoch ?? 0);
   }
   private async cachedList(
     ownerId: number | null,
@@ -1495,7 +1449,7 @@ export class FileSystemService {
       kind: file.type === FileType.Folder ? 'folder' : 'file',
     });
     // 新建后立刻让父目录列表失效 —— 用户上传完马上刷新必须看得见
-    this.invalidateDirList(ownerId, parent.id);
+    await this.invalidateDirList(ownerId, parent.id);
     return this.buildFileResponse(file, { owned: true });
   }
 
@@ -1584,7 +1538,7 @@ export class FileSystemService {
     notifyFsEvent(this.ctx, updated ?? file, 'rename', file.name, updated?.name ?? newName);
     logAudit(this.ctx, 'file_rename', userId, { from: file.name, to: updated?.name ?? newName });
     // 改名/移动位置都会改变父目录列表内容
-    this.invalidateDirList(userId, file.file_children);
+    await this.invalidateDirList(userId, file.file_children);
     return this.buildFileResponse(updated!, { owned: true });
   }
 
@@ -1671,6 +1625,7 @@ export class FileSystemService {
         const conflict = await this.ctx.files.childByName(dstFolder!.id, finalName);
         if (conflict) throw Err.objectExist();
         await this.copyRecursive(src, dstFolder!.id, user.id, finalName);
+        await this.invalidateDirList(user.id, dstFolder!.id);
         logAudit(this.ctx, 'copy_from', user.id, { name: src.name });
         logAudit(this.ctx, 'copy_to', user.id, { name: finalName, dst: dstFolder!.name });
       } else if (dstFs === FileSystemType.Trash) {
@@ -1683,22 +1638,24 @@ export class FileSystemService {
         }
         const conflict = await this.ctx.files.childByName(dstFolder!.id, finalName);
         if (conflict) throw Err.objectExist();
-        await this.ctx.files.updateParent(src.id, dstFolder!.id);
-        // 改名要单独走一次（`updateParent` 只换父目录）；跨目录 MOVE 同时改名
-        // 在 WebDAV 里很常见（Destination 最后一段不同）。
-        if (finalName !== src.name) await this.ctx.files.rename(src.id, finalName);
+        await this.ctx.files.updateParent(src.id, dstFolder!.id, finalName);
         logAudit(this.ctx, 'move_to', user.id, { name: finalName, dst: dstFolder!.name });
-        // 目标目录列表要立刻反映这次移动/复制
-        this.invalidateDirList(user.id, dstFolder?.id ?? null);
+        await Promise.all([
+          this.invalidateDirList(src.owner_id, src.file_children),
+          this.invalidateDirList(src.owner_id, dstFolder!.id),
+        ]);
       }
     }
   }
 
   /** 目标是否是源的后代。 */
   private async isDescendant(candidateId: number, ancestorId: number): Promise<boolean> {
+    if (candidateId === ancestorId) return true;
     let current: FileRow | null = await this.ctx.files.byId(candidateId);
-    let guard = 0;
-    while (current && current.file_children !== null && guard++ < 256) {
+    const visited = new Set<number>();
+    while (current && current.file_children !== null) {
+      if (visited.has(current.id) || visited.size >= 256) throw Err.param('Invalid directory ancestry');
+      visited.add(current.id);
       if (current.file_children === ancestorId) return true;
       current = await this.ctx.files.byId(current.file_children);
     }
@@ -2030,8 +1987,6 @@ export class FileSystemService {
         const userId = shareOwnerId ?? this.ctx.requireUser().id;
         if (this.isRootFolder(file)) throw new AppError(CodeRootProtected, 'Cannot delete root folder');
         this.assertOwner(file, userId);
-        // 删除会改变父目录列表：逐个失效（同一批里同目录的重复调用是廉价的本地 Cache API 操作）
-        this.invalidateDirList(userId, file.file_children);
 
         if (shareOwnerId != null) {
           // 分享入口：已进回收站的、或显式要求彻底删除的，一律拒绝
@@ -2098,6 +2053,7 @@ export class FileSystemService {
     await this.ctx.metadata.upsert(file.id, MetadataRestoreUri, restoreUri, true);
 
     await this.ctx.files.moveToTrash([file.id]);
+    await this.invalidateDirList(file.owner_id, file.file_children);
 
     // 进回收站的文件不该再被搜到：从全文索引剔除，恢复时重建。
     // 索引服务异常（如 Meilisearch 抖动）绝不应阻断回收站逻辑，吞掉即可。
@@ -2221,6 +2177,7 @@ export class FileSystemService {
 
   private async purge(file: FileRow): Promise<void> {
     await this.purgeMany([file.id]);
+    await this.invalidateDirList(file.owner_id, file.file_children);
   }
 
   /**
@@ -2309,7 +2266,7 @@ export class FileSystemService {
     if (!await this.ctx.files.selectVersion(file.id, versionId)) {
       throw new AppError(CodeEntityNotExist, 'Entity not exist');
     }
-    this.invalidateDirList(file.owner_id, file.file_children);
+    await this.invalidateDirList(file.owner_id, file.file_children);
   }
 
   /**
@@ -2389,8 +2346,8 @@ export class FileSystemService {
         // 兜底：兼容早期版本 / 异常遗留的脏数据 —— 没有 restore_uri 也能还原
         // （落到根目录），避免用户被 403 永远卡在回收站里。正常路径不会走到这里。
         const root = await this.ctx.files.ensureRoot(user.id);
-        await this.ctx.files.rename(file.id, file.name);
         await this.ctx.files.updateParent(file.id, root.id);
+        await this.invalidateDirList(user.id, root.id);
         await this.ctx.metadata.remove(file.id, MetadataRestoreUri).catch(() => undefined);
         await this.ctx.metadata.remove(file.id, MetadataExpectedCollectTime).catch(() => undefined);
         const restored = await this.ctx.files.byId(file.id);
@@ -2412,8 +2369,8 @@ export class FileSystemService {
       const conflict = await this.ctx.files.childByName(dstDir.id, originalName);
       if (conflict && conflict.id !== file.id) throw Err.objectExist();
 
-      await this.ctx.files.rename(file.id, originalName);
-      await this.ctx.files.updateParent(file.id, dstDir.id);
+      await this.ctx.files.updateParent(file.id, dstDir.id, originalName);
+      await this.invalidateDirList(user.id, dstDir.id);
       await this.ctx.metadata.remove(file.id, MetadataRestoreUri);
       await this.ctx.metadata.remove(file.id, MetadataExpectedCollectTime);
 
