@@ -99,7 +99,6 @@ import {
   MetadataSharedRedirect,
   MetadataUploadSessionID,
 } from '../lib/sysmeta';
-import { getShareEpoch } from '../lib/edgeCacheAuth';
 import { isShareInvalid, shareAclAllows, type ShareAcl } from './share-rules';
 import { publish } from './events';
 import { RATE_LIMITS, hitRateLimit } from '../lib/rateLimit';
@@ -444,7 +443,7 @@ export class FileSystemService {
 
     // 分享 / 文件 / 属主 / 属主组一次 JOIN 取齐：原来是 4 条串行查询，
     // 在「边缘在港、库在新加坡」的部署下每次分享访问白付 3 次往返。
-    const bundle = await this.ctx.shares.infoBundle(shareId, await getShareEpoch(this.ctx.env));
+    const bundle = await this.ctx.shares.infoBundle(shareId);
     if (!bundle) throw Err.shareNotFound();
     const { share, file: root, owner, ownerGroup } = bundle;
     // 上游 PR #3524：属主当前所属组失去 Share 权限位时分享失效
@@ -1742,6 +1741,7 @@ export class FileSystemService {
     destName?: string,
   ): Promise<FileRow> {
     const policy = await this.ctx.resolvePolicy(src.storage_policy_files);
+    const props = { ...src.props };
     const created = await this.ctx.files.create({
       type: src.type,
       name: destName ?? src.name,
@@ -1750,7 +1750,7 @@ export class FileSystemService {
       size: src.size,
       policyId: policy.id,
       primaryEntity: null,
-      props: src.props ?? {},
+      props,
       // 复制复用同一批实体（enc_meta 跟着实体走），加密标志也要一起继承，
       // 否则副本会被当成未加密文件，下载时可能直接给存储直链（拿到密文）。
       encrypted: src.encrypted,
@@ -2146,19 +2146,12 @@ export class FileSystemService {
   private async purgeBatch(ids: number[]): Promise<void> {
     if (ids.length === 0) return;
 
-    const entities = await this.ctx.entities.listByFiles(ids);
-    // 容量退款按**每条 文件↔实体 关联**上记录的付款人退（S4）：共享实体
-    // 被多份文件引用时，各自删除时各自退自己的预占，不再只在实体引用归零时
-    // 按 entity.created_by 退一份（转存方永远退不回来、原件属主可能多退）。
-    const linkQuotas = await this.ctx.entities.linkQuotasByFiles(ids);
-    const refundByUser = new Map<number, number>();
-    for (const q of linkQuotas) {
-      if (q.ownerId != null && q.amount > 0) {
-        refundByUser.set(q.ownerId, (refundByUser.get(q.ownerId) ?? 0) + q.amount);
-      }
-    }
+    // Finish dependent cleanup before touching any shared reference counts.
     await this.ctx.metadata.removeAllForFiles(ids);
-    const garbage = await this.ctx.entities.release(entities.map((e) => e.id));
+    await this.ctx.directLinks.deleteByFileIds(ids);
+    await this.ctx.shares.softDeleteByFileIds(ids);
+    const { garbage, refunded } = await this.ctx.entities.purgeFiles(ids);
+    await Promise.all(refunded.map(uid => evictUserCache(uid).catch(() => {})));
 
     if (garbage.length > 0) {
       // 按策略分组取一次策略行（byIds 走 L1、批量 SQL），再按策略批量删对象。
@@ -2186,16 +2179,6 @@ export class FileSystemService {
       }
       await this.ctx.entities.hardDelete(garbage.map((e) => e.id));
     }
-    for (const [uid, delta] of refundByUser) {
-      await this.ctx.users.addStorage(uid, -delta);
-    }
-
-    // 先删直链（外键约束：direct_links.file_id → files.id）
-    await this.ctx.directLinks.deleteByFileIds(ids);
-    // 软删这些文件关联的分享（shares.file_shares → files.id 是 ON DELETE SET NULL：
-    // 不删会留下 file_shares=NULL 的孤儿分享，用户点开即 500）
-    await this.ctx.shares.softDeleteByFileIds(ids);
-    await this.ctx.files.deleteMany(ids);
 
     // 彻底删除的文件从全文索引剔除
     await new SearchService(this.ctx).deleteByFileIds(ids);
