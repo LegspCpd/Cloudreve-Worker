@@ -4,11 +4,11 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
-import { mkdirSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const dir = path.join(ROOT, '.tmpbuild');
-mkdirSync(dir, { recursive: true });
+mkdirSync(path.join(ROOT, '.tmpbuild'), { recursive: true });
+const dir = mkdtempSync(path.join(ROOT, '.tmpbuild', 'tar-pax-'));
 const out = path.join(dir, 'tar-pax.mjs');
 await build({
   entryPoints: [path.join(ROOT, 'src/lib/tar.ts')],

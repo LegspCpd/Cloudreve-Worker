@@ -6,11 +6,11 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const dir = path.join(ROOT, '.tmpbuild');
-mkdirSync(dir, { recursive: true });
+mkdirSync(path.join(ROOT, '.tmpbuild'), { recursive: true });
+const dir = mkdtempSync(path.join(ROOT, '.tmpbuild', 'repo-pagination-'));
 const stubDir = path.join(dir, 'stubs');
 mkdirSync(stubDir, { recursive: true });
 // 驱动在 import 期就会建连接池，Node 下会挂住顶层 await；打桩只为跑纯逻辑。
