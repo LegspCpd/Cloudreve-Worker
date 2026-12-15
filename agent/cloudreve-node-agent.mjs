@@ -643,6 +643,22 @@ async function withTaskUpload(st, size, mimeType, write) {
   }
 }
 
+// ETags are opaque values in XML text, never markup. Keep quotes intact.
+const xmlTextEntities = { '&': '&amp;', '<': '&lt;', '>': '&gt;' };
+function partETag(value) {
+  return value.replace(/[&<>]/g, ch => xmlTextEntities[ch]);
+}
+
+// Some providers send whitespace while assembling the object, then an XML
+// error with HTTP 200. Require the result itself to be the complete envelope.
+function hasCompletedMerge(xml) {
+  const body = xml.trim().replace(/^<\?xml\s[^?]*\?>\s*/, '');
+  const root = /^<((?:[\w.-]+:)?CompleteMultipartUploadResult)(?:\s[^<>]*?)?(\/?)>/.exec(body);
+  if (!root) return false;
+  if (root[2]) return root[0].length === body.length;
+  return body.endsWith('</' + root[1] + '>');
+}
+
 async function publishTaskFile(st, session, file, size) {
   const props = session.Props;
   const sessionId = props.UploadSessionID;
@@ -690,7 +706,7 @@ async function publishTaskFile(st, session, file, size) {
     if (!drive) {
       const tag = response.headers.get('etag');
       if (!tag) throw new Error(`missing ETag for part ${i + 1}`);
-      const escaped = tag.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+      const escaped = partETag(tag);
       parts.push(`<Part><PartNumber>${i + 1}</PartNumber><ETag>${escaped}</ETag></Part>`);
     }
   }
@@ -701,7 +717,7 @@ async function publishTaskFile(st, session, file, size) {
     });
     // CompleteMultipartUpload can report a storage error inside an HTTP 200.
     const xml = await merge.text();
-    if (!merge.ok || !/<(?:[\w.-]+:)?CompleteMultipartUploadResult[\s/>]/.test(xml)) {
+    if (!merge.ok || !hasCompletedMerge(xml)) {
       throw new Error(`storage merge failed: HTTP ${merge.status}`);
     }
   }
