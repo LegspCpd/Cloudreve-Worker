@@ -80,7 +80,7 @@ export async function dispatchRemoteDownload(
     preferredNodeId?: number;
   },
 ): Promise<DispatchResult | null> {
-  const node = await pickNode(env, NodeCapability.RemoteDownload, args.preferredNodeId ?? 0, args.allowedNodeIds);
+  const node = await pickNode(env, NodeCapability.RemoteDownload, args.userId, args.preferredNodeId ?? 0, args.allowedNodeIds);
   if (!node) return null;
 
   const meta = await siteMeta(env);
@@ -123,7 +123,7 @@ export async function dispatchTranscode(
     preferredNodeId?: number;
   },
 ): Promise<DispatchResult | null> {
-  const node = await pickNode(env, NodeCapability.Transcode, args.preferredNodeId ?? 0, args.allowedNodeIds);
+  const node = await pickNode(env, NodeCapability.Transcode, args.userId, args.preferredNodeId ?? 0, args.allowedNodeIds);
   if (!node) return null;
 
   const meta = await siteMeta(env);
@@ -172,6 +172,7 @@ export async function dispatchArchiveTask(
   const node = await pickNode(
     env,
     args.kind === 'create' ? NodeCapability.CreateArchive : NodeCapability.ExtractArchive,
+    args.userId,
   );
   if (!node) return null;
 
