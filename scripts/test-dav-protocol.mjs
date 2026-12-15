@@ -377,6 +377,28 @@ try {
     });
     eq('Overwrite 非法值 → 400', r.status, 400);
   }
+  {
+    const url = 'https://dav.test/dav/renamed.txt';
+    const same = await req(app, 'MOVE', '/dav/renamed.txt', { headers: { Destination: url } });
+    eq('MOVE to itself leaves the source alone', same.status, 403);
+    const sameCopy = await req(app, 'COPY', '/dav/renamed.txt', { headers: { Destination: url } });
+    eq('COPY to itself leaves the source alone', sameCopy.status, 403);
+    const write = await req(app, 'PUT', '/dav/replacement.txt',
+      { body: 'replacement', headers: { 'Content-Length': '11' } });
+    check('prepare a different source', write.status === 201 || write.status === 204);
+    const keep = await req(app, 'MOVE', '/dav/replacement.txt',
+      { headers: { Destination: url, Overwrite: 'F' } });
+    eq('Overwrite F does not disturb either file', keep.status, 412);
+    eq('target still contains the old bytes', Buffer.from(contentOf('/renamed.txt') ?? []).toString(), 'hello');
+    const move = await req(app, 'MOVE', '/dav/replacement.txt', { headers: { Destination: url } });
+    eq('same-directory MOVE with overwrite', move.status, 204);
+    eq('MOVE publishes the new bytes', Buffer.from(contentOf('/renamed.txt') ?? []).toString(), 'replacement');
+    check('MOVE retired only the old source path', contentOf('/replacement.txt') === null);
+    const copy = await req(app, 'COPY', '/dav/readme.txt', { headers: { Destination: url } });
+    eq('COPY with overwrite', copy.status, 204);
+    eq('COPY publishes the new bytes', Buffer.from(contentOf('/renamed.txt') ?? []).toString(), 'hello');
+    eq('COPY preserves the source', Buffer.from(contentOf('/readme.txt') ?? []).toString(), 'hello');
+  }
 
   // -------------------------------------------------------------------------
   console.log('\n[7] LOCK / UNLOCK / 423');

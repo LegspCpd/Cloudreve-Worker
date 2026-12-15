@@ -1898,6 +1898,52 @@ export class FileRepo {
       WHERE id = ANY(${ids}::int[])
     `;
   }
+  /** WebDAV file overwrite. Vacate the unique name and publish the replacement
+   * in the same statement. A stale source or destination must leave both intact. */
+  async replaceFile(src: FileRow, dst: FileRow, copy: boolean): Promise<FileRow | null> {
+    if (src.id === dst.id || src.owner_id !== dst.owner_id) return null;
+    const rows = await this.sql`
+      WITH locked AS (
+        SELECT * FROM files WHERE owner_id = ${src.owner_id} AND type = 0 AND (
+          (id = ${src.id} AND name = ${src.name} AND file_children = ${src.file_children}
+            AND primary_entity IS NOT DISTINCT FROM ${src.primary_entity}::int)
+          OR (id = ${dst.id} AND name = ${dst.name} AND file_children = ${dst.file_children}
+            AND primary_entity IS NOT DISTINCT FROM ${dst.primary_entity}::int)
+        ) ORDER BY id FOR UPDATE
+      ), displaced AS (
+        UPDATE files SET name = ${uuidv4()}, file_children = NULL, updated_at = now()
+        WHERE id = ${dst.id} AND (SELECT count(*) FROM locked) = 2
+          AND (${src.primary_entity == null}::boolean OR EXISTS (
+            SELECT 1 FROM file_entities fe JOIN entities e ON e.id = fe.entity_id
+            WHERE fe.file_id = ${src.id} AND e.id = ${src.primary_entity} AND e.deleted_at IS NULL
+              AND e.upload_session_id IS NULL AND e.reference_count > 0
+          ))
+        RETURNING id
+      ), moved AS (
+        UPDATE files SET name = ${dst.name}, file_children = ${dst.file_children}, updated_at = now()
+        WHERE id = ${src.id} AND NOT ${copy}::boolean AND EXISTS (SELECT 1 FROM displaced)
+        RETURNING *
+      ), copied AS (
+        INSERT INTO files (type, name, owner_id, file_children, size, storage_policy_files,
+                           primary_entity, props, encrypted)
+        SELECT 0, ${dst.name}, owner_id, ${dst.file_children}, size, storage_policy_files,
+               primary_entity, props - 'share_charge_entity', encrypted
+        FROM locked WHERE id = ${src.id} AND ${copy}::boolean AND EXISTS (SELECT 1 FROM displaced)
+        RETURNING *
+      ), retained AS (
+        UPDATE entities e SET reference_count = e.reference_count + 1, updated_at = now()
+        FROM file_entities fe WHERE fe.file_id = ${src.id} AND e.id = fe.entity_id
+          AND e.deleted_at IS NULL AND e.upload_session_id IS NULL AND EXISTS (SELECT 1 FROM copied)
+        RETURNING e.id
+      ), linked AS (
+        INSERT INTO file_entities (file_id, entity_id)
+        SELECT c.id, r.id FROM copied c CROSS JOIN retained r
+      )
+      SELECT * FROM moved UNION ALL SELECT * FROM copied
+    ` as Record<string, unknown>[];
+    return rows[0] ? normalizeFile(rows[0]) : null;
+  }
+
   async updateParent(id: number, parentId: number | null, newName?: string): Promise<void> {
     await this.sql`
       UPDATE files SET file_children = ${parentId}, name = COALESCE(${newName ?? null}::text, name),
