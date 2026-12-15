@@ -43,7 +43,7 @@ check('任务 state 携带 src_url/dst/preset/user_id/master_site_url',
 check('createTranscode 校验扩展名与画质档',
   workflow.includes('TRANSCODE_SOURCE_EXTS') &&
   workflow.includes('TRANSCODE_PRESETS') &&
-  workflow.includes("const preset = args.preset && args.preset in WorkflowService.TRANSCODE_PRESETS"));
+  workflow.includes("Object.hasOwn(WorkflowService.TRANSCODE_PRESETS, args.preset)"));
 check('源直链走 DownloadService 且 TTL 24h（任务可能跑很久）',
   workflow.includes('ttlSeconds: 24 * 3600'));
 check('产物落点固定同目录 <名>_<档位>.mp4（不给调用方自由 dst，收掉越权面）',
