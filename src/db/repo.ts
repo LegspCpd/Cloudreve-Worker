@@ -2279,6 +2279,69 @@ export class EntityRepo {
     return committed.length ? 'duplicate' : 'stale';
   }
 
+  /**
+   * Publish an already verified storage write. Recheck both the version and
+   * the object read before streaming. The locked reference count decides
+   * whether to move the entity or split off an independent physical copy.
+   */
+  async commitTransfer(file: FileRow, source: EntityRow, dest: {
+    policyId: number; path: string; encMeta: string | null; maxStorage: number | null;
+  }): Promise<'moved' | 'split' | 'stale' | 'quota'> {
+    const limit = dest.maxStorage && dest.maxStorage > 0 ? dest.maxStorage : null;
+    const rows = await this.sql`
+      WITH target AS (
+        SELECT id FROM files WHERE id = ${file.id} AND owner_id = ${file.owner_id}
+          AND primary_entity = ${source.id} AND type = 0 FOR UPDATE
+      ), original AS (
+        SELECT e.* FROM entities e JOIN file_entities fe ON fe.entity_id = e.id
+        JOIN target t ON t.id = fe.file_id
+        WHERE e.id = ${source.id} AND e.source = ${source.source}
+          AND e.storage_policy_entities = ${source.storage_policy_entities}
+          AND e.enc_meta IS NOT DISTINCT FROM ${source.enc_meta ?? null}::text
+          AND e.deleted_at IS NULL AND e.upload_session_id IS NULL AND e.reference_count > 0
+        FOR UPDATE OF e, fe
+      ), moved AS (
+        UPDATE entities e SET source = ${dest.path}, storage_policy_entities = ${dest.policyId},
+          enc_meta = ${dest.encMeta}, updated_at = now()
+        FROM original o WHERE e.id = o.id AND o.reference_count = 1
+        RETURNING e.id
+      ), charged AS (
+        -- Saving another user's share already charged the recipient. A local
+        -- copy, in contrast, was free until it acquired its own object.
+        UPDATE users u SET storage = u.storage + o.size, updated_at = now()
+        FROM original o WHERE o.reference_count > 1 AND o.created_by = u.id
+          AND u.id = ${file.owner_id} AND u.deleted_at IS NULL
+          AND (${limit}::bigint IS NULL OR u.storage <= ${limit}::bigint - o.size)
+        RETURNING u.id
+      ), split AS (
+        INSERT INTO entities (type, source, size, reference_count, storage_policy_entities,
+                              created_by, enc_meta, recycle_options)
+        SELECT type, ${dest.path}, size, 1, ${dest.policyId}, ${file.owner_id}, ${dest.encMeta}, '{}'::jsonb
+        FROM original WHERE reference_count > 1
+          AND (created_by IS DISTINCT FROM ${file.owner_id}::int OR EXISTS (SELECT 1 FROM charged))
+        RETURNING id
+      ), relinked AS (
+        UPDATE file_entities SET entity_id = split.id FROM split
+        WHERE file_id = ${file.id} AND entity_id = ${source.id}
+        RETURNING entity_id
+      ), released AS (
+        UPDATE entities SET reference_count = reference_count - 1, updated_at = now()
+        WHERE id = ${source.id} AND EXISTS (SELECT 1 FROM relinked)
+        RETURNING id
+      ), published AS (
+        UPDATE files SET primary_entity = p.id, storage_policy_files = ${dest.policyId},
+          encrypted = ${dest.encMeta !== null}, updated_at = now()
+        FROM (SELECT id FROM moved UNION ALL SELECT entity_id FROM relinked) p
+        WHERE files.id = ${file.id} RETURNING files.id
+      )
+      SELECT CASE WHEN EXISTS (SELECT 1 FROM moved) THEN 'moved'
+        WHEN EXISTS (SELECT 1 FROM released) THEN 'split'
+        WHEN EXISTS (SELECT 1 FROM original) THEN 'quota'
+        ELSE 'stale' END AS result
+    ` as { result: 'moved' | 'split' | 'stale' | 'quota' }[];
+    return rows[0]!.result;
+  }
+
   /** Only an unclaimed session can authorize physical cleanup. */
   async discardPending(id: number, sessionId: string): Promise<boolean> {
     const rows = (await this.sql`
