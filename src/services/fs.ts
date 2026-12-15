@@ -11,6 +11,7 @@
 import type { AppContext } from './context';
 import { logAudit } from './audit';
 import { SearchService } from './search';
+import { evictUserCache } from './userCache';
 import { FileSystemType, SearchQueryKeys, URI, validateName } from './uri';
 import type { EntityRow, ExplorerView, FileRow, MetadataRow, StoragePolicyRow } from '../db/types';
 import { BooleanSet, EntityType, FileType, GroupPermission, PolicyType } from '../lib/boolset';
@@ -76,6 +77,7 @@ import {
   CodeEncryptError,
   CodeGroupNotAllowed,
   CodeIllegalObjectName,
+  CodeMetaMismatch,
   CodeIncorrectPassword,
   CodeRateLimited,
   CodeNoPermissionErr,
@@ -1789,56 +1791,27 @@ export class FileSystemService {
       return;
     }
 
-    const entity = await this.ctx.entities.byId(entityId);
-    if (!entity) {
+    const workingEntity = await this.ctx.entities.byId(entityId);
+    if (!workingEntity) throw new AppError(CodeEntityNotExist, 'Source entity is unavailable');
+    // A policy binding changes the default for future writes, not the bucket
+    // containing the current version.
+    const oldPolicy = await this.ctx.policies.byId(workingEntity.storage_policy_entities);
+    if (!oldPolicy) throw new AppError(CodePolicyNotAllowed, 'Source storage policy is unavailable');
+    if (oldPolicy.id === newPolicy.id) {
       await this.ctx.files.updateStoragePolicy(file.id, newPolicy.id);
+      await this.invalidateDirList(file.owner_id, file.file_children);
       return;
     }
-
-    const oldPolicy = await this.ctx.policies.byId(file.storage_policy_files ?? newPolicy.id);
-    if (!oldPolicy || oldPolicy.id === newPolicy.id) {
-      // 源策略未知或与目标相同：只改归属，不搬对象
-      await this.ctx.files.updateStoragePolicy(file.id, newPolicy.id);
-      return;
-    }
-
+    const owner = file.owner_id === uid ? null : await this.ctx.users.byIdWithGroup(file.owner_id);
+    if (file.owner_id !== uid && !owner) throw Err.noPermission();
+    const maxStorage = owner ? this.ctx.maxStorageFor(owner) : this.ctx.maxStorage;
     const oldDriver = this.ctx.driverFor(oldPolicy);
     const newDriver = this.ctx.driverFor(newPolicy);
-
-    // ⚠️ 实体可能被**多个文件共享**（复制/转存只加 file_entities 引用，不复制
-    // 物理对象）。原地搬移会出事：updateSource 改的是共享实体的 source，而
-    // storage_policy_files 只改了当前这一个文件；随后 oldDriver.delete 又把旧
-    // 对象删了 —— 于是其它引用者的「策略列」仍指向旧策略、对象却已在新区且旧
-    // 位置被删，它们下载时必然 404。
-    //
-    // 所以共享实体必须**脱钩成独立实体**：复制一行实体归当前文件独占，再搬。
-    const sharedWithOthers = Number(entity.reference_count) > 1;
-    let workingEntity = entity;
-    if (sharedWithOthers && file.primary_entity === entity.id) {
-      const split = await this.ctx.entities.create({
-        type: entity.type,
-        // 新实体先指向旧对象；搬移成功后 updateSource 会改成新键。
-        source: entity.source,
-        size: Number(entity.size),
-        policyId: entity.storage_policy_entities,
-        createdBy: uid,
-        encMeta: entity.enc_meta ?? null,
-      });
-      // 当前文件改成独占新实体，并从共享实体上摘掉引用。
-      await this.ctx.entities.unlinkFile(file.id, entity.id);
-      await this.ctx.entities.linkFile(file.id, split.id);
-      await this.ctx.files.updatePrimaryEntity(file.id, split.id);
-      // 引用数 1 → 0 才有资格删旧对象；这里不动它，交给 release 流程。
-      await this.ctx.entities.release([entity.id]);
-      workingEntity = split;
-    }
-
     const content = await oldDriver.get(workingEntity.source, null);
-    if (!content) {
-      // 旧对象读不到（已丢失/驱动不支持）：仍把归属切到新策略，避免卡死
-      await this.ctx.entities.updateSource(workingEntity.id, workingEntity.source, newPolicy.id);
-      await this.ctx.files.updateStoragePolicy(file.id, newPolicy.id);
-      return;
+    if (!content) throw new AppError(CodeEntityNotExist, 'Source object is unavailable');
+    if (!workingEntity.enc_meta && content.size !== Number(workingEntity.size)) {
+      await content.body.cancel().catch(() => {});
+      throw new AppError(CodeMetaMismatch, 'Source object size mismatch');
     }
 
     const savePath = generateSavePath(newPolicy, {
@@ -1863,7 +1836,6 @@ export class FileSystemService {
 
     let body = content.body as ReadableStream<Uint8Array>;
     let nextEncMeta: string | null | undefined; // undefined = 不变
-    let nextEncrypted = sourceEncrypted;
     // 落盘的字节数 —— 与实体的 size 不是一回事，必须分开算。
     //
     // 语义对照（容易搞混，这里是唯一权威）：
@@ -1895,7 +1867,6 @@ export class FileSystemService {
       // （后者是密文对象的字节数，AEAD 下更大）。
       storedSize = Number(workingEntity.size);
       nextEncMeta = null;
-      nextEncrypted = false;
     } else if (!sourceEncrypted && targetEncrypted) {
       // 明文 → 加密策略：生成每文件新密钥，边搬边加密，落信封化的元数据
       const entityId = String(file.id ?? 'transfer');
@@ -1911,7 +1882,6 @@ export class FileSystemService {
         // CTR 是流加密，密文与明文等长。
       }
       nextEncMeta = JSON.stringify(await wrapEncryptMetadata(meta, master));
-      nextEncrypted = true;
     }
     // 两边都加密：密文原样搬，enc_meta 里的文件密钥继续有效，不必重新加密
 
@@ -1923,13 +1893,27 @@ export class FileSystemService {
       storedSize,
     );
 
-    // 先在新后端落盘成功，再切实体指针与文件归属，最后删旧的
-    await this.ctx.entities.updateSource(workingEntity.id, savePath, newPolicy.id, nextEncMeta);
-    await this.ctx.files.updateStoragePolicy(file.id, newPolicy.id);
-    if (nextEncrypted !== sourceEncrypted) {
-      await this.ctx.files.setEncrypted(file.id, nextEncrypted);
+    const stored = await newDriver.meta(savePath);
+    if (!stored || stored.size !== storedSize) {
+      throw new AppError(CodeMetaMismatch, 'Transferred object size mismatch');
     }
-    await oldDriver.delete([workingEntity.source]).catch(() => {});
+    const result = await this.ctx.entities.commitTransfer(file, workingEntity, {
+      path: savePath, policyId: newPolicy.id, maxStorage,
+      encMeta: nextEncMeta === undefined ? workingEntity.enc_meta ?? null : nextEncMeta,
+    });
+    if (result === 'quota' || result === 'stale') {
+      // Only a definitive non-commit permits cleanup. A transport exception
+      // during commit can also mean the database already published the object.
+      await newDriver.delete([savePath]).catch(() => {});
+      if (result === 'quota') this.ctx.throwCapacity();
+      throw Err.param('Source file changed during transfer');
+    }
+    if (result === 'moved') {
+      await oldDriver.delete([workingEntity.source]).catch(() => {});
+    } else {
+      await evictUserCache(file.owner_id).catch(() => {});
+    }
+    await this.invalidateDirList(file.owner_id, file.file_children);
 
     logAudit(this.ctx, 'file_transfer', uid, {
       name: file.name,
