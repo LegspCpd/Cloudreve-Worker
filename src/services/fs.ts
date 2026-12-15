@@ -2377,7 +2377,10 @@ export class FileSystemService {
     );
     if (!target) throw new AppError(CodeEntityNotExist, 'Entity not exist');
 
-    await this.ctx.files.updatePrimaryEntity(file.id, versionId);
+    if (!await this.ctx.files.selectVersion(file.id, versionId)) {
+      throw new AppError(CodeEntityNotExist, 'Entity not exist');
+    }
+    this.invalidateDirList(file.owner_id, file.file_children);
   }
 
   /**
@@ -2397,8 +2400,9 @@ export class FileSystemService {
     const target = entities.find((e) => e.id === versionId);
     if (!target) throw new AppError(CodeEntityNotExist, 'Entity not exist');
 
-    // 版本删除按关联的容量归属退款（S4），不再按 entity.created_by。
-    const quota = await this.ctx.entities.unlinkFile(file.id, target.id);
+    if (!await this.ctx.entities.detachVersion(file.id, target.id)) {
+      throw new AppError(CodeNoPermissionErr, 'Version is current or already removed');
+    }
     // 原版在实体仍是「未完成上传」状态时，会顺带清掉文件上的上传会话标记
     if (target.upload_session_id !== null) {
       await this.ctx.metadata.remove(file.id, MetadataUploadSessionID);
@@ -2412,9 +2416,6 @@ export class FileSystemService {
       } catch {
         // 物理删除失败不回滚数据库（与原版一致，留待人工清理）
       }
-    }
-    if (quota?.ownerId && quota.amount > 0) {
-      await this.ctx.users.addStorage(quota.ownerId, -quota.amount);
     }
     await this.ctx.entities.hardDelete(garbage.map((e) => e.id));
   }
