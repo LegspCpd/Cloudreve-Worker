@@ -355,16 +355,20 @@ export class WorkflowService {
       isIpLiteral || this.ctx.env.REMOTE_DOWNLOAD_ALLOW_SLAVE_DOMAIN === '1';
     let dispatch: Awaited<ReturnType<typeof dispatchRemoteDownload>> = null;
     try {
-      dispatch = canDispatch
+      dispatch = canDispatch && URI.tryParse(args.dst)?.fsType === FileSystemType.My
         ? await dispatchRemoteDownload(this.ctx.env, {
             taskId: task.id,
             userId: user.id,
+            policy: await this.ctx.preferredPolicy(),
             url: safeUrl,
             dst: args.dst,
           })
         : null;
     } catch (e) {
-      if (e instanceof AppError) throw e;
+      if (e instanceof AppError) {
+        await this.ctx.tasks.updateStatus(task.id, 'error', { error: e.message });
+        throw e;
+      }
       console.error(
         `remote download dispatch failed, falling back to in-request execution: ${
           e instanceof Error ? e.message : e
@@ -502,6 +506,7 @@ export class WorkflowService {
         taskId: task.id,
         userId: user.id,
         srcUrl,
+        policy: await this.ctx.preferredPolicy(),
         dst,
         preset,
         fileName: file.name,
@@ -514,11 +519,11 @@ export class WorkflowService {
     }
     if (!dispatch) {
       await this.ctx.tasks.updateStatus(task.id, 'error', {
-        error: 'No slave node with the transcode capability is available. Install FFmpeg on a node and enable the "transcode" capability flag.',
+        error: 'No eligible transcode node. Check the capability, allowed_users and destination storage policy.',
       });
       throw new AppError(
         CodeFeatureNotEnabled,
-        'Video transcoding requires a slave node with FFmpeg and the transcode capability',
+        'Video transcoding requires a slave node with FFmpeg, user permission and access to the destination storage policy',
       );
     }
     return this.recordDispatch(task.id, dispatch);

@@ -23,7 +23,7 @@ await build({
 });
 const { WorkflowService } = await import(pathToFileURL(outfile));
 const ctx = {
-  env: {}, requireUser: () => ({ id: 7 }),
+  env: {}, requireUser: () => ({ id: 7 }), preferredPolicy: async () => ({ type: 'onedrive' }),
   tasks: {
     async create() { ctx.status = 'queued'; return { id: 9 }; },
     async updateStatus(id, status) { ctx.status = status; },

@@ -57,6 +57,13 @@ test('sentinel retention does not extend the upload deadline', async () => {
   assert.equal(await service.loadSession(session.id), null);
   await assert.rejects(service.completeByCallback(session.id, 'key'), /expired/);
 });
+test('recheck node storage affinity at prepare time', async () => {
+  const { service, ctx } = fixture();
+  ctx.preferredPolicy = async () => ({ type: 'local', node_id: 3 });
+  await assert.rejects(service.createSession({
+    uri: 'cloudreve://my/file', size: 4, nodeId: 2,
+  }), /cannot write/);
+});
 test('share uploads charge the owner but bind mutations to the original visitor', async () => {
   const { service, session, ctx, writes } = fixture();
   ctx.user = { id: 7 };

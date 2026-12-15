@@ -52,7 +52,7 @@ import {
 } from '../lib/encCrypto';
 import { aeadCipherLength, encryptAeadStream } from '../lib/encAead';
 import { extOf } from './savepath';
-import { isRelayEnabled, type UploadedPart, type UploadSession } from '../storage/types';
+import { canWriteTaskOutput, isRelayEnabled, type UploadedPart, type UploadSession } from '../storage/types';
 import { publish } from './events';
 import { kvFor } from '../lib/kvRouter';
 import { bumpAuthEpoch } from '../lib/edgeCacheAuth';
@@ -124,6 +124,7 @@ export class UploadService {
     if (!Number.isSafeInteger(params.size) || params.size < 0) throw Err.param('Invalid file size');
 
     const uri = URI.parse(params.uri);
+    if (params.nodeId && uri.fsType !== FileSystemType.My) throw Err.noPermission();
     if (uri.fsType === FileSystemType.Share) return this.createShareSession(uri, params);
     if (uri.fsType !== FileSystemType.My) {
       throw new AppError(CodePolicyNotAllowed, 'Upload is only supported in personal file system');
@@ -208,6 +209,10 @@ export class UploadService {
     opts: { parent?: FileRow | null; uploaderId?: number; nodeId?: number } = {},
   ): Promise<UploadSessionResponse> {
 
+    // The preferred policy may have changed while a node was processing.
+    if (opts.nodeId && !canWriteTaskOutput(policy, opts.nodeId)) {
+      throw new AppError(CodePolicyNotAllowed, 'This node cannot write to the selected storage policy');
+    }
     this.assertPolicyConstraints(policy, name, params.size);
     this.ctx.assertCapacity(params.size);
 

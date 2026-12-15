@@ -7,6 +7,28 @@
  *   - 新增 `get`，用于服务端代理下载时把对象以流的形式取回。
  */
 import type { StoragePolicyRow, PolicySetting } from '../db/types';
+import { PolicyType } from '../lib/boolset';
+
+/** An agent can write its own disk or a direct upload URL. Worker-only
+ * bindings and relay-only policies must stay on the Worker. */
+export function canWriteTaskOutput(policy: StoragePolicyRow, nodeId: number): boolean {
+  switch (policy.type) {
+    case PolicyType.Local:
+    case PolicyType.Remote:
+      return policy.node_id === nodeId;
+    case PolicyType.S3:
+      return !!policy.access_key;
+    case PolicyType.Oss:
+    case PolicyType.Cos:
+    case PolicyType.Obs:
+    case PolicyType.Ks3:
+    case PolicyType.Qiniu:
+    case PolicyType.OneDrive:
+      return true;
+    default:
+      return false;
+  }
+}
 
 /** 上传请求：一次上传会话需要知道的全部信息。 */
 export interface UploadRequest {

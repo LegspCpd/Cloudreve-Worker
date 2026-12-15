@@ -14,7 +14,8 @@
 import type { Env } from '../env';
 import { listActiveNodes } from '../db/nodes';
 import { BooleanSet } from '../lib/boolset';
-import type { NodeRow } from '../db/types';
+import type { NodeRow, StoragePolicyRow } from '../db/types';
+import { canWriteTaskOutput } from '../storage/types';
 
 /** 能力位取值（`inventory/types.NodeCapability`）。 */
 export const NodeCapability = {
@@ -56,43 +57,36 @@ const rotation = new Map<number, { current: number }>();
 
 /**
  * 挑一台具备 `capability` 的 active 从节点；没有则返回 null（调用方回落到
- * 请求内执行）。`preferred` 为 0 或不在候选里时按权重挑。
+ * 请求内执行）。只在能写入目标策略的节点之间按权重挑选。
  */
 export async function pickNode(
   env: Env,
   capability: number,
   userId: number,
-  preferred = 0,
+  policy: StoragePolicyRow,
 ): Promise<NodeRow | null> {
   const nodes = (await listActiveNodes(env)).filter(
-    (n) => n.type === 'slave' && capabilityEnabled(n.capabilities, capability) && nodeAllowsUser(n, userId),
+    (n) => n.type === 'slave' && capabilityEnabled(n.capabilities, capability) &&
+      nodeAllowsUser(n, userId) && canWriteTaskOutput(policy, n.id),
   );
   if (nodes.length === 0) return null;
 
+  let total = 0;
   let selected: NodeRow | null = null;
-  if (preferred > 0) {
-    selected = nodes.find((n) => n.id === preferred) ?? null;
-  }
-  if (!selected) {
-    let total = 0;
-    let best: NodeRow | null = null;
-    let bestCurrent = -1;
-    for (const node of nodes) {
-      const weight = Math.max(1, Number(node.weight ?? 1));
-      const state = rotation.get(node.id) ?? { current: 0 };
-      state.current += weight;
-      rotation.set(node.id, state);
-      total += weight;
-      if (best === null || state.current > bestCurrent) {
-        best = node;
-        bestCurrent = state.current;
-      }
+  let bestCurrent = -Infinity;
+  for (const node of nodes) {
+    const weight = Math.max(1, Number(node.weight ?? 1));
+    const state = rotation.get(node.id) ?? { current: 0 };
+    state.current += weight;
+    rotation.set(node.id, state);
+    total += weight;
+    if (state.current > bestCurrent) {
+      selected = node;
+      bestCurrent = state.current;
     }
-    if (!best) return null;
-    const state = rotation.get(best.id)!;
-    state.current -= total;
-    selected = best;
   }
+  if (!selected) return null;
+  rotation.get(selected.id)!.current -= total;
 
   // 清理已消失节点的轮转状态，避免 isolate 内存无限增长
   if (rotation.size > nodes.length * 4) {
