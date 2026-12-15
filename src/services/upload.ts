@@ -72,7 +72,8 @@ function isQuotaGuardError(e: unknown): boolean {
   return /division by zero/i.test(msg);
 }
 
-export interface CreateUploadSessionParams {  uri: string;
+export interface CreateUploadSessionParams {
+  uri: string;
   size: number;
   lastModified?: number;
   mimeType?: string;
@@ -125,7 +126,7 @@ export class UploadService {
 
   async createSession(params: CreateUploadSessionParams): Promise<UploadSessionResponse> {
     if (!params.uri) throw Err.param('uri is required');
-    if (params.size < 0) throw Err.param('Invalid file size');
+    if (!Number.isSafeInteger(params.size) || params.size < 0) throw Err.param('Invalid file size');
 
     const uri = URI.parse(params.uri);
     if (uri.fsType === FileSystemType.Share) return this.createShareSession(uri, params);
@@ -191,7 +192,7 @@ export class UploadService {
     } else {
       policy = await actor.preferredPolicy();
     }
-    return service.startSession(policy, uri, name, params, owner, { parent, viaShare: true });
+    return service.startSession(policy, uri, name, params, owner, { parent, uploaderId: visitor.id });
   }
 
   private fileNameOf(uri: URI): string {
@@ -209,7 +210,7 @@ export class UploadService {
     name: string,
     params: CreateUploadSessionParams,
     user: UserWithGroup,
-    opts: { parent?: FileRow | null; viaShare?: boolean; nodeId?: number } = {},
+    opts: { parent?: FileRow | null; uploaderId?: number; nodeId?: number } = {},
   ): Promise<UploadSessionResponse> {
 
     this.assertPolicyConstraints(policy, name, params.size);
@@ -339,7 +340,8 @@ export class UploadService {
       expireAt,
       newFileCreated,
       mimeType: params.mimeType ?? '',
-      viaShare: opts.viaShare === true,
+      viaShare: opts.uploaderId !== undefined,
+      uploaderId: opts.uploaderId,
       ...(opts.nodeId ? { nodeId: opts.nodeId } : {}),
     };
 
@@ -443,6 +445,11 @@ export class UploadService {
   // 分片上传
   // -------------------------------------------------------------------------
 
+  private assertUploader(session: UploadSession): void {
+    const expected = session.viaShare ? session.uploaderId : session.uid;
+    if (expected !== this.ctx.requireUser().id) throw Err.noPermission();
+  }
+
   async uploadChunk(
     sessionId: string,
     index: number,
@@ -451,9 +458,7 @@ export class UploadService {
   ): Promise<void> {
     const session = await this.loadSession(sessionId);
     if (!session) throw new AppError(CodeUploadSessionExpired, 'Upload session expired');
-    // 分享上传的会话 uid 是属主，上传者是访客 —— 这种会话只能靠「会话 ID +
-    // 回调密钥」这对随机值来认，别再比对 uid（否则访客传第一片就 403）。
-    if (!session.viaShare && session.uid !== this.ctx.requireUser().id) throw Err.noPermission();
+    this.assertUploader(session);
 
     if (!Number.isInteger(index) || index < 0) {
       throw new AppError(CodeInvalidChunkIndex, 'Invalid chunk index');
@@ -513,7 +518,7 @@ export class UploadService {
       throw new AppError(CodePolicyNotAllowed, 'Policy type mismatch');
     }
 
-    await this.finishUpload(session);
+    await this.finishUpload(session, true);
     await this.deleteSessionRecord(sessionId);
   }
 
@@ -549,7 +554,7 @@ export class UploadService {
   // 收尾
   // -------------------------------------------------------------------------
 
-  private async finishUpload(session: UploadSession): Promise<void> {
+  private async finishUpload(session: UploadSession, external = false): Promise<void> {
     // 快速重试拦截：已完成过的会话直接跳过（省掉一次远端 completeUpload）。
     // 注意 KV 写是弱一致、且这里是 check-then-set，单独靠它挡不住真并发 ——
     // 防重复容量记账由下面「记账前的 DB 原子抢占」兜底。
@@ -570,21 +575,19 @@ export class UploadService {
 
     await driver.completeUpload(session);
 
-    // 哨兵式校验：远端大小必须与声明一致（原版 CodeMetaMismatch）
-    try {
+    // For direct and node uploads the Worker never saw the bytes. Require
+    // positive confirmation before accounting. A failed HEAD can be retried.
+    if (external) {
       const meta = await driver.meta(session.savePath);
-      if (meta && session.size > 0 && meta.size !== session.size) {
-        // OneDrive 对 SharePoint 有 1MB 容忍，这里统一给 1MB
-        if (Math.abs(meta.size - session.size) > 1024 * 1024) {
-          throw new AppError(
-            CodeMetaMismatch,
-            `File size mismatch: expected ${session.size}, got ${meta.size}`,
-          );
-        }
+      if (!meta || meta.size !== session.size) {
+        throw new AppError(CodeMetaMismatch,
+          `File size mismatch: expected ${session.size}, got ${meta?.size ?? 'no object'}`);
       }
-    } catch (e) {
-      if (e instanceof AppError) throw e;
-      // 校验本身失败（网络问题等）不阻断上传
+    } else {
+      const meta = await driver.meta(session.savePath).catch(() => null);
+      if (meta && meta.size !== session.size) {
+        throw new AppError(CodeMetaMismatch, `File size mismatch: expected ${session.size}, got ${meta.size}`);
+      }
     }
 
     // 配额上限按**文件归属人**算。普通上传时就是当前用户（零额外查询）；
@@ -592,8 +595,9 @@ export class UploadService {
     const storageOwner =
       session.uid === this.ctx.user?.id
         ? this.ctx.user
-        : await this.ctx.users.byIdWithGroup(session.uid).catch(() => null);
-    const maxStorage = storageOwner ? this.ctx.maxStorageFor(storageOwner) : null;
+        : await this.ctx.users.byIdWithGroup(session.uid);
+    if (!storageOwner) throw Err.noPermission();
+    const maxStorage = this.ctx.maxStorageFor(storageOwner);
 
     // ── 收尾的数据库部分必须是**一个事务** ─────────────────────────────────
     //
@@ -943,32 +947,13 @@ export class UploadService {
    * 「上传没成功、要把半成品清掉」的场景。上传成功后**必须**改用
    * `deleteSessionRecord`，否则会把刚上传好的文件删掉。
    */
-  async deleteSession(sessionId: string, uriHint?: string): Promise<void> {
+  async deleteSession(sessionId: string): Promise<void> {
     const session = await this.loadSession(sessionId);
-    if (session) {
-      // 会话属主校验：与 uploadChunk 同款（原版 UseUploadSession 中间件
-      // 对会话 UID 与请求者做一致性检查，防登录用户互删上传会话）。
-      // 分享上传例外：属主是分享主、请求者是访客，只能靠会话 ID 认。
-      if (!session.viaShare && session.uid !== this.ctx.requireUser().id) throw Err.noPermission();
-      await this.discardSession(session);
-      return;
-    }
-
-    // 会话已过期：如果带了 uri，尝试按 uri 找到残留的占位文件清理掉
-    if (uriHint) {
-      try {
-        const uri = URI.parse(uriHint);
-        const file = await this.ctx.files.resolvePath(this.ctx.requireUser().id, uri.elements);
-        if (file && file.type === FileType.File && !file.primary_entity) {
-          await this.ctx.files.deleteMany([file.id]);
-        }
-      } catch {
-        // 尽力而为
-      }
-    }
-    throw new AppError(CodeUploadSessionExpired, 'Upload session expired');
+    // An empty file at a client-provided path is not proof of session ownership.
+    if (!session) throw new AppError(CodeUploadSessionExpired, 'Upload session expired');
+    this.assertUploader(session);
+    await this.discardSession(session);
   }
-
   /**
    * 丢弃一个上传会话：撤销远端会话、回收占位实体（必要时连文件行）。
    * 公开给从节点回调（`/api/v4/slave/statelessUpload/failed`）用。
@@ -1032,7 +1017,8 @@ export class UploadService {
    */
   async loadSession(sessionId: string): Promise<UploadSession | null> {
     const raw = await kvFor(this.ctx.env, 'upload').get(`${SESSION_PREFIX}${sessionId}`, 'json');
-    return (raw as UploadSession | null) ?? null;
+    const session = raw as UploadSession | null;
+    return session && session.expireAt > Date.now() ? session : null;
   }
 
   /**
@@ -1044,7 +1030,8 @@ export class UploadService {
    * `driver.meta` 比对大小）。
    */
   async completeStatelessSession(session: UploadSession): Promise<void> {
-    await this.finishUpload(session);
+    await this.finishUpload(session, true);
+    await this.deleteSessionRecord(session.id);
   }
 
   private async deleteSessionRecord(sessionId: string): Promise<void> {

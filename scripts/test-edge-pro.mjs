@@ -123,7 +123,8 @@ console.log('接线:');
   const upload = read('src/services/upload.ts');
   check('上传会话区分分享来源', upload.includes('createShareSession'));
   check('分享会话以属主身份执行', /this\.ctx\.withUser\(owner\)/.test(upload));
-  check('分片写入跳过 uid 校验（viaShare）', /!session\.viaShare && session\.uid !== this\.ctx\.requireUser\(\)\.id/.test(upload));
+  check('分享上传校验访客，普通上传校验属主', upload.includes('session.viaShare ? session.uploaderId : session.uid') &&
+    upload.match(/this\.assertUploader\(session\)/g)?.length === 2);
   check('会话结构里有 viaShare 标记', read('src/storage/types.ts').includes('viaShare?: boolean'));
   const fsSrc = read('src/services/fs.ts');
   check('导航器提供 shareWriteOwner', /async shareWriteOwner\(uri: URI/.test(fsSrc));

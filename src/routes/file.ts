@@ -1067,7 +1067,7 @@ fileRoutes.delete('/upload', async (c) => {
   try {
     const service = new FileSystemService(ctx);
     const upload = new UploadService(ctx, service);
-    await upload.deleteSession(body.id, body.uri);
+    await upload.deleteSession(body.id);
     return ok(c);
   } catch (e) {
     return fail(c, e);
