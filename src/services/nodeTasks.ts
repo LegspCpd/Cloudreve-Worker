@@ -72,7 +72,7 @@ export async function dispatchRemoteDownload(
   env: Env,
   args: { taskId: number; userId: number; url: string; dst: string },
 ): Promise<DispatchResult | null> {
-  const node = await pickNode(env, NodeCapability.RemoteDownload);
+  const node = await pickNode(env, NodeCapability.RemoteDownload, args.userId);
   if (!node) return null;
 
   const meta = await siteMeta(env);
@@ -112,7 +112,7 @@ export async function dispatchTranscode(
     fileName: string;
   },
 ): Promise<DispatchResult | null> {
-  const node = await pickNode(env, NodeCapability.Transcode);
+  const node = await pickNode(env, NodeCapability.Transcode, args.userId);
   if (!node) return null;
 
   const meta = await siteMeta(env);

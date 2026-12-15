@@ -33,6 +33,24 @@ export function capabilityEnabled(raw: string | null | undefined, flag: number):
   return BooleanSet.fromBase64(raw).enabled(flag);
 }
 
+/** The admin stores a base64 bitset in capabilities. Keep user scope in settings
+ * so that enabling a task and authorizing a user can coexist on the same row.
+ * Honor old JSON scopes only when the new field is absent. */
+export function nodeAllowsUser(node: NodeRow, userId: number): boolean {
+  if (!Number.isSafeInteger(userId) || userId <= 0) return false;
+  let allowed = node.settings?.allowed_users;
+  if (allowed === undefined && node.capabilities?.trimStart().startsWith('{')) {
+    try {
+      allowed = JSON.parse(node.capabilities).allowed_users;
+    } catch {
+      return false;
+    }
+  }
+  return Array.isArray(allowed) && allowed.some(
+    (id) => id === '*' || id === userId || id === String(userId),
+  );
+}
+
 /** 池内每一项的轮转状态（isolate 内存，跨 isolate 不共享 —— 够用）。 */
 const rotation = new Map<number, { current: number }>();
 
@@ -43,10 +61,11 @@ const rotation = new Map<number, { current: number }>();
 export async function pickNode(
   env: Env,
   capability: number,
+  userId: number,
   preferred = 0,
 ): Promise<NodeRow | null> {
   const nodes = (await listActiveNodes(env)).filter(
-    (n) => n.type === 'slave' && capabilityEnabled(n.capabilities, capability),
+    (n) => n.type === 'slave' && capabilityEnabled(n.capabilities, capability) && nodeAllowsUser(n, userId),
   );
   if (nodes.length === 0) return null;
 
