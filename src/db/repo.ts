@@ -2287,7 +2287,18 @@ export class EntityRepo {
         ELSE 'stale'
       END AS result
     `) as { result: 'ok' | 'duplicate' | 'stale' | 'quota' }[];
-    return rows[0]!.result;
+    const result = rows[0]!.result;
+    if (result !== 'stale') return result;
+
+    // A concurrent finisher can commit while we wait for the file lock.
+    // PostgreSQL rechecks the locked pending row, but a plain SELECT in the
+    // same statement still sees the pre-lock snapshot of file_entities.
+    // Only the ambiguous path needs another snapshot. Never repeat the debit.
+    const committed = (await this.sql`
+      SELECT 1 FROM file_entities fe JOIN files f ON f.id = fe.file_id
+      WHERE fe.file_id = ${args.fileId} AND fe.entity_id = ${args.entityId} AND f.owner_id = ${args.uid}
+    `) as unknown[];
+    return committed.length ? 'duplicate' : 'stale';
   }
 
   /** Only an unclaimed session can authorize physical cleanup. */
