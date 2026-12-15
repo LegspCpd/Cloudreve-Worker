@@ -147,6 +147,11 @@
     "typescript": "^7.0.2",
     "wrangler": "^4.172.1"
   },
+  "overrides": {
+    "@edgeone/makers-sdk": {
+      "minimatch": "11.0.13"
+    }
+  },
   "cloudflare": {
     "bindings": {
       "DATABASE_URL": {
