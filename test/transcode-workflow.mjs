@@ -16,6 +16,7 @@ await build({
     }));
     b.onLoad({ filter: /services[\\/]nodeTasks\.ts$/ }, () => ({
       contents: `export async function dispatchRemoteDownload() { return { nodeId: 1, nodeTaskId: 3 }; }
+        export async function dispatchArchiveTask() { throw Error('unexpected archive'); }
         export async function dispatchTranscode(env, args) { env.sent = args; return { nodeId: 1, nodeTaskId: 2 }; }
         export async function markDispatched(ctx) { if (ctx.fail) throw Error('write failed'); }`,
     }));
@@ -23,7 +24,8 @@ await build({
 });
 const { WorkflowService } = await import(pathToFileURL(outfile));
 const ctx = {
-  env: {}, requireUser: () => ({ id: 7 }),
+  env: {}, requireUser: () => ({ id: 7 }), preferredPolicy: async () => ({ type: 'onedrive' }),
+  requireGroupPermission() {}, groupSettingIdList: () => [1, 3], groupSettingBool: () => true,
   tasks: {
     async create() { ctx.status = 'queued'; return { id: 9 }; },
     async updateStatus(id, status) { ctx.status = status; },
@@ -32,7 +34,10 @@ const ctx = {
 };
 const service = new WorkflowService(ctx, { async mustResolve(uri) { return { name: uri.name, type: 0 }; } });
 const uri = 'cloudreve://my/videos/A%20%23%25.mkv?from=search';
-await service.createTranscode({ uri, preset: '480p' });
+await service.createTranscode({ uri, preset: '480p', nodeId: 3 });
+assert.deepEqual(ctx.env.sent.allowedNodeIds, [1, 3]);
+assert.equal(ctx.env.sent.preferredNodeId, 3);
+assert.equal(ctx.env.sent.userId, 7);
 assert.equal(ctx.env.sent.dst, 'cloudreve://my/videos/A%20%23%25_480p.mp4');
 await service.createTranscode({ uri: 'cloudreve://my/movie.MP4', preset: 'constructor' });
 assert.equal(ctx.env.sent.dst, 'cloudreve://my/movie_720p.mp4');
