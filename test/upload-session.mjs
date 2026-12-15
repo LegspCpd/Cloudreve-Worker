@@ -37,7 +37,7 @@ function fixture() {
     maxStorageFor: () => 100, assertCapacity() {},
     files: { byId: async () => ({ id: 21 }), childByName: async () => null,
       createFileIfAbsent: async () => ({ row: { id: 21 }, created: true }) },
-    entities: { create: async () => ({ id: 22 }), claimUploadSession: async () => { writes.push('claim'); return false; } },
+    entities: { create: async () => ({ id: 22 }), commitUpload: async () => { writes.push('claim'); return 'duplicate'; } },
   };
   const service = new UploadService(ctx, {
     resolve: async () => ({ id: 10, type: 1 }), shareWriteOwner: async () => 11,

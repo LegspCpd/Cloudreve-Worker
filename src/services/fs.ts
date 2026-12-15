@@ -2306,7 +2306,10 @@ export class FileSystemService {
     );
     if (!target) throw new AppError(CodeEntityNotExist, 'Entity not exist');
 
-    await this.ctx.files.updatePrimaryEntity(file.id, versionId);
+    if (!await this.ctx.files.selectVersion(file.id, versionId)) {
+      throw new AppError(CodeEntityNotExist, 'Entity not exist');
+    }
+    this.invalidateDirList(file.owner_id, file.file_children);
   }
 
   /**
@@ -2326,7 +2329,9 @@ export class FileSystemService {
     const target = entities.find((e) => e.id === versionId);
     if (!target) throw new AppError(CodeEntityNotExist, 'Entity not exist');
 
-    await this.ctx.entities.unlinkFile(file.id, target.id);
+    if (!await this.ctx.entities.detachVersion(file.id, target.id)) {
+      throw new AppError(CodeNoPermissionErr, 'Version is current or already removed');
+    }
     // 原版在实体仍是「未完成上传」状态时，会顺带清掉文件上的上传会话标记
     if (target.upload_session_id !== null) {
       await this.ctx.metadata.remove(file.id, MetadataUploadSessionID);

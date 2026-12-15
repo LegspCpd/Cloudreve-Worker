@@ -1941,6 +1941,26 @@ export class FileRepo {
     `;
   }
 
+  async selectVersion(fileId: number, entityId: number): Promise<boolean> {
+    const rows = (await this.sql`
+      UPDATE files f SET primary_entity = e.id, size = e.size,
+        encrypted = (e.enc_meta IS NOT NULL), storage_policy_files = e.storage_policy_entities,
+        updated_at = now()
+      FROM entities e JOIN file_entities fe ON fe.entity_id = e.id
+      WHERE f.id = ${fileId} AND fe.file_id = f.id AND e.id = ${entityId}
+        AND e.deleted_at IS NULL AND e.type = 0 AND e.upload_session_id IS NULL
+      RETURNING f.id
+    `) as { id: number }[];
+    return rows.length === 1;
+  }
+
+  async deleteEmptyUpload(id: number, ownerId: number): Promise<void> {
+    await this.sql`
+      DELETE FROM files WHERE id = ${id} AND owner_id = ${ownerId} AND type = 0
+        AND primary_entity IS NULL AND NOT EXISTS (SELECT 1 FROM file_entities WHERE file_id = ${id})
+    `;
+  }
+
   async patchProps(id: number, props: Record<string, unknown>): Promise<void> {
     await this.sql`
       UPDATE files SET props = ${JSON.stringify(props)}::jsonb, updated_at = now() WHERE id = ${id}
@@ -2216,53 +2236,92 @@ export class EntityRepo {
   }
 
   /**
-   * 原子抢占上传会话：仅当 entities.upload_session_id 仍等于本次会话时才清零并返回，
-   * 否则（已被并发/重试的另一次收尾清零）返回 false。这是收尾防重入的权威锁，
-   * 比 KV 完成标记可靠（KV 写是弱一致、存在竞态窗口，check-then-set 会漏）。
+   * Lock the destination and pending entity before debiting the owner. Every
+   * mutation depends on the preceding RETURNING rows. A failed link rolls the
+   * entire statement back, including the claim. A duplicate has no pending row.
    */
-  async claimUploadSession(id: number, sessionId: string, size?: number): Promise<boolean> {
+  async commitUpload(args: {
+    fileId: number; entityId: number; uid: number; id: string; size: number;
+  }, maxStorage: number | null, previous?: number | null): Promise<'ok' | 'duplicate' | 'stale' | 'quota'> {
+    const limit = maxStorage && maxStorage > 0 ? maxStorage : null;
     const rows = (await this.sql`
-      UPDATE entities SET upload_session_id = NULL,
-          size = COALESCE(${size ?? null}::bigint, size),
-          -- 认领成功说明这次收尾真的在走，之前登记的「可回收」标记要撤掉
-          recycle_options = COALESCE(recycle_options, '{}'::jsonb) - 'recyclable',
+      WITH target AS (
+        SELECT id FROM files
+        WHERE id = ${args.fileId} AND owner_id = ${args.uid} AND type = 0
+          AND (${previous === undefined}::boolean OR primary_entity IS NOT DISTINCT FROM ${previous ?? null}::int)
+        FOR UPDATE
+      ), pending AS (
+        SELECT id FROM entities
+        WHERE id = ${args.entityId} AND upload_session_id = ${args.id}::uuid
+          AND deleted_at IS NULL AND created_by = ${args.uid} AND size = ${args.size}
+          AND EXISTS (SELECT 1 FROM target)
+        FOR UPDATE
+      ), charged AS (
+        UPDATE users SET storage = storage + ${args.size}, updated_at = now()
+        WHERE id = ${args.uid} AND deleted_at IS NULL AND EXISTS (SELECT 1 FROM pending)
+          AND (${limit}::bigint IS NULL OR storage <= ${limit}::bigint - ${args.size})
+        RETURNING id
+      ), claimed AS (
+        UPDATE entities SET upload_session_id = NULL, updated_at = now(),
+          recycle_options = COALESCE(recycle_options, '{}'::jsonb) - 'recyclable'
+        WHERE id IN (SELECT id FROM pending) AND EXISTS (SELECT 1 FROM charged)
+        RETURNING id, size, enc_meta, storage_policy_entities
+      ), linked AS (
+        INSERT INTO file_entities (file_id, entity_id)
+        SELECT ${args.fileId}, id FROM claimed
+        RETURNING entity_id
+      ), promoted AS (
+        UPDATE files f SET primary_entity = e.id, size = e.size,
+          encrypted = (e.enc_meta IS NOT NULL), storage_policy_files = e.storage_policy_entities,
           updated_at = now()
-      WHERE id = ${id} AND upload_session_id = ${sessionId}::uuid
+        FROM claimed e JOIN linked l ON l.entity_id = e.id
+        WHERE f.id = ${args.fileId}
+        RETURNING f.id
+      )
+      SELECT CASE
+        WHEN EXISTS (SELECT 1 FROM promoted) THEN 'ok'
+        WHEN EXISTS (SELECT 1 FROM pending) THEN 'quota'
+        WHEN EXISTS (SELECT 1 FROM file_entities WHERE file_id = ${args.fileId} AND entity_id = ${args.entityId})
+          THEN 'duplicate'
+        ELSE 'stale'
+      END AS result
+    `) as { result: 'ok' | 'duplicate' | 'stale' | 'quota' }[];
+    return rows[0]!.result;
+  }
+
+  /** Only an unclaimed session can authorize physical cleanup. */
+  async discardPending(id: number, sessionId: string): Promise<boolean> {
+    const rows = (await this.sql`
+      DELETE FROM entities e WHERE id = ${id} AND upload_session_id = ${sessionId}::uuid
+        AND NOT EXISTS (SELECT 1 FROM file_entities WHERE entity_id = e.id)
       RETURNING id
     `) as { id: number }[];
-    return rows.length > 0;
+    return rows.length === 1;
   }
 
-  /**
-   * 把实体登记为「可回收」。
-   *
-   * 用在收尾失败但**保留会话可重试**的分支：实体还没挂到任何文件上，
-   * 如果用户从此不再重试，它就是永远查不到来源的孤儿（还有一份远端对象）。
-   * 标记后 listStale 会在较短宽限期后连对象带行一起清掉；用户重试成功时
-   * `claimUploadSession` 会把标记撤掉。
-   */
-  async markRecyclable(id: number): Promise<void> {
+  /** Release an abandoned write only if it was never committed. */
+  async markRecyclable(id: number, sessionId: string): Promise<void> {
     await this.sql`
-      UPDATE entities
-      SET recycle_options = COALESCE(recycle_options, '{}'::jsonb) || '{"recyclable": true}'::jsonb,
-          updated_at = now()
-      WHERE id = ${id}
+      UPDATE entities SET reference_count = 0, upload_session_id = NULL,
+        recycle_options = COALESCE(recycle_options, '{}'::jsonb) || '{"recyclable":true}'::jsonb,
+        updated_at = now()
+      WHERE id = ${id} AND upload_session_id = ${sessionId}::uuid
+        AND NOT EXISTS (SELECT 1 FROM file_entities WHERE entity_id = ${id})
     `;
   }
 
-  /**
-   * 把认领还回去（容量预占失败 / 事务回滚时用）。
-   *
-   * 只在 `upload_session_id` 仍是空（本会话刚认领过）时才写回，避免把别人的
-   * 新会话覆盖掉。写回后同一个会话可以重试收尾。
-   */
-  async releaseUploadSession(id: number, sessionId: string): Promise<void> {
-    await this.sql`
-      UPDATE entities SET upload_session_id = ${sessionId}::uuid, updated_at = now()
-      WHERE id = ${id} AND upload_session_id IS NULL
-    `;
+  /** Only the request that actually detached a historical version may release it. */
+  async detachVersion(fileId: number, entityId: number): Promise<boolean> {
+    const rows = (await this.sql`
+      WITH target AS (
+        SELECT id FROM files WHERE id = ${fileId} AND primary_entity IS DISTINCT FROM ${entityId}
+        FOR UPDATE
+      )
+      DELETE FROM file_entities WHERE file_id IN (SELECT id FROM target) AND entity_id = ${entityId}
+      RETURNING entity_id
+    `) as { entity_id: number }[];
+    return rows.length === 1;
   }
-
   /** 增加引用计数（多个文件共用同一份内容时）。 */
   async retain(ids: number[]): Promise<void> {
     if (ids.length === 0) return;
