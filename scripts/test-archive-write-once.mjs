@@ -13,16 +13,15 @@
  * 用法：node scripts/test-archive-write-once.mjs
  */
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const PSQL = process.env.PG_BIN
-  ? path.join(process.env.PG_BIN, 'psql.exe')
-  : 'F:/Users/.pgsql/pg/pgsql/bin/psql.exe';
+const PSQL = path.join(process.env.PG_BIN || '', process.platform === 'win32' ? 'psql.exe' : 'psql');
 const CONN = ['-h', '127.0.0.1', '-p', '5432', '-U', 'postgres', '--no-psqlrc'];
-const TEST_DB = 'cre_archive_test';
+const TEST_DB = 'cre_archive_test_' + randomUUID().replaceAll('-', '');
 
 const MIGRATIONS = [
   '0001_init.sql', '0002_admin_content.sql', '0003_dav_passkey.sql',
@@ -50,9 +49,8 @@ function psql(db, sql) {
   return r.out;
 }
 
-// 这条断言验的是数据库层的 append-only 触发器，PGlite 的简化内核替代不了，
-// 所以必须连真 PostgreSQL。CI 默认没有 psql —— 连不上就跳过，而不是报错，
-// 否则每个无 PG 的环境都会红。需要强制验证时设 REQUIRE_PG=1。
+// Native PostgreSQL integration check. test/archive-immutability.mjs also
+// exercises the trigger in an isolated PGlite database on every offline run.
 try {
   execFileSync(PSQL, [...CONN, '-t', '-A', '-d', 'postgres', '-c', 'select 1'], { stdio: 'ignore' });
 } catch {
@@ -63,9 +61,10 @@ try {
 
 console.log('── 归档表：只增不改 ──');
 
+// Create before entering the cleanup scope. A failed CREATE must never
+// authorize dropping an existing database.
+psql('postgres', `CREATE DATABASE ${TEST_DB}`);
 try {
-  psql('postgres', `DROP DATABASE IF EXISTS ${TEST_DB} WITH (FORCE)`);
-  psql('postgres', `CREATE DATABASE ${TEST_DB}`);
   for (const f of MIGRATIONS) {
     execFileSync(
       PSQL,
@@ -143,7 +142,7 @@ try {
   console.log('  ✓ 全部通过');
 } finally {
   try {
-    psql('postgres', `DROP DATABASE IF EXISTS ${TEST_DB} WITH (FORCE)`);
+    psql('postgres', `DROP DATABASE ${TEST_DB}`);
   } catch {
     /* 清理失败不影响结论 */
   }
