@@ -226,6 +226,7 @@ export class UploadService {
       parent = await this.fs.ensureFolderChain(user.id, parentUri.elements);
     }
     if (parent.type !== FileType.Folder) throw new AppError(40016, 'Parent is not a folder');
+    if (parent.is_symbolic || parent.owner_id !== user.id) throw Err.noPermission();
 
     const existing = await this.ctx.files.childByName(parent.id, name);
 

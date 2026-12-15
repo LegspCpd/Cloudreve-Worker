@@ -40,7 +40,7 @@ function fixture() {
     entities: { create: async () => ({ id: 22 }), commitUpload: async () => { writes.push('claim'); return 'duplicate'; } },
   };
   const service = new UploadService(ctx, {
-    resolve: async () => ({ id: 10, type: 1 }), shareWriteOwner: async () => 11,
+    resolve: async () => ({ id: 10, type: 1, owner_id: 11 }), shareWriteOwner: async () => 11,
   });
   return { session, writes, driver, ctx, service };
 }

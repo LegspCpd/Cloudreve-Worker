@@ -8,7 +8,7 @@
  *     （删除 = 把父指针置空但保留名字；恢复 = 把父指针指回去）
  *   - 目录内容：`file_children = 父 id`
  */
-import { AppContext, AppContext as AppContextClass } from './context';
+import type { AppContext } from './context';
 import { logAudit } from './audit';
 import { SearchService } from './search';
 import { FileSystemType, SearchQueryKeys, URI, validateName } from './uri';
@@ -101,7 +101,7 @@ import { publish } from './events';
 import { RATE_LIMITS, hitRateLimit } from '../lib/rateLimit';
 import { CATEGORY_QUERIES, parseSearchFilters, type SearchFilters } from '../lib/searchQuery';
 import { stageMark } from '../lib/timings';
-import { coloCacheDelete, coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
+import { coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
 
 import { normalizeFile } from '../db/repo';
 
@@ -352,35 +352,10 @@ export class FileSystemService {
       ownerId = decoded;
     }
 
-    // 路径 → 目录行的 colo 级缓存（60s）：这个站的流量稀疏，几乎每个请求都是
-    // 新 isolate，进程内缓存不命中，没有这层每次导航都要重走一遍逐段查询。
-    //
-    // ⚠️ 两条纪律（都是踩出来的）：
-    //  1. **只缓存目录行**。文件行绝不进缓存 —— overwriteContent 一进来就会
-    //     mustResolve 一次，那时 entity 还没挂上，缓存 60s 会让「PUT 完立刻
-    //     GET」拿到没有 entity 的旧行：DAV GET 404、/file/url 40077，Explorer
-    //     写完就读必踩。文件的解析永远走库。
-    //  2. 命中校验「还挂在树上」+ 是目录：**Cache API 实测会活过声明的
-    //     max-age**（删掉的目录 15 分钟后还能从缓存解析出来）。moveToTrash
-    //     会把 file_children 置 NULL，校验让删除/恢复天然自愈。
-    const cacheKey = `dirresolve:${ownerId}:${uri.elements.join('/')}`;
-    const hit = await coloCacheGetJson<Record<string, unknown>>(cacheKey, 60);
-    if (hit) {
-      const row = normalizeFile(hit);
-      if (row.type === FileType.Folder && row.file_children !== null) {
-        if (row.is_symbolic) throw Err.symbolicFolder();
-        return row;
-      }
-      // 文件行 / 脱离树的旧行：当 miss，顺手清掉
-      void coloCacheDelete(cacheKey);
-    }
-
+    // A cached row cannot prove that its ancestors are still at this path.
+    // Keep the stable root and the paginated listing caches, but walk live edges.
     const root = await this.ctx.files.ensureRoot(ownerId);
-    const target = await this.walk(root, uri.elements);
-    if (target && target.type === FileType.Folder && target.file_children !== null) {
-      void coloCachePutJson(cacheKey, { ...target }, 120);
-    }
-    return target;
+    return this.walk(root, uri.elements);
   }
 
   private async resolveTrash(uri: URI): Promise<FileRow | null> {
@@ -1361,45 +1336,34 @@ export class FileSystemService {
     // 策略校验/默认策略都按 ctx.user 的组来取，所以可写分享必须先切到属主
     // 身份；否则访客自己的组策略里没有属主的策略，会误报 40035，或者更糟
     // ——用访客的落点建了一个属主名下的文件。
-    let actor = this.ctx;
-    if (uri.fsType === FileSystemType.Share) {
-      await this.resolve(uri.parent());
-      const ownerId = this.assertShareWritable(uri)!; // share 下不会返回 null
-      if (ownerId !== this.ctx.user?.id) {
-        const owner = await this.ctx.users.byIdWithGroup(ownerId);
-        if (!owner) throw new AppError(CodeNoPermissionErr, 'Share owner is unavailable');
-        actor = new AppContextClass(
-          this.ctx.env,
-          this.ctx.settings,
-          this.ctx.codec,
-          this.ctx.jwt,
-          owner,
-        );
-      }
-    } else if (uri.fsType !== FileSystemType.My) {
+    const shared = uri.fsType === FileSystemType.Share;
+    if (!shared && uri.fsType !== FileSystemType.My) {
       throw new AppError(CodePolicyNotAllowed, 'Creation is not supported in this file system');
     }
-    const ownerId = actor.requireUser().id;
-
-    const name = uri.elements.at(-1);
+    const name = uri.name;
     if (!name) throw new AppError(CodeRootProtected, 'Cannot create at root');
-
     const nameError = validateName(name);
     if (nameError) throw new AppError(CodeIllegalObjectName, nameError);
 
-    const existing = await this.ctx.files.resolvePath(ownerId, uri.elements);
-    // 回收站里的同名旧节点（已脱离树）不算「已存在」—— 删了再建同名是合法操作，
-    // 拿回收站行当结果会把后续写操作全部带到废节点上（外键 500 的根源之一）。
-    if (existing && !this.isInTrash(existing)) {
-      if (options.errOnConflict) throw Err.objectExist();
-      return this.buildFileResponse(existing, { owned: true });
-    }
-
-    const parentUri = uri.parent();
-    const parent = await this.ctx.files.resolvePath(ownerId, parentUri.elements);
+    // Resolve once as the visitor. A share-relative path must never be looked
+    // up a second time from the owner's personal root.
+    const parent = await this.resolve(uri.parent());
     if (!parent) throw new AppError(40016, 'Parent folder does not exist');
-    if (parent.type !== FileType.Folder) {
-      throw new AppError(40016, 'Parent is not a folder');
+    if (parent.type !== FileType.Folder) throw new AppError(40016, 'Parent is not a folder');
+    if (parent.is_symbolic) throw Err.symbolicFolder();
+    const ownerId = this.assertShareWritable(uri) ?? this.ctx.requireUser().id;
+    if (parent.owner_id !== ownerId) throw Err.noPermission();
+
+    let actor = this.ctx;
+    if (ownerId !== this.ctx.user?.id) {
+      const owner = await this.ctx.users.byIdWithGroup(ownerId);
+      if (!owner) throw new AppError(CodeNoPermissionErr, 'Share owner is unavailable');
+      actor = this.ctx.withUser(owner);
+    }
+    const existing = await actor.files.childByName(parent.id, name);
+    if (existing) {
+      if (options.errOnConflict) throw Err.objectExist();
+      return this.buildFileResponse(existing, { uri });
     }
 
     // 策略选择优先级：① 用户显式指定（必须属组策略集）② 父目录绑定的策略（Pro 目录级策略）
@@ -1450,7 +1414,7 @@ export class FileSystemService {
     });
     // 新建后立刻让父目录列表失效 —— 用户上传完马上刷新必须看得见
     await this.invalidateDirList(ownerId, parent.id);
-    return this.buildFileResponse(file, { owned: true });
+    return this.buildFileResponse(file, { uri });
   }
 
   /**
@@ -1467,6 +1431,7 @@ export class FileSystemService {
 
       const next = await this.ctx.files.childByName(current.id, name);
       if (next) {
+        if (next.is_symbolic) throw Err.symbolicFolder();
         if (next.type !== FileType.Folder || next.file_children === null) {
           throw new AppError(40016, 'Path segment is not a folder');
         }
@@ -1495,6 +1460,8 @@ export class FileSystemService {
         name,
         policyId: policy.id,
       });
+      if (current.is_symbolic) throw Err.symbolicFolder();
+      await this.invalidateDirList(ownerId, current.file_children);
     }
     return current;
   }
@@ -1539,7 +1506,9 @@ export class FileSystemService {
     logAudit(this.ctx, 'file_rename', userId, { from: file.name, to: updated?.name ?? newName });
     // 改名/移动位置都会改变父目录列表内容
     await this.invalidateDirList(userId, file.file_children);
-    return this.buildFileResponse(updated!, { owned: true });
+    return this.buildFileResponse(updated!, {
+      uri: uri.fsType === FileSystemType.Share ? uri.parent().child(newName) : undefined,
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -1598,6 +1567,8 @@ export class FileSystemService {
       throw new AppError(CodeObjectExist, 'Destination is not a folder');
     }
 
+    if (dstFolder?.is_symbolic) throw Err.symbolicFolder();
+    const sources: FileRow[] = [];
     for (let i = 0; i < uris.length; i += 1) {
       const uri = uris[i]!;
       const src = await this.mustResolve(uri);
@@ -1609,7 +1580,11 @@ export class FileSystemService {
       }
       if (this.isRootFolder(src)) throw new AppError(CodeRootProtected, 'Cannot move root folder');
       this.assertOwner(src, shareOwnerId ?? user.id);
+      sources.push(src);
+    }
 
+    // Finish checking every source ID before changing even the first path.
+    for (const src of sources) {
       const finalName = destName ?? src.name;
       const nameError = validateName(finalName);
       if (nameError) throw new AppError(CodeIllegalObjectName, nameError);
