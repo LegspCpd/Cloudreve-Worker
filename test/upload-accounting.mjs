@@ -133,3 +133,53 @@ try {
 } finally {
   await db.close();
 }
+
+// PGlite serializes queries. Run the row-lock races on separate connections
+// when the optional PostgreSQL integration suite is enabled.
+if (process.env.INCLUDE_PG === '1') {
+  const { withLocalDatabase } = await import('../scripts/fixtures/local-postgres.mjs');
+  await withLocalDatabase(async pg => {
+    for (const migration of ['0001_init', '0017_entity_encryption']) {
+      await pg.unsafe(await readFile('migrations/' + migration + '.sql', 'utf8')).simple();
+    }
+    await pg.unsafe(`
+      INSERT INTO groups(id,name) VALUES (1,'g');
+      INSERT INTO users(id,email,nick,group_users) VALUES (1,'test@example.invalid','test',1);
+      INSERT INTO storage_policies(id,name,type) VALUES (1,'test','s3');
+      INSERT INTO files(id,name,type,owner_id) VALUES (1,'a',0,1),(2,'b',0,1),(3,'c',0,1);
+    `).simple();
+    const repo = new EntityRepo(pg);
+    async function pending(fileId) {
+      const id = crypto.randomUUID();
+      const entity = await repo.create({ type: 0, size: 7, source: id, policyId: 1, createdBy: 1, uploadSessionId: id });
+      return { id, uid: 1, fileId, entityId: entity.id, size: 7 };
+    }
+    async function race(sessions, limit) {
+      let results;
+      await pg.begin(async tx => {
+        await tx`SELECT id FROM users WHERE id = 1 FOR UPDATE`;
+        results = Promise.all(sessions.map(s => repo.commitUpload(s, limit)));
+        // Hold the quota row until all clients are in their first statement.
+        for (let i = 0; i < 200; i++) {
+          await tx`SELECT pg_stat_clear_snapshot()`;
+          const [row] = await tx`
+            SELECT count(*)::int AS n FROM pg_stat_activity
+            WHERE datname = current_database() AND wait_event_type = 'Lock' AND state = 'active'
+          `;
+          if (row.n === sessions.length) return;
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        throw Error('upload writers did not overlap');
+      });
+      return results;
+    }
+    const first = await pending(1);
+    const repeated = await race(Array(6).fill(first), 100);
+    assert.deepEqual(repeated.sort(), [...Array(5).fill('duplicate'), 'ok']);
+    const competing = await race([await pending(2), await pending(3)], 14);
+    assert.deepEqual(competing.sort(), ['ok', 'quota']);
+    assert.equal(Number((await pg`SELECT storage FROM users`)[0].storage), 14);
+    assert.equal((await pg`SELECT * FROM file_entities`).length, 2);
+    console.log('PostgreSQL: one debit across six finalizers and one winner for the remaining quota');
+  });
+}
