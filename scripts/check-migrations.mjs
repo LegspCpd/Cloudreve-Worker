@@ -65,11 +65,16 @@ if (baseRef) {
     const baseMarker = /BOOTSTRAP_FLAG = 'bootstrap:done:v(\d+)'/.exec(baseProvision)?.[1];
     const basePatch = /const PATCH_VERSION = '([^']+)'/.exec(baseProvision)?.[1];
 
-    // Content hashes of migration files (add/modify/delete all count).
-    const hashOf = (names) =>
-      createHash('sha256')
-        .update(names.map((n) => n + ':' + createHash('sha256').update(readFileSync(path.join(ROOT, 'migrations', n))).digest('hex')).join('|'))
-        .digest('hex');
+    // git show reads repository bytes, while core.autocrlf can change the
+    // working tree on checkout. Normalize only CRLF pairs on both sides.
+    const hashOf = (names, read) => {
+      const hash = createHash('sha256');
+      for (const name of names) {
+        const digest = createHash('sha256').update(read(name).replace(/\r\n/g, '\n')).digest('hex');
+        hash.update(name + ':' + digest + '\n');
+      }
+      return hash.digest('hex');
+    };
     let baseFiles = [];
     try {
       baseFiles = execFileSync('git', ['ls-tree', '--name-only', `${baseRef}:migrations`], {
@@ -82,18 +87,9 @@ if (baseRef) {
     } catch {
       baseFiles = [];
     }
-    const baseHashes = {};
-    for (const f of baseFiles) baseHashes[f] = gitShow(baseRef, `migrations/${f}`) ?? '';
-    const hashOfBase = createHash('sha256')
-      .update(
-        Object.keys(baseHashes)
-          .sort()
-          .map((n) => n + ':' + createHash('sha256').update(baseHashes[n]).digest('hex'))
-          .join('|'),
-      )
-      .digest('hex');
-
-    const sqlChanged = hashOf(files) !== hashOfBase;
+    const sqlChanged =
+      hashOf(files, (n) => readFileSync(path.join(ROOT, 'migrations', n), 'utf8')) !==
+      hashOf(baseFiles.sort(), (n) => gitShow(baseRef, `migrations/${n}`) ?? '');
     const registryChanged = registered.join(',') !== baseRegistered.join(',');
     const patchChanged = patchVersion !== basePatch;
     const markerChanged = marker !== baseMarker;
