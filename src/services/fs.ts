@@ -1691,6 +1691,8 @@ export class FileSystemService {
     destName?: string,
   ): Promise<FileRow> {
     const policy = await this.ctx.resolvePolicy(src.storage_policy_files);
+    const props = { ...src.props };
+    delete props.share_charge_entity;
     const created = await this.ctx.files.create({
       type: src.type,
       name: destName ?? src.name,
@@ -1699,7 +1701,7 @@ export class FileSystemService {
       size: src.size,
       policyId: policy.id,
       primaryEntity: null,
-      props: src.props ?? {},
+      props,
       // 复制复用同一批实体（enc_meta 跟着实体走），加密标志也要一起继承，
       // 否则副本会被当成未加密文件，下载时可能直接给存储直链（拿到密文）。
       encrypted: src.encrypted,
@@ -2085,9 +2087,12 @@ export class FileSystemService {
   private async purgeBatch(ids: number[]): Promise<void> {
     if (ids.length === 0) return;
 
-    const entities = await this.ctx.entities.listByFiles(ids);
+    // Finish dependent cleanup before touching any shared reference counts.
     await this.ctx.metadata.removeAllForFiles(ids);
-    const garbage = await this.ctx.entities.release(entities.map((e) => e.id));
+    await this.ctx.directLinks.deleteByFileIds(ids);
+    await this.ctx.shares.softDeleteByFileIds(ids);
+    const { garbage, refunded } = await this.ctx.entities.purgeFiles(ids);
+    await Promise.all(refunded.map(uid => evictUserCache(uid).catch(() => {})));
 
     if (garbage.length > 0) {
       // 按策略分组取一次策略行（byIds 走 L1、批量 SQL），再按策略批量删对象。
@@ -2095,14 +2100,10 @@ export class FileSystemService {
       const policies = await this.ctx.policies.byIds(policyIds);
       const policyById = new Map(policies.map((p) => [p.id, p]));
       const sourcesByPolicy = new Map<number, string[]>();
-      const refundByUser = new Map<number, number>();
       for (const entity of garbage) {
         const sources = sourcesByPolicy.get(entity.storage_policy_entities) ?? [];
         sources.push(entity.source);
         sourcesByPolicy.set(entity.storage_policy_entities, sources);
-        if (entity.created_by) {
-          refundByUser.set(entity.created_by, (refundByUser.get(entity.created_by) ?? 0) + Number(entity.size));
-        }
       }
       for (const [policyId, sources] of sourcesByPolicy) {
         const policy = policyById.get(policyId);
@@ -2117,18 +2118,8 @@ export class FileSystemService {
           // 物理删除失败不回滚数据库，留待人工清理（原版同样容忍）
         }
       }
-      for (const [uid, delta] of refundByUser) {
-        await this.ctx.users.addStorage(uid, -delta);
-      }
       await this.ctx.entities.hardDelete(garbage.map((e) => e.id));
     }
-
-    // 先删直链（外键约束：direct_links.file_id → files.id）
-    await this.ctx.directLinks.deleteByFileIds(ids);
-    // 软删这些文件关联的分享（shares.file_shares → files.id 是 ON DELETE SET NULL：
-    // 不删会留下 file_shares=NULL 的孤儿分享，用户点开即 500）
-    await this.ctx.shares.softDeleteByFileIds(ids);
-    await this.ctx.files.deleteMany(ids);
 
     // 彻底删除的文件从全文索引剔除
     await new SearchService(this.ctx).deleteByFileIds(ids);
