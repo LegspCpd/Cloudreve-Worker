@@ -1376,7 +1376,7 @@ export class WorkflowService {
       }
     } catch (e) {
       // 失败要把占位实体清掉，否则用户目录里会留下一个 0 字节的幽灵文件
-      await upload.deleteSession(session.session_id, uri).catch(() => undefined);
+      await upload.deleteSession(session.session_id).catch(() => undefined);
       throw e;
     }
   }
