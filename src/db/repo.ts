@@ -1316,39 +1316,17 @@ export class FileRepo {
    * 每层都是独立的索引查找，计划器能展开。
    */
   async resolvePath(ownerId: number, elements: string[]): Promise<FileRow | null> {
-    // 路径 → 目录行的 colo 级缓存（60s）：桌面端同步、反复进出同一目录时，
-    // 命中就是零往返。
-    //
-    // ⚠️ 只缓存**目录行**（理由见 fs.ts resolveMy 的注释：文件行进缓存会让
-    // 「PUT 完立刻读」拿到没有 entity 的旧行）。命中校验 file_children 非 NULL
-    // （还挂在树上）：Cache API 实测会活过声明的 max-age，删掉的目录会从
-    // 缓存里爬出来 —— 拿它当父目录建文件直接外键 500（2026-10-26 实测）。
-    const cacheKey = `dirresolve:${ownerId}:${elements.join('/')}`;
-    const hit = await coloCacheGetJson<Record<string, unknown>>(cacheKey, 60);
-    if (hit) {
-      if (Number(hit.type) === 1 && hit.file_children != null) return normalizeFile(hit);
-      void coloCacheDelete(cacheKey);
-    }
-
+    // A cached parent ID may now belong to a renamed or trashed subtree.
     let current = await this.ensureRoot(ownerId);
     if (elements.length >= 3) {
       const fast = await this.resolvePathJoined(current.id, elements);
-      // 命中即返回；空结果交给下面的逐段路径（可能是符号目录，也可能不存在）。
-      // 不存在时多花 N 次查询，但这是异常路径，不在热路径上。
-      if (fast) {
-        if (fast.type === 1 && fast.file_children !== null) {
-          void coloCachePutJson(cacheKey, { ...fast }, 120);
-        }
-        return fast;
-      }
+      if (fast) return fast;
     }
     for (const el of elements) {
+      if (current.is_symbolic || current.type !== 1) return null;
       const next = await this.childByName(current.id, el);
       if (!next) return null;
       current = next;
-    }
-    if (current.type === 1 && current.file_children !== null) {
-      void coloCachePutJson(cacheKey, { ...current }, 120);
     }
     return current;
   }
