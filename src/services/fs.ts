@@ -1625,6 +1625,39 @@ export class FileSystemService {
     }
   }
 
+  /** Replace an existing personal file without a visible temporary name. */
+  async replaceDavFile(src: FileRow, dst: FileRow, copy: boolean): Promise<void> {
+    const uid = this.ctx.requireUser().id;
+    if (src.owner_id !== uid || dst.owner_id !== uid || src.id === dst.id) throw Err.noPermission();
+    if (src.type !== FileType.File || dst.type !== FileType.File) throw Err.param('Expected two files');
+    const replacement = await this.ctx.files.replaceFile(src, dst, copy);
+    if (!replacement) throw Err.objectExist();
+
+    // The path now belongs to the replacement. Never delete by path, even
+    // during recovery. Failed cleanup leaves the old row in the trash.
+    try {
+      await this.purgeByIds([dst.id]);
+    } catch {
+      const displaced = await this.ctx.files.byId(dst.id).catch(() => null);
+      if (displaced && this.isInTrash(displaced)) {
+        const parent = await this.parentOf(dst).catch(() => null);
+        const path = parent ? await this.pathOf(parent).catch(() => '/') : '/';
+        const restore = URI.my().join(...path.split('/').filter(Boolean), dst.name);
+        await this.ctx.metadata.upsert(dst.id, MetadataRestoreUri, restore.toString(), true).catch(() => {});
+      }
+      console.error('WebDAV cleanup of displaced file failed', dst.id);
+    }
+    await this.invalidateDirList(uid, dst.file_children);
+    if (!copy && src.file_children !== dst.file_children) await this.invalidateDirList(uid, src.file_children);
+    if (replacement.primary_entity) {
+      const search = new SearchService(this.ctx);
+      if (copy) await search.copy({ srcFileId: src.id, dstFileId: replacement.id,
+        dstOwnerId: uid, dstEntityId: replacement.primary_entity });
+      await search.rename(replacement.id, replacement.primary_entity, dst.name);
+    }
+    logAudit(this.ctx, copy ? 'copy_to' : 'move_to', uid, { name: dst.name, overwrite: true });
+  }
+
   /** 目标是否是源的后代。 */
   private async isDescendant(candidateId: number, ancestorId: number): Promise<boolean> {
     if (candidateId === ancestorId) return true;

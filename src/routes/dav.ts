@@ -1043,32 +1043,20 @@ davRoutes.on(['COPY', 'MOVE'], '*', async (c) => {
     // Created），与上游 performCopyMove 一致。
     const dstExists = dst !== null;
 
-    // 目标语义（RFC 4918 + 上游 handleCopyMove）：
-    //   dst 是目录  → 目标落在 dst/<src.name>
-    //   dst 是文件  → Overwrite=T 先删，再落到 dst.parent()/src.name
-    //   dst 不存在 → dst.parent() 是落点，最后一段是新名字
-    let targetParent: URI;
-    let targetName = srcUri.name;
-    // 覆盖模式下「待删除的旧目标」：先复制成功再删，见下方说明。
-    let overwriteTarget: URI | null = null;
-    if (dst && isFolderRow(fs, dst)) {
-      targetParent = dstUri;
-    } else if (dst) {
-      if (!overwrite) return c.body(null, 412);
-      // ⚠️ 不能在这里 skipSoftDelete 删掉目标：那是**永久删除**（释放实体、
-      // 删物理对象、退配额），而紧接着的 moveOrCopy 完全可能失败（容量不足；
-      // 507、存储报错、名称冲突 412）——那时用户既没得到新文件，也没了旧文件。
-      // 正确顺序：先写到临时名，成功后再删目标、把临时名改成目标名。
-      // 注册待删目标，复制成功后再处理。
-      overwriteTarget = dstUri;
-      targetParent = dstUri.parent();
-      // 覆盖时落点就是 Destination 自己（不是源文件名）：把 a.txt 覆盖成 b.txt
-      // 的结果必须是 b.txt，否则「另存为」会静默变成同目录多出一个 a.txt。
-      targetName = dstUri.name;
-    } else {
-      targetParent = dstUri.parent();
-      targetName = dstUri.name;
+    if (dst && !overwrite) return c.body(null, 412);
+    if (dst && dst.id === src.id) return c.body(null, 403);
+
+    // Existing files require a guarded replacement even for a same-directory
+    // MOVE. A writable share does not grant permanent replacement rights.
+    if (dst && !isFolderRow(fs, dst)) {
+      if (base.fsType !== 'my') return c.body(null, 403);
+      if (isFolderRow(fs, src)) return c.body(null, 409);
+      await fs.replaceDavFile(src, dst, isCopy);
+      if (!isCopy) await moveLockRoots(c, decodedPath(srcUri), decodedPath(dstUri));
+      return c.body(null, 204);
     }
+    const targetParent = dst ? dstUri : dstUri.parent();
+    const targetName = dst ? srcUri.name : dstUri.name;
 
     // 父目录必须存在且是目录（否则 409）
     const parent = await fs.resolve(targetParent);
@@ -1076,37 +1064,13 @@ davRoutes.on(['COPY', 'MOVE'], '*', async (c) => {
 
     // 同目录 MOVE 改名：走 rename（少几次查询，且它自带同名冲突校验）。
     if (!isCopy && targetParent.path === srcUri.parent().path) {
-      await fs.rename(srcUri, targetName);
+      await fs.rename(srcUri, targetName, src.id);
       // 锁跟着资源走（RFC 4918 §7.5）
       await moveLockRoots(c, decodedPath(srcUri), decodedPath(targetParent.child(targetName)));
       return c.body(null, dstExists ? 204 : 201);
     }
 
-    // `destName` 一步到位。之前是「先按原名落、再 rename 成目标名」，同目录
-    // COPY 另存为新名字时前半步会撞到源文件自己（`(parent, name)` 唯一），
-    // 直接 412 —— 也就是「复制一份」永远失败。
-    // 覆盖模式：目标占着最终名字，先复制到临时名，成功后再换。
-    const finalName = overwriteTarget ? `${targetName}.cr-overwrite-${Date.now()}` : targetName;
-    await fs.moveOrCopy([srcUri], targetParent, isCopy, finalName);
-
-    if (overwriteTarget) {
-      // 复制已经成功落到临时名，现在才删除旧目标并改名 —— 顺序反了就会
-      // 在复制失败时丢掉用户的文件（见上面 overwriteTarget 的说明）。
-      try {
-        await fs.delete([overwriteTarget], { skipSoftDelete: true });
-        await fs.rename(targetParent.child(finalName), targetName);
-      } catch (e) {
-        // 删旧目标或改名失败：临时副本还在，别把它留成垃圾。
-        // 只记错误类型与码 —— 路径来自请求，DAV 的 Destination 允许带
-        // userinfo，把整个错误对象打进日志会泄漏凭据。
-        await fs.delete([targetParent.child(finalName)], { skipSoftDelete: true }).catch((cleanupErr) => {
-          const name = cleanupErr instanceof Error ? cleanupErr.name : typeof cleanupErr;
-          const code = (cleanupErr as { code?: unknown })?.code;
-          console.error('webdav overwrite cleanup failed:', name, typeof code === 'number' ? code : '');
-        });
-        throw e;
-      }
-    }
+    await fs.moveOrCopy([srcUri], targetParent, isCopy, targetName, [src.id]);
 
     if (!isCopy) {
       await moveLockRoots(c, decodedPath(srcUri), decodedPath(targetParent.child(targetName)));
@@ -1119,7 +1083,7 @@ davRoutes.on(['COPY', 'MOVE'], '*', async (c) => {
     if (code === CodeParentNotExist) return c.body(null, 409);
     if (code === CodeInsufficientCapacity) return c.body(null, 507);
     if (code === CodeLockConflict) return c.body(null, 423);
-    if (code === CodeOwnerOnly) return c.body(null, 403);
+    if (code === CodeOwnerOnly || code === CodeNoPermissionErr) return c.body(null, 403);
     if (code === CodeFileNotFound) return c.body(null, 404);
     console.error('webdav copy/move failed', e);
     return c.body(null, 409);

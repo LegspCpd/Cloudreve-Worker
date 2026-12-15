@@ -172,6 +172,16 @@ export class FileSystemService {
     nodes.get(dst)!.updated_at = node.updated_at;
   }
 
+  async replaceDavFile(src: FakeNode, dst: FakeNode, copy: boolean): Promise<void> {
+    const paths = [...nodes.entries()];
+    const from = paths.find(([, n]) => n.id === src.id)?.[0];
+    const to = paths.find(([, n]) => n.id === dst.id)?.[0];
+    if (!from || !to || from === to) throw new AppError(CodeObjectExist, 'Object changed');
+    removeTree(to);
+    insert(to, 'file', src.size, src.content);
+    if (!copy) removeTree(from);
+  }
+
   async moveOrCopy(
     uris: Array<{ path: string }>,
     targetParent: { path: string },
