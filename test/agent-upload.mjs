@@ -41,10 +41,16 @@ const server = http.createServer(async (req, res) => {
     } }));
   }
   if (req.url.startsWith('/part/')) {
-    res.setHeader('ETag', '"tag' + req.url.at(-1) + '"');
+    res.setHeader('ETag', '"tag' + req.url.at(-1) + '&<x>"');
     return res.end();
   }
-  if (req.url === '/merge') return res.end(mode === 'bad-merge' ? '<Error><Code>InvalidPart</Code></Error>' : '<CompleteMultipartUploadResult/>');
+  if (req.url === '/merge') {
+    if (mode === 'bad-merge') return res.end('<Error><Code>InvalidPart</Code></Error>');
+    if (mode === 'nested-result') return res.end('<Error><Detail><CompleteMultipartUploadResult/></Detail></Error>');
+    if (mode === 'truncated') return res.end('<CompleteMultipartUploadResult><Bucket>test</Bucket>');
+    if (mode === 'namespaced') return res.end('  <?xml version="1.0"?>\n<s:CompleteMultipartUploadResult xmlns:s="urn:s3"><s:Key>file</s:Key></s:CompleteMultipartUploadResult>');
+    return res.end('<CompleteMultipartUploadResult/>');
+  }
   if (req.url === '/drive') res.statusCode = req.headers['content-range'] === 'bytes 6-6/7' ? 201 : 202;
   res.end(JSON.stringify({ code: mode === 'bad-callback' && req.url.includes('/callback/') ? 40001 : 0 }));
 });
@@ -52,20 +58,21 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const base = 'http://127.0.0.1:' + server.address().port;
 const run = () => runTranscodeTask({ src_url: base + '/source', master_site_url: base, user_id: 2, node_id: 1, dst: 'cloudreve://my/out.mp4' }, 1);
 try {
-  for (mode of ['s3', 'onedrive', 'bad-merge', 'bad-callback', 'encoder-error']) {
+  for (mode of ['s3', 'onedrive', 'bad-merge', 'nested-result', 'truncated', 'namespaced', 'bad-callback', 'encoder-error']) {
     calls.length = 0;
     globalThis.failEncoder = mode === 'encoder-error';
-    if (mode === 's3' || mode === 'onedrive') {
+    if (mode === 's3' || mode === 'onedrive' || mode === 'namespaced') {
       await run();
       const parts = calls.filter(c => c.url.startsWith('/part/') || c.url === '/drive');
       assert.deepEqual(parts.map(c => c.data), ['abc', 'def', 'g']);
-      assert.equal(calls.at(-1).url, '/api/v4/callback/' + mode + '/sid/secret');
-      if (mode === 's3') {
+      assert.equal(calls.at(-1).url, '/api/v4/callback/' + (mode === 'onedrive' ? mode : 's3') + '/sid/secret');
+      if (mode !== 'onedrive') {
         assert.equal(calls.at(-1).method, 'GET');
         const merge = calls.at(-2);
         assert.equal(merge.url, '/merge');
         assert.equal(merge.method, 'POST');
         assert.match(merge.data, /<PartNumber>1<\/PartNumber>.*tag1.*tag2.*tag3/);
+        assert.ok(merge.data.includes('<ETag>"tag1&amp;&lt;x&gt;"</ETag>'));
         for (const c of [...parts, merge]) assert.equal(c.headers['content-type'], 'application/octet-stream');
       } else {
         assert.equal(calls.at(-1).method, 'POST');
@@ -74,7 +81,7 @@ try {
     } else {
       await assert.rejects(run(), /merge|callback|encoder failed/i);
       if (mode !== 'encoder-error') assert.ok(calls.at(-1).url.endsWith('/failed'));
-      if (mode === 'bad-merge') assert.ok(!calls.some(c => c.url.includes('/callback/')));
+      if (['bad-merge', 'nested-result', 'truncated'].includes(mode)) assert.ok(!calls.some(c => c.url.includes('/callback/')));
     }
     assert.deepEqual(await fs.readdir(root), [], mode + ' leaked temporary files');
   }
