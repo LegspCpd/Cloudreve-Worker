@@ -47,7 +47,7 @@ export class URI {
     try {
       parsed = new URL(raw);
     } catch {
-      throw new Error(`Invalid URI: ${raw}`);
+      throw new Error('Invalid URI');
     }
     if (parsed.protocol !== `${SCHEME}:`) {
       throw new Error(`Unknown scheme: ${parsed.protocol}`);
@@ -70,7 +70,10 @@ export class URI {
   }
 
   static my(path = '/'): URI {
-    return new URI(FileSystemType.My, '', '', normalizePath(path), new URLSearchParams());
+    // Database paths contain literal names. A literal "%20" must survive a
+    // parse/serialize round trip, just like a space or a fragment delimiter.
+    const encoded = path.split('/').map(encodeURIComponent).join('/');
+    return new URI(FileSystemType.My, '', '', normalizePath(encoded), new URLSearchParams());
   }
 
   static trash(path = '/'): URI {
@@ -127,9 +130,14 @@ export class URI {
 
   /** 当前目录的完整字符串表示。 */
   toString(): string {
-    const userinfo = this.id ? `${encodeURIComponent(this.id)}${this.password ? `:${this.password}` : ''}@` : '';
+    const userinfo = this.id ? `${encodeURIComponent(this.id)}${this.password ? `:${encodeURIComponent(this.password)}` : ''}@` : '';
     const qs = this.query.toString();
     return `${SCHEME}://${userinfo}${this.fsType}${this.path}${qs ? `?${qs}` : ''}`;
+  }
+
+  /** Safe for diagnostics that do not need query parameters or a password. */
+  withoutCredentials(): string {
+    return new URI(this.fsType, this.id, '', this.path, new URLSearchParams()).toString();
   }
 
   /** 取根 URI（路径归为 `/`，清空 query）。 */

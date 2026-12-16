@@ -166,13 +166,14 @@ fileRoutes.get('/info', async (c) => {
       const id = ctx.codec.decodeFileID(idHash);
       if (id === null) throw Err.fileNotFound();
       const target = await ctx.files.byId(id);
-      if (!target) throw Err.fileNotFound();
+      if (!target || target.owner_id !== ctx.requireUser().id) throw Err.fileNotFound();
       // 与原版 `GetFileInfoService.Get` 一致：id 先还原成 URI（`m.TraverseFile`），
       // 再交给 navigator 做权限校验 —— 否则就是凭 hashid 越权读元数据。
       const backUri = service.isInTrash(target)
         ? URI.trash(target.name)
         : URI.my(await service.pathOf(target));
       file = await service.mustResolve(backUri);
+      if (file.id !== id) throw Err.fileNotFound();
     } else {
       return fail(c, Err.param('uri or id is required'));
     }

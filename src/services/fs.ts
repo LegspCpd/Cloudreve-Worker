@@ -96,6 +96,8 @@ import {
   MetadataExpectedCollectTime,
   MetadataRestoreUri,
   MetadataSharedRedirect,
+  MetadataSharedOwner,
+  MetadataSysPrefix,
   MetadataUploadSessionID,
 } from '../lib/sysmeta';
 import { isShareInvalid, shareAclAllows, type ShareAcl } from './share-rules';
@@ -1347,6 +1349,14 @@ export class FileSystemService {
     const nameError = validateName(name);
     if (nameError) throw new AppError(CodeIllegalObjectName, nameError);
 
+    // Shortcut metadata is part of the public create API. Session, collection
+    // and restore markers belong to the corresponding server operations.
+    for (const key of Object.keys(options.metadata ?? {})) {
+      if (key.startsWith(MetadataSysPrefix) && key !== MetadataSharedRedirect && key !== MetadataSharedOwner) {
+        throw Err.param('Reserved metadata keys cannot be modified');
+      }
+    }
+
     // Resolve once as the visitor. A share-relative path must never be looked
     // up a second time from the owner's personal root.
     const parent = await this.resolve(uri.parent());
@@ -1553,12 +1563,13 @@ export class FileSystemService {
     //   copy=false 允许 my → my / my → trash / trash → my / share → share
     const dstFs = dstUri.fsType;
     if (copy) {
-      if (dstFs !== FileSystemType.My) {
+      if (dstFs !== FileSystemType.My || uris.some(uri => uri.fsType !== FileSystemType.My)) {
         throw new AppError(CodeGroupNotAllowed, 'Copy is only allowed within personal file system');
       }
     } else if (shareOwnerId === null) {
-      const allowed =
-        (dstFs === FileSystemType.My || dstFs === FileSystemType.Trash);
+      const allowed = (dstFs === FileSystemType.My || dstFs === FileSystemType.Trash) &&
+        uris.every(uri => uri.fsType === FileSystemType.My ||
+          (uri.fsType === FileSystemType.Trash && dstFs === FileSystemType.My));
       if (!allowed) {
         throw new AppError(CodeGroupNotAllowed, 'Move is not allowed to this location');
       }
@@ -1587,6 +1598,12 @@ export class FileSystemService {
 
     // Finish checking every source ID before changing even the first path.
     for (const src of sources) {
+      if (this.isInTrash(src)) {
+        if (copy || dstFs !== FileSystemType.My || !dstFolder) throw Err.noPermission();
+        await this.restoreOne(src, dstFolder, destName);
+        logAudit(this.ctx, 'move_to', user.id, { name: src.name, dst: dstFolder.name });
+        continue;
+      }
       const finalName = destName ?? src.name;
       const nameError = validateName(finalName);
       if (nameError) throw new AppError(CodeIllegalObjectName, nameError);
@@ -2015,7 +2032,7 @@ export class FileSystemService {
         // 不足 / 文件不存在 / 策略不允许）在单个删除时能抛出、批量时却被
         // 整个丢掉，线上排查只能靠猜。
         const reason = e instanceof AppError ? e.message : e instanceof Error ? e.message : String(e);
-        errors.push(`${uri.toString()}: ${reason}`);
+        errors.push(`${uri.withoutCredentials()}: ${reason}`);
         if (uris.length === 1) throw e;
       }
     }
@@ -2313,56 +2330,37 @@ export class FileSystemService {
   }
 
   async restore(uris: URI[]): Promise<void> {
-    const user = this.ctx.requireUser();
     for (const uri of uris) {
-      const file = await this.mustResolve(uri);
-      if (!this.isInTrash(file)) {
-        throw new AppError(CodeFileNotFound, 'File is not in trash bin');
-      }
-      this.assertOwner(file, user.id);
-
-      // 原版要求必须带 sys:restore_uri 标记，否则拒绝恢复 —— 没有它就不知道该还原到哪
-      const marks = await this.ctx.metadata.listByFile(file.id, false);
-      const mark = marks.find((m) => m.name === MetadataRestoreUri);
-      const original = mark ? URI.tryParse(mark.value) : null;
-      if (!original) {
-        // 兜底：兼容早期版本 / 异常遗留的脏数据 —— 没有 restore_uri 也能还原
-        // （落到根目录），避免用户被 403 永远卡在回收站里。正常路径不会走到这里。
-        const root = await this.ctx.files.ensureRoot(user.id);
-        await this.ctx.files.updateParent(file.id, root.id);
-        await this.invalidateDirList(user.id, root.id);
-        await this.ctx.metadata.remove(file.id, MetadataRestoreUri).catch(() => undefined);
-        await this.ctx.metadata.remove(file.id, MetadataExpectedCollectTime).catch(() => undefined);
-        const restored = await this.ctx.files.byId(file.id);
-        if (restored) {
-          await new SearchService(this.ctx).indexFile(restored).catch(() => undefined);
-        }
-        continue;
-      }
-
-      // 目标目录 = 原路径的父目录。原目录也已被删的话，兜底还原到根目录，
-      // 而不是把文件永久卡在回收站里。
-      let dstDir = await this.resolve(original.parent());
-      if (!dstDir) {
-        dstDir = await this.ctx.files.ensureRoot(user.id);
-      }
-
-      // 回收站里 name 是随机串，恢复时还原成原始文件名
-      const originalName = original.name;
-      const conflict = await this.ctx.files.childByName(dstDir.id, originalName);
-      if (conflict && conflict.id !== file.id) throw Err.objectExist();
-
-      await this.ctx.files.updateParent(file.id, dstDir.id, originalName);
-      await this.invalidateDirList(user.id, dstDir.id);
-      await this.ctx.metadata.remove(file.id, MetadataRestoreUri);
-      await this.ctx.metadata.remove(file.id, MetadataExpectedCollectTime);
-
-      // 恢复后重建全文索引（软删时剔除过）
-      const restored = await this.ctx.files.byId(file.id);
-      if (restored) {
-        await new SearchService(this.ctx).indexFile(restored).catch(() => undefined);
-      }
+      if (uri.fsType !== FileSystemType.Trash) throw Err.fileNotFound();
+      await this.restoreOne(await this.mustResolve(uri));
     }
+  }
+
+  private async restoreOne(file: FileRow, destination?: FileRow, newName?: string): Promise<void> {
+    const uid = this.ctx.requireUser().id;
+    if (!this.isInTrash(file) || file.owner_id !== uid) throw Err.fileNotFound();
+    const marks = await this.ctx.metadata.listByFile(file.id, false);
+    const mark = marks.find(m => m.name === MetadataRestoreUri);
+    const original = mark ? URI.tryParse(mark.value) : null;
+    // Old rows may lack a usable restore marker. Only personal paths may
+    // select a parent. Missing or replaced directories fall back to the root.
+    const valid = original?.fsType === FileSystemType.My && !original.id &&
+      !original.isRoot && original.elements.every(part => !validateName(part));
+    const name = newName ?? (valid ? original.name : file.name);
+    const nameError = validateName(name);
+    if (nameError) throw new AppError(CodeIllegalObjectName, nameError);
+    let parent = destination ?? (valid ? await this.ctx.files.resolvePath(uid, original.parent().elements) : null);
+    if (!parent || parent.type !== FileType.Folder || parent.is_symbolic || parent.owner_id !== uid) {
+      if (destination) throw Err.noPermission();
+      parent = await this.ctx.files.ensureRoot(uid);
+    }
+    if (await this.ctx.files.childByName(parent.id, name)) throw Err.objectExist();
+    const restored = await this.ctx.files.restoreFromTrash(file, parent.id, name);
+    if (!restored) throw Err.fileNotFound();
+    await this.invalidateDirList(uid, parent.id);
+    await this.ctx.metadata.remove(file.id, MetadataExpectedCollectTime);
+    await this.ctx.metadata.remove(file.id, MetadataRestoreUri);
+    await new SearchService(this.ctx).indexFile(restored).catch(() => undefined);
   }
 
   /**

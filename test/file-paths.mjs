@@ -36,16 +36,23 @@ const files = new FileRepo(async (strings, ...args) => {
 });
 const owner = { id: 1, status: 'active', group: { id: 1 } };
 const visitor = { id: 2, group: { id: 2 } };
+const marks = new Map();
 const ctx = {
   files, env: {}, user: owner, requireUser() { return this.user; },
   withUser(user) { return { ...this, user }; },
-  users: { byIdWithGroup: async () => owner },
+  users: { byIdWithGroup: async () => owner, byId: async () => owner },
   shares: { infoBundle: async id => ({ owner, ownerGroup: { permissions: new Uint8Array([4]) },
     file: await files.byId(3), share: { id, user_shares: 1, props: { writable: id === 42 } } }) },
   viewerPermissions: async () => ({ enabled: () => true }),
-  settings: { get: () => '{"file_create":false,"file_rename":false,"move_to":false}' },
+  settings: { get: () => '{"file_create":false,"file_rename":false,"move_to":false,"move_to_trash":false}',
+    fts: { enabled: false } },
   codec: { decodeShareID: Number, encodeFileID: String },
-  resolvePolicy: async () => ({ id: 7 }), metadata: { upsert: async () => {} },
+  resolvePolicy: async () => ({ id: 7 }),
+  metadata: {
+    async upsert(id, name, value) { marks.set(id, { ...marks.get(id), [name]: value }); },
+    async listByFile(id) { return Object.entries(marks.get(id) ?? {}).map(([name, value]) => ({ name, value })); },
+    async remove(id, name) { if (marks.has(id)) delete marks.get(id)[name]; },
+  },
 };
 const fs = new FileSystemService(ctx);
 const guest = new FileSystemService({ ...ctx, user: visitor });
@@ -94,4 +101,70 @@ test('a stale second source ID prevents the first item of a batch from moving', 
   await assert.rejects(fs.moveOrCopy([URI.my('/first'), URI.my('/second')], URI.my('/nested'),
     false, undefined, [a.id, b.id + 1]), /Source file changed/);
   assert.equal((await files.byId(a.id)).file_children, 1);
+});
+test('display and recovery preserve literal percent escapes, hash signs and Unicode', async () => {
+  const parent = await files.create({ ownerId: 1, parentId: 1, name: '100% # 中文', type: 1 });
+  const item = await files.create({ ownerId: 1, parentId: parent.id, name: 'a%20b#1.txt', type: 0 });
+  const uri = URI.my().join(parent.name, item.name);
+  assert.equal((await fs.buildFileResponse(item)).path, uri.toString());
+  await fs.delete([uri]);
+  const discarded = await files.byId(item.id);
+  const saved = marks.get(item.id)['sys:restore_uri'];
+  assert.equal(saved, uri.toString());
+  assert.equal(fs.displayNameOf(discarded, await ctx.metadata.listByFile(item.id)), item.name);
+  await fs.restore([URI.trash(discarded.name)]);
+  assert.equal((await fs.mustResolve(uri)).id, item.id);
+});
+test('a share URI survives reserved characters in its password', () => {
+  const uri = URI.share('42', 'p%20@ss:/#?').child('a # b');
+  const parsed = URI.parse(uri.toString());
+  assert.equal(parsed.password, uri.password);
+  assert.equal(parsed.name, 'a # b');
+});
+test('moving out of trash restores the display name and clears both trash markers', async () => {
+  const item = await files.create({ ownerId: 1, parentId: 1, name: 'report.txt', type: 0 });
+  await fs.delete([URI.my('/report.txt')]);
+  const discarded = await files.byId(item.id);
+  await ctx.metadata.upsert(item.id, 'sys:expected_collect_time', '100');
+  await fs.moveOrCopy([URI.trash(discarded.name)], URI.my('/nested'), false);
+  assert.equal((await files.byId(item.id)).name, 'report.txt');
+  assert.equal((await files.byId(item.id)).file_children, 5);
+  assert.deepEqual(await ctx.metadata.listByFile(item.id), []);
+  assert.equal(await files.restoreFromTrash(discarded, 1, 'moved-again.txt'), null);
+  assert.equal((await files.byId(item.id)).file_children, 5);
+});
+test('a name conflict leaves the trash entry and restore marker intact', async () => {
+  const item = await files.create({ ownerId: 1, parentId: 1, name: 'duplicate.txt', type: 0 });
+  await fs.delete([URI.my('/duplicate.txt')]);
+  const trash = URI.trash((await files.byId(item.id)).name);
+  const other = await files.create({ ownerId: 1, parentId: 1, name: 'duplicate.txt', type: 0 });
+  await assert.rejects(fs.moveOrCopy([trash], URI.my(), false));
+  assert.equal((await fs.mustResolve(trash)).id, item.id);
+  assert.equal((await files.childByName(1, 'duplicate.txt')).id, other.id);
+  assert.equal(marks.get(item.id)['sys:restore_uri'], 'cloudreve://my/duplicate.txt');
+});
+test('restore falls back to root if a file now occupies the original parent path', async () => {
+  const old = await files.create({ ownerId: 1, parentId: 1, name: 'former', type: 1 });
+  const item = await files.create({ ownerId: 1, parentId: old.id, name: 'back.txt', type: 0 });
+  await fs.delete([URI.my('/former/back.txt')]);
+  await files.rename(old.id, 'renamed-parent');
+  await files.create({ ownerId: 1, parentId: 1, name: 'former', type: 0 });
+  await fs.restore([URI.trash((await files.byId(item.id)).name)]);
+  assert.equal((await files.byId(item.id)).file_children, 1);
+});
+test('create protects lifecycle metadata while accepting a legitimate share shortcut', async () => {
+  for (const key of ['sys:restore_uri', 'sys:expected_collect_time', 'sys:upload_session_id']) {
+    await assert.rejects(fs.create(URI.my('/managed'), 'file', { metadata: { [key]: 'value' } }), /Reserved/);
+    assert.equal(await files.childByName(1, 'managed'), null);
+  }
+  const shortcut = await fs.create(URI.my('/shared-link'), 'folder', {
+    metadata: { 'sys:shared_redirect': 'cloudreve://42@share/', 'sys:shared_owner': 'owner' },
+  });
+  assert.equal((await files.byId(Number(shortcut.id))).is_symbolic, true);
+});
+test('batch failures identify the path without returning share credentials or query data', async () => {
+  const uri = URI.share('43', 'fixture-secret').child('nested').withQuery(new URLSearchParams('q=filter-text'));
+  await assert.rejects(guest.delete([uri, uri]), e =>
+    e.message.includes('nested') && e.message.includes('read-only') &&
+    !e.message.includes('fixture-secret') && !e.message.includes('filter-text'));
 });
