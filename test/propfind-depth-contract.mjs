@@ -61,7 +61,8 @@ check(
 // --- 6. href 不能双重编码（历史坑）---
 check(
   '子项 href 用未编码的父路径拼接',
-  /davChildHref\(decodedPath\(uri\)/.test(code) && /davChildHref\(dir\.decoded/.test(code),
+  code.includes('clientPath(root, decodedPath(uri))') &&
+    code.includes('davChildHref(visiblePath,') && code.includes('davChildHref(clientPath(root, dir.decoded),'),
 );
 
 // --- 7. 单个子目录读失败不应让整次请求失败 ---
