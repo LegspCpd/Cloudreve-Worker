@@ -51,10 +51,13 @@ try {
   check('/dav → 根', resolveDavTarget('cloudreve://my', '/dav')?.path, '/');
   check('/dav/ → 根', resolveDavTarget('cloudreve://my', '/dav/')?.path, '/');
   check('/dav/a/b', resolveDavTarget('cloudreve://my', '/dav/a/b')?.path, '/a/b');
+  check('prefix requires a path boundary', resolveDavTarget('cloudreve://my', '/davother'), null);
+  check('literal percent survives decoding', resolveDavTarget('cloudreve://my', '/dav/a%2520b')?.name, 'a%20b');
+  check('URI round trip keeps delimiters', resolveDavTarget('cloudreve://my', '/dav/%23%3F')?.toString(), 'cloudreve://my/%23%3F');
   check('/dav/a/ 去尾斜杠', resolveDavTarget('cloudreve://my', '/dav/a/')?.path, '/a');
-  check('中文解码', resolveDavTarget('cloudreve://my', '/dav/%E4%B8%AD%E6%96%87')?.path, '/中文');
-  check('空格解码', resolveDavTarget('cloudreve://my', '/dav/a%20b')?.path, '/a b');
-  check('加号不进路径（不当空格）', resolveDavTarget('cloudreve://my', '/dav/a+b')?.path, '/a+b');
+  check('中文解码', resolveDavTarget('cloudreve://my', '/dav/%E4%B8%AD%E6%96%87')?.name, '中文');
+  check('空格解码', resolveDavTarget('cloudreve://my', '/dav/a%20b')?.name, 'a b');
+  check('加号不进路径（不当空格）', resolveDavTarget('cloudreve://my', '/dav/a+b')?.name, 'a+b');
   check('重复斜杠折叠', resolveDavTarget('cloudreve://my', '/dav//a///b')?.path, '/a/b');
   check('. 被丢弃', resolveDavTarget('cloudreve://my', '/dav/./a')?.path, '/a');
 

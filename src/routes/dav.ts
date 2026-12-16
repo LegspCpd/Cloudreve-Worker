@@ -57,7 +57,7 @@ import {
   CodePolicyNotAllowed,
   CodeRootProtected,
 } from '../lib/errors';
-import { DAV_PREFIX, davChildHref, davHref, davRelPath, resolveDavTarget, safeDecode } from '../lib/davPath';
+import { davChildHref, davHref, davRelPath, resolveDavPath, resolveDavTarget } from '../lib/davPath';
 import { readBytesLimited } from '../lib/bodyLimit';
 import {
   acquireDavLock,
@@ -333,7 +333,7 @@ davRoutes.use('*', async (c, next) => {
   }
 
   const full = await ctx.users.byIdWithGroup(hit.account.owner_id);
-  if (!full) return c.body(null, 401);
+  if (!full || full.status !== 'active') return c.body(null, 401);
   if (!permissionsOf(full.group).enabled(GroupPermission.WebDAV)) return c.body(null, 403);
 
   // 只读账号禁写方法。两道闸门：账号自身设了只读，或所在用户组设了只读
@@ -364,6 +364,10 @@ function davAccountOf(c: AppRequest): DavAccountRow {
 function targetUri(c: AppRequest): URI | null {
   // 路径解析与穿越防护都在 lib/davPath.ts（可单测），这里只负责取账号与 pathname。
   return resolveDavTarget(davAccountOf(c).uri, new URL(c.req.url).pathname);
+}
+
+function isMountRoot(c: AppRequest, uri: URI): boolean {
+  return decodedPath(uri) === accountBasePath(c);
 }
 
 /**
@@ -965,17 +969,11 @@ davRoutes.on(['GET', 'HEAD'], '*', async (c) => {
       orderBy: 'name',
       orderDirection: 'asc',
     });
-    // href 必须是**站内路径**（/dav/…）。之前直接拼 `uri.path`，出来是
-    // `cloudreve://my/…`，浏览器点进去是未知协议，等于列表全是死链。
-    const base = uri.path
-      .split('/')
-      .filter(Boolean)
-      .map((seg) => encodeURIComponent(seg))
-      .join('/');
+    const base = davRelPath(decodedPath(uri), accountBasePath(c));
     const items = list.files
       .map((f) => {
         const isDir = f.type === FileType.Folder;
-        const href = `${DAV_PREFIX}/${base ? `${base}/` : ''}${encodeURIComponent(f.name)}${isDir ? '/' : ''}`;
+        const href = davChildHref(base, f.name, isDir);
         return `<li><a href="${escapeXml(href)}">${escapeXml(f.name)}${isDir ? '/' : ''}</a></li>`;
       })
       .join('');
@@ -1036,7 +1034,7 @@ davRoutes.on('PUT', '*', async (c) => {
   const ctx = ctxOf(c);
   const uri = targetUri(c);
   if (!uri) return c.body(null, 404);
-  if (!uri.elements.length) return c.body(null, 405); // 不能写根目录
+  if (isMountRoot(c, uri)) return c.body(null, 405); // 不能写根目录
   // 账号开了「阻止上传系统文件」时拒绝 `.` 开头的名称（如 `._foo` / `.DS_Store`，
   // 对应上游 pkg/webdav handlePut 的 DavAccountDisableSysFiles 检查）。
   if (
@@ -1105,7 +1103,7 @@ davRoutes.on('MKCOL', '*', async (c) => {
   const ctx = ctxOf(c);
   const uri = targetUri(c);
   if (!uri) return c.body(null, 404);
-  if (!uri.elements.length) return c.body(null, 405);
+  if (isMountRoot(c, uri)) return c.body(null, 405);
   if (
     new BooleanSet(davAccountOf(c).options).enabled(DAV_OPT_DISABLE_SYS_FILES) &&
     uri.name.startsWith('.')
@@ -1130,7 +1128,7 @@ davRoutes.on('MKCOL', '*', async (c) => {
 davRoutes.on('DELETE', '*', async (c) => {
   const ctx = ctxOf(c);
   const uri = targetUri(c);
-  if (!uri || !uri.elements.length) return c.body(null, 403); // 不能删根
+  if (!uri || isMountRoot(c, uri)) return c.body(null, 403); // 不能删根
 
   const fs = new FileSystemService(ctx);
   // 删目录时，树内子孙上的锁同样要求携带 token（RFC 4918 §7.5）
@@ -1156,7 +1154,7 @@ davRoutes.on('DELETE', '*', async (c) => {
 davRoutes.on(['COPY', 'MOVE'], '*', async (c) => {
   const ctx = ctxOf(c);
   const srcUri = targetUri(c);
-  if (!srcUri || !srcUri.elements.length) return c.body(null, 403);
+  if (!srcUri || isMountRoot(c, srcUri)) return c.body(null, 403);
 
   const destHeader = c.req.header('Destination');
   if (!destHeader) return c.body(null, 400);
@@ -1171,21 +1169,11 @@ davRoutes.on(['COPY', 'MOVE'], '*', async (c) => {
   }
   const selfHost = new URL(c.req.url).host.toLowerCase();
   if (destUrl.host.toLowerCase() !== selfHost) return c.body(null, 502);
-  const destPath = destUrl.pathname;
-  if (!destPath.startsWith(DAV_PREFIX)) return c.body(null, 502);
-
-  const account = davAccountOf(c);
-  const base = URI.tryParse(account.uri);
+  const base = URI.tryParse(davAccountOf(c).uri);
   if (!base || (base.fsType !== 'my' && base.fsType !== 'share')) return c.body(null, 403);
-  const rel = safeDecode(destPath.slice(DAV_PREFIX.length));
-  if (rel === null) return c.body(null, 400);
-  const dstUri = base.withPath(
-    (base.path.replace(/\/+$/, '') + '/' + rel.replace(/^\/+/, '')).replace(/\/{2,}/g, '/'),
-  );
-  // 同样校验目标仍在账号根内，防止通过 Destination 头做路径穿越。
-  if (base.path !== '/' && dstUri.path !== base.path && !dstUri.path.startsWith(base.path + '/')) {
-    return c.body(null, 403);
-  }
+  const dstUri = resolveDavPath(base, destUrl.pathname);
+  if (typeof dstUri === 'number') return c.body(null, dstUri);
+  if (isMountRoot(c, dstUri)) return c.body(null, 403);
 
   const fs = new FileSystemService(ctx);
   const isCopy = c.req.method === 'COPY';
@@ -1267,7 +1255,7 @@ davRoutes.on('PROPPATCH', '*', async (c) => {
   if (!uri) return c.body(null, 404);
   const blocked = await lockedWriteResponse(c, [uri]);
   if (blocked) return blocked;
-  const href = `${DAV_PREFIX}${uri.path}`;
+  const href = davHref(davRelPath(decodedPath(uri), accountBasePath(c)), new URL(c.req.url).pathname.endsWith('/'));
   const xml =
     `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">` +
     `<D:response><D:href>${escapeXml(href)}</D:href>` +
@@ -1580,6 +1568,7 @@ davRoutes.on('LOCK', '*', async (c) => {
     let file = await fs.resolve(uri);
     let created = false;
     if (!file) {
+      if (isMountRoot(c, uri)) return c.body(null, 409);
       // RFC 4918 §7.3：锁一个还不存在的 URL → 先建一个空资源
       try {
         await fs.create(uri, 'file', { errOnConflict: true });
