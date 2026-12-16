@@ -1944,6 +1944,23 @@ export class FileRepo {
     return rows[0] ? normalizeFile(rows[0]) : null;
   }
 
+  /** Match the exact trash entry. A retry must not move an already restored
+   * file or an entry that has been trashed again under another name. */
+  async restoreFromTrash(file: FileRow, parentId: number, name: string): Promise<FileRow | null> {
+    const rows = await this.sql`
+      WITH parent AS (
+        SELECT id FROM files WHERE id = ${parentId} AND owner_id = ${file.owner_id}
+          AND type = 1 AND NOT is_symbolic AND (file_children IS NOT NULL OR name = '')
+        FOR SHARE
+      )
+      UPDATE files f SET file_children = parent.id, name = ${name}, updated_at = now()
+      FROM parent WHERE f.id = ${file.id} AND f.owner_id = ${file.owner_id}
+        AND f.file_children IS NULL AND f.name <> '' AND f.name = ${file.name}
+      RETURNING f.*
+    ` as Record<string, unknown>[];
+    return rows[0] ? normalizeFile(rows[0]) : null;
+  }
+
   async updateParent(id: number, parentId: number | null, newName?: string): Promise<void> {
     await this.sql`
       UPDATE files SET file_children = ${parentId}, name = COALESCE(${newName ?? null}::text, name),

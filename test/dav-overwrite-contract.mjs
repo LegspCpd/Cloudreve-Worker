@@ -20,7 +20,7 @@ const sql = async (strings, ...values) => {
   if (typeof strings === 'string') return (await db.query(strings, values[0])).rows;
   return (await db.query(strings.reduce((s, part, i) => s + (i ? '$' + i : '') + part, ''), values)).rows;
 };
-for (const file of ['0001_init', '0017_entity_encryption']) {
+for (const file of ['0001_init', '0003_dav_passkey', '0017_entity_encryption', '0026_audit_v4b']) {
   await db.exec(await readFile('migrations/' + file + '.sql', 'utf8'));
 }
 await db.exec(`
@@ -52,7 +52,7 @@ beforeEach(async () => {
       VALUES (0,'new',5,1,1,1),(0,'old',4,1,1,1);
     INSERT INTO files(type,name,owner_id,size,primary_entity,file_children,storage_policy_files)
       VALUES (0,'a',1,5,1,10,1),(0,'b',1,4,2,10,1);
-    INSERT INTO file_entities VALUES (1,1),(2,2);
+    INSERT INTO file_entities VALUES (1,1,1,5),(2,2,1,4);
   `);
   src = await files.byId(1);
   dst = await files.byId(2);
