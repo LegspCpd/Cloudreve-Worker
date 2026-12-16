@@ -10,13 +10,16 @@ await build({ stdin: { resolveDir: process.cwd(), contents: `
   export * from './src/db/repo';
   export { FileSystemService } from './src/services/fs';
   export { ShareService } from './src/services/share';
+  export { URI } from './src/services/uri';
 ` }, outfile, bundle: true, platform: 'node', format: 'esm', packages: 'external',
   alias: { 'cloudflare:sockets': './src/esa/socket-stub.ts' } });
-const { EntityRepo, FileRepo, UserRepo, ShareRepo, FileSystemService, ShareService } = await import(pathToFileURL(outfile));
+const { EntityRepo, FileRepo, UserRepo, ShareRepo, FileSystemService, ShareService, URI } = await import(pathToFileURL(outfile));
 const db = new PGlite();
 after(() => db.close());
-const sql = async (strings, ...values) => (await db.query(
-  strings.reduce((s, part, i) => s + (i ? '$' + i : '') + part, ''), values)).rows;
+const sql = async (strings, ...values) => {
+  if (typeof strings === 'string') return (await db.query(strings, values[0])).rows;
+  return (await db.query(strings.reduce((s, part, i) => s + (i ? '$' + i : '') + part, ''), values)).rows;
+};
 for (const file of ['0001_init', '0017_entity_encryption']) {
   await db.exec(await readFile('migrations/' + file + '.sql', 'utf8'));
 }
@@ -161,6 +164,79 @@ test('batch deletion removes all links and combines creator and recipient refund
   assert.deepEqual((await sql`SELECT storage FROM users`).map(r => Number(r.storage)), [0,0]);
 });
 
+const owner = { id: 1, group: { id: 1 } };
+function personalFiles(deleted, permitted = true) {
+  return new FileSystemService({
+    ...ctx, env: {}, user: owner, requireUser: () => owner,
+    requireGroupPermission() { if (!permitted) throw Error('advanced delete denied'); },
+    driverFor: () => ({ delete: async keys => { deleted.push(...keys); } }),
+    settings: { ...ctx.settings, get: () => '{"delete_file":false}' },
+  });
+}
+const permanent = { unlinkOnly: true, skipSoftDelete: true };
+test('unlink removes records and refunds storage without issuing a storage delete, even on cleanup', async () => {
+  await db.exec('UPDATE users SET storage=17 WHERE id=1');
+  const deleted = [];
+  const personal = personalFiles(deleted);
+  await personal.delete([URI.my('/shared.txt')], permanent);
+  assert.deepEqual(deleted, []);
+  assert.equal(await files.byId(30), null);
+  assert.deepEqual(await counts(), []);
+  assert.equal(Number((await sql`SELECT storage FROM users WHERE id=1`)[0].storage), 0);
+  assert.equal(await personal.collectStaleEntities(), 0);
+  assert.deepEqual(deleted, []);
+});
+test('an interrupted unlink leaves no orphan for background deletion', async () => {
+  const deleted = [];
+  const personal = personalFiles(deleted);
+  const result = await entities.purgeFiles([30], true);
+  assert.deepEqual(result.garbage, []);
+  await db.exec("UPDATE entities SET updated_at=now()-interval '2 days'");
+  await personal.collectStaleEntities();
+  assert.deepEqual(deleted, []);
+  assert.deepEqual(await counts(), []);
+});
+test('unlink on a folder keeps shared content linked and a subsequent normal purge deletes it once', async () => {
+  await save();
+  await db.exec("INSERT INTO files(id,type,name,owner_id,file_children) VALUES (40,1,'folder',1,10); UPDATE files SET file_children=40 WHERE id=30");
+  const deleted = [];
+  const personal = personalFiles(deleted);
+  await personal.delete([URI.my('/folder')], permanent);
+  assert.deepEqual(deleted, []);
+  assert.equal(await files.byId(30), null);
+  assert.equal(await files.byId(40), null);
+  assert.deepEqual(await counts(), [1]);
+  assert.equal((await copy()).primary_entity, 2);
+  await personal.purgeByIds([(await copy()).id]);
+  assert.deepEqual(deleted, ['current']);
+  assert.equal(await usage(), 0);
+});
+test('mixed shares cannot skip the group check or partially unlink personal files', async () => {
+  const deleted = [];
+  const personal = personalFiles(deleted, false);
+  await assert.rejects(personal.delete([URI.my('/shared.txt')], permanent), /denied/);
+  for (const allowed of [false, true]) {
+    await assert.rejects(personalFiles(deleted, allowed).delete([URI.my('/shared.txt'), URI.share('1')], permanent));
+    assert.ok(await files.byId(30));
+    assert.deepEqual(deleted, []);
+  }
+});
+test('ordinary permanent deletion still removes the physical objects', async () => {
+  const deleted = [];
+  await personalFiles(deleted).delete([URI.my('/shared.txt')], { skipSoftDelete: true });
+  assert.deepEqual(deleted.sort(), ['current','old','thumb']);
+});
+test('unlink cannot silently turn a soft delete into a purge, and works on existing trash', async () => {
+  const deleted = [];
+  const personal = personalFiles(deleted);
+  await assert.rejects(personal.delete([URI.my('/shared.txt')], { unlinkOnly: true }), /permanent/);
+  assert.equal((await files.byId(30)).file_children, 10);
+  await db.exec("UPDATE files SET file_children=NULL,name='discarded' WHERE id=30");
+  await personal.delete([URI.trash('/discarded')], { unlinkOnly: true });
+  assert.equal(await files.byId(30), null);
+  assert.deepEqual(deleted, []);
+});
+
 if (process.env.INCLUDE_PG === '1') {
   test('concurrent purge requests cannot release the other copy on native PostgreSQL', async () => {
     const { withLocalDatabase } = await import('../scripts/fixtures/local-postgres.mjs');
@@ -186,6 +262,18 @@ if (process.env.INCLUDE_PG === '1') {
       const last = await remove(2);
       assert.equal(last.flatMap(r => r.garbage).length, 1);
       assert.deepEqual(last.flatMap(r => r.refunded), [1]);
+      assert.equal(Number((await pg`SELECT storage FROM users`)[0].storage), 0);
+      await pg.unsafe(`
+        INSERT INTO entities(type,source,size,reference_count,storage_policy_entities,created_by)
+          VALUES (0,'keep',4,2,1,1);
+        INSERT INTO files(type,name,owner_id,size,primary_entity) VALUES (0,'a',1,4,2),(0,'b',1,4,2);
+        INSERT INTO file_entities VALUES (3,2),(4,2);
+        UPDATE users SET storage=4;
+      `).simple();
+      const unlink = await Promise.all([3,4].map(id => repo.purgeFiles([id], true)));
+      assert.deepEqual(unlink.flatMap(r => r.garbage), []);
+      assert.deepEqual(unlink.flatMap(r => r.refunded), [1]);
+      assert.equal(await repo.byId(2), null);
       assert.equal(Number((await pg`SELECT storage FROM users`)[0].storage), 0);
     });
   });

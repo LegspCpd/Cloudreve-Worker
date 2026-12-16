@@ -1984,8 +1984,12 @@ export class FileSystemService {
     // 不能通过一条分享链接触发（属主自己删的才走 purge 分支）。
     const anyShare = uris.some((u) => u.fsType === FileSystemType.Share);
 
-    if (options.unlinkOnly && !anyShare) {
+    if (options.unlinkOnly) {
       this.ctx.requireGroupPermission(GroupPermission.AdvanceDelete, 'Advanced delete is not allowed');
+      if (anyShare) throw Err.noPermission();
+      if (!options.skipSoftDelete && uris.some(uri => uri.fsType !== FileSystemType.Trash)) {
+        throw Err.param('Unlink requires permanent deletion');
+      }
     }
 
     const errors: string[] = [];
@@ -2012,14 +2016,14 @@ export class FileSystemService {
 
         if (this.isInTrash(file)) {
           // 已在回收站中的再删一次 = 彻底删除
-          await this.purge(file);
-          logAudit(this.ctx, 'delete_file', userId, { name: file.name, purge: true });
+          await this.purge(file, options.unlinkOnly);
+          logAudit(this.ctx, 'delete_file', userId, { name: file.name, purge: true, unlink: options.unlinkOnly });
           continue;
         }
 
         if (options.skipSoftDelete) {
-          await this.purge(file);
-          logAudit(this.ctx, 'delete_file', userId, { name: file.name, purge: true });
+          await this.purge(file, options.unlinkOnly);
+          logAudit(this.ctx, 'delete_file', userId, { name: file.name, purge: true, unlink: options.unlinkOnly });
         } else {
           await this.softDeleteFile(file);
           logAudit(this.ctx, 'move_to_trash', userId, { name: file.name });
@@ -2107,7 +2111,7 @@ export class FileSystemService {
    * 翻页找子节点，一帧的子树处理完才轮到这一帧自己的目录行 —— 保证任何时刻
    * 中断，库里剩下的都是一棵结构完整的子树，下次重试能接着删。
    */
-  private async purgeMany(rootIds: number[]): Promise<void> {
+  private async purgeMany(rootIds: number[], unlinkOnly = false): Promise<void> {
     if (rootIds.length === 0) return;
 
     const rows = await this.ctx.files.byIds(rootIds);
@@ -2123,7 +2127,7 @@ export class FileSystemService {
       (parentIds, afterId, limit) => this.ctx.files.listChildrenForDelete(parentIds, afterId, limit),
       roots,
     )) {
-      await this.purgeBatch(batch);
+      await this.purgeBatch(batch, unlinkOnly);
     }
   }
 
@@ -2134,14 +2138,14 @@ export class FileSystemService {
    * 按存储策略分组批量删（原版 `lo.GroupBy` + `lo.Chunk(..., 100)`），容量回冲
    * 按用户合并 —— 逐实体删会直接把子请求预算烧穿。
    */
-  private async purgeBatch(ids: number[]): Promise<void> {
+  private async purgeBatch(ids: number[], unlinkOnly = false): Promise<void> {
     if (ids.length === 0) return;
 
     // Finish dependent cleanup before touching any shared reference counts.
     await this.ctx.metadata.removeAllForFiles(ids);
     await this.ctx.directLinks.deleteByFileIds(ids);
     await this.ctx.shares.softDeleteByFileIds(ids);
-    const { garbage, refunded } = await this.ctx.entities.purgeFiles(ids);
+    const { garbage, refunded } = await this.ctx.entities.purgeFiles(ids, unlinkOnly);
     await Promise.all(refunded.map(uid => evictUserCache(uid).catch(() => {})));
 
     if (garbage.length > 0) {
@@ -2175,8 +2179,8 @@ export class FileSystemService {
     await new SearchService(this.ctx).deleteByFileIds(ids);
   }
 
-  private async purge(file: FileRow): Promise<void> {
-    await this.purgeMany([file.id]);
+  private async purge(file: FileRow, unlinkOnly = false): Promise<void> {
+    await this.purgeMany([file.id], unlinkOnly);
     await this.invalidateDirList(file.owner_id, file.file_children);
   }
 

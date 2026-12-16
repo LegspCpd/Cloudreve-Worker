@@ -63,7 +63,7 @@ const check = (label, ok, detail) => {
   check('create 后失效', /file_create[\s\S]{0,300}invalidateDirList/.test(code));
   check('rename 后失效', /buildFileResponse\(updated![\s\S]{0,200}invalidateDirList/.test(code) || /invalidateDirList[\s\S]{0,200}buildFileResponse\(updated!/.test(code));
   check('删除后失效', /moveToTrash\(\[file.id\]\);\s+await this\.invalidateDirList/.test(code) &&
-    /purgeMany\(\[file.id\]\);\s+await this\.invalidateDirList/.test(code));
+    /purgeMany\(\[file.id\], unlinkOnly\);\s+await this\.invalidateDirList/.test(code));
 
   // 上传路径（UploadService.createSession 建完文件行）也要失效 —— 这是维护者
   // 明确指出的漏点：上传不走 fs.create，之前没有任何失效调用。

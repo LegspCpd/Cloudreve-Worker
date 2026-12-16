@@ -850,7 +850,11 @@ fileRoutes.delete('/', async (c) => {
     unlink?: boolean;
     skip_soft_delete?: boolean;
   };
-  if (!body.uris?.length) return fail(c, Err.param('uris is required'));
+  if (!Array.isArray(body?.uris) || !body.uris.length) return fail(c, Err.param('uris is required'));
+  if ((body.unlink !== undefined && typeof body.unlink !== 'boolean') ||
+      (body.skip_soft_delete !== undefined && typeof body.skip_soft_delete !== 'boolean')) {
+    return fail(c, Err.param('Deletion options must be boolean'));
+  }
   // 批量上限：与其它 uris 端点保持一致。缺了它，一个请求就能让边缘把
   // 每条 URI 各做一次解析/查库（/metadata 还是 for 循环逐个写），
   // 既放大延迟也放大连接占用。
