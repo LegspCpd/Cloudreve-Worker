@@ -2560,7 +2560,7 @@ export class EntityRepo {
    * the links from the statement snapshot before ON DELETE CASCADE, while
    * RETURNING excludes files already deleted by a concurrent purge or retry.
    */
-  async purgeFiles(fileIds: number[]): Promise<{ garbage: EntityRow[]; refunded: number[] }> {
+  async purgeFiles(fileIds: number[], unlinkOnly = false): Promise<{ garbage: EntityRow[]; refunded: number[] }> {
     if (!fileIds.length) return { garbage: [], refunded: [] };
     const rows = await this.sql`
       WITH removed AS (
@@ -2569,9 +2569,19 @@ export class EntityRepo {
         SELECT fe.entity_id, count(*)::int AS n
         FROM file_entities fe JOIN removed r ON r.id = fe.file_id
         GROUP BY fe.entity_id
+      ), targets AS (
+        SELECT e.id, e.size, refs.n, (${unlinkOnly}::boolean AND e.reference_count <= refs.n) AS unlink
+        FROM entities e JOIN refs ON e.id = refs.entity_id
+        WHERE e.reference_count > 0 AND e.deleted_at IS NULL
+        ORDER BY e.id FOR UPDATE OF e
+      ), unlinked AS (
+        -- Do not leave zero-reference rows for cron to delete from storage
+        -- if the request stops immediately after committing this statement.
+        DELETE FROM entities e USING targets t WHERE e.id = t.id AND t.unlink
+        RETURNING e.created_by, e.size
       ), released AS (
-        UPDATE entities e SET reference_count = GREATEST(0, e.reference_count - refs.n), updated_at = now()
-        FROM refs WHERE e.id = refs.entity_id AND e.reference_count > 0 AND e.deleted_at IS NULL
+        UPDATE entities e SET reference_count = GREATEST(0, e.reference_count - t.n), updated_at = now()
+        FROM targets t WHERE e.id = t.id AND NOT t.unlink
         RETURNING e.*
       ), credits AS (
         SELECT fe.quota_owner AS uid, fe.quota_amount AS size
