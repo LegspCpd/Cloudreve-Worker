@@ -51,7 +51,7 @@ import {
   CodeParentNotExist,
   CodePolicyNotAllowed,
 } from '../lib/errors';
-import { DAV_PREFIX, davChildHref, davHref, resolveDavTarget, safeDecode } from '../lib/davPath';
+import { davChildHref, davHref, resolveDavPath, resolveDavTarget } from '../lib/davPath';
 import { readBytesLimited } from '../lib/bodyLimit';
 import {
   acquireDavLock,
@@ -258,7 +258,7 @@ async function cachedDavAccount(
 davRoutes.use('*', async (c, next) => {
   // 裸 `/dav`（不带尾斜杠）**不做重定向**，直接当根目录处理。
   // Hono 的 `app.route('/dav', …)` 本来就同时匹配 `/dav` 与 `/dav/*`，而
-  // `targetUri()` 把 `/dav` 解析成「根」，`hrefFor()` 对目录统一补尾斜杠，
+  // `targetUri()` 把 `/dav` 解析成「根」，`davHref()` 对目录统一补尾斜杠，
   // 所以客户端拿到的是标准形状。
   // 不能改成 301：多数客户端（curl、部分 Android/Go 客户端）对 301 会按
   // RFC 7231 把非 GET 方法降级成 GET，PROPFIND 收到 301 就变成 GET 首页 —— 
@@ -304,7 +304,7 @@ davRoutes.use('*', async (c, next) => {
   }
 
   const full = await ctx.users.byIdWithGroup(hit.account.owner_id);
-  if (!full) return c.body(null, 401);
+  if (!full || full.status !== 'active') return c.body(null, 401);
   if (!permissionsOf(full.group).enabled(GroupPermission.WebDAV)) return c.body(null, 403);
 
   // 只读账号禁写方法。两道闸门：账号自身设了只读，或所在用户组设了只读
@@ -616,9 +616,19 @@ async function readStreamCapped(body: ReadableStream, cap: number): Promise<Uint
   return out;
 }
 
-/** `<D:href>`：实现与两条硬要求见 lib/davPath.ts 的 `davHref`。 */
-function hrefFor(target: URI, isDir: boolean): string {
-  return davHref(target.path, isDir);
+/** Storage and locks use the full decoded path. Clients only see the part
+ * below their mount, including when a lock covers it from an ancestor. */
+function mountRoot(c: AppRequest): string {
+  return decodedPath(URI.parse(davAccountOf(c).uri));
+}
+
+function clientPath(root: string, path: string): string {
+  if (root === '/') return path;
+  return path.startsWith(root + '/') ? path.slice(root.length) : '/';
+}
+
+function isMountRoot(c: AppRequest, uri: URI): boolean {
+  return decodedPath(uri) === mountRoot(c);
 }
 
 davRoutes.on('OPTIONS', '*', (c) => {
@@ -667,17 +677,19 @@ davRoutes.on('PROPFIND', '*', async (c) => {
   // 展示用途，允许 5 秒延迟（走 colo 缓存）；写操作校验永远读 DB。
   // DB 抖动时退化为「看不到锁」，不能让 PROPFIND 整个 500。
   const activeLocks = await loadDavLocks(ctx.sql, davAccountOf(c).owner_id, true).catch(() => []);
+  const root = mountRoot(c);
+  const visiblePath = clientPath(root, decodedPath(uri));
   const lockDiscoveryFor = (path: string): string => {
     const covering = activeLocks.filter((l) => lockCovers(l.path, l.depth, path));
     if (covering.length === 0) return '<D:lockdiscovery/>';
-    return lockDiscoveryXml(covering);
+    return lockDiscoveryXml(covering, root);
   };
 
   responses.push(
     davResponseXml({
       // 集合统一带尾斜杠（Windows 对不带斜杠的集合报「找不到网络路径」；
       // 请求 /dav 与响应 /dav/ 的差异 Alist 等服务器同样存在，客户端都接受）。
-      href: hrefFor(uri, isDir),
+      href: davHref(visiblePath, isDir),
       displayName: file.name || '/',
       isCollection: isDir,
       size: Number(file.size ?? 0),
@@ -713,7 +725,7 @@ davRoutes.on('PROPFIND', '*', async (c) => {
         davResponseXml({
           // ⚠️ 不能用 childUri.path：它已经被 encode 过一次，再编码就是双重编码
           // （中文/空格名字的 href 会变成 %25E7%2585… → 客户端 404）
-          href: davChildHref(decodedPath(uri), item.name, childIsDir),
+          href: davChildHref(visiblePath, item.name, childIsDir),
           displayName: item.name,
           isCollection: childIsDir,
           size: Number(item.size ?? 0),
@@ -762,7 +774,7 @@ davRoutes.on('PROPFIND', '*', async (c) => {
           const itemIsDir = item.type === FileType.Folder;
           responses.push(
             davResponseXml({
-              href: davChildHref(dir.decoded, item.name, itemIsDir),
+              href: davChildHref(clientPath(root, dir.decoded), item.name, itemIsDir),
               displayName: item.name,
               isCollection: itemIsDir,
               size: Number(item.size ?? 0),
@@ -828,17 +840,11 @@ davRoutes.on(['GET', 'HEAD'], '*', async (c) => {
       orderBy: 'name',
       orderDirection: 'asc',
     });
-    // href 必须是**站内路径**（/dav/…）。之前直接拼 `uri.path`，出来是
-    // `cloudreve://my/…`，浏览器点进去是未知协议，等于列表全是死链。
-    const base = uri.path
-      .split('/')
-      .filter(Boolean)
-      .map((seg) => encodeURIComponent(seg))
-      .join('/');
+    const base = clientPath(mountRoot(c), decodedPath(uri));
     const items = list.files
       .map((f) => {
         const isDir = f.type === FileType.Folder;
-        const href = `${DAV_PREFIX}/${base ? `${base}/` : ''}${encodeURIComponent(f.name)}${isDir ? '/' : ''}`;
+        const href = davChildHref(base, f.name, isDir);
         return `<li><a href="${escapeXml(href)}">${escapeXml(f.name)}${isDir ? '/' : ''}</a></li>`;
       })
       .join('');
@@ -890,7 +896,7 @@ davRoutes.on('PUT', '*', async (c) => {
   const ctx = ctxOf(c);
   const uri = targetUri(c);
   if (!uri) return c.body(null, 404);
-  if (!uri.elements.length) return c.body(null, 405); // 不能写根目录
+  if (isMountRoot(c, uri)) return c.body(null, 405); // 不能写根目录
 
   const fs = new FileSystemService(ctx);
   const upload = new UploadService(ctx, fs);
@@ -951,7 +957,7 @@ davRoutes.on('MKCOL', '*', async (c) => {
   const ctx = ctxOf(c);
   const uri = targetUri(c);
   if (!uri) return c.body(null, 404);
-  if (!uri.elements.length) return c.body(null, 405);
+  if (isMountRoot(c, uri)) return c.body(null, 405);
 
   const fs = new FileSystemService(ctx);
   const blocked = await lockedWriteResponse(c, [uri]);
@@ -970,7 +976,7 @@ davRoutes.on('MKCOL', '*', async (c) => {
 davRoutes.on('DELETE', '*', async (c) => {
   const ctx = ctxOf(c);
   const uri = targetUri(c);
-  if (!uri || !uri.elements.length) return c.body(null, 403); // 不能删根
+  if (!uri || isMountRoot(c, uri)) return c.body(null, 403); // 不能删根
 
   const fs = new FileSystemService(ctx);
   // 删目录时，树内子孙上的锁同样要求携带 token（RFC 4918 §7.5）
@@ -989,7 +995,7 @@ davRoutes.on('DELETE', '*', async (c) => {
 davRoutes.on(['COPY', 'MOVE'], '*', async (c) => {
   const ctx = ctxOf(c);
   const srcUri = targetUri(c);
-  if (!srcUri || !srcUri.elements.length) return c.body(null, 403);
+  if (!srcUri || isMountRoot(c, srcUri)) return c.body(null, 403);
 
   const destHeader = c.req.header('Destination');
   if (!destHeader) return c.body(null, 400);
@@ -1004,21 +1010,11 @@ davRoutes.on(['COPY', 'MOVE'], '*', async (c) => {
   }
   const selfHost = new URL(c.req.url).host.toLowerCase();
   if (destUrl.host.toLowerCase() !== selfHost) return c.body(null, 502);
-  const destPath = destUrl.pathname;
-  if (!destPath.startsWith(DAV_PREFIX)) return c.body(null, 502);
-
-  const account = davAccountOf(c);
-  const base = URI.tryParse(account.uri);
+  const base = URI.tryParse(davAccountOf(c).uri);
   if (!base || (base.fsType !== 'my' && base.fsType !== 'share')) return c.body(null, 403);
-  const rel = safeDecode(destPath.slice(DAV_PREFIX.length));
-  if (rel === null) return c.body(null, 400);
-  const dstUri = base.withPath(
-    (base.path.replace(/\/+$/, '') + '/' + rel.replace(/^\/+/, '')).replace(/\/{2,}/g, '/'),
-  );
-  // 同样校验目标仍在账号根内，防止通过 Destination 头做路径穿越。
-  if (base.path !== '/' && dstUri.path !== base.path && !dstUri.path.startsWith(base.path + '/')) {
-    return c.body(null, 403);
-  }
+  const dstUri = resolveDavPath(base, destUrl.pathname);
+  if (typeof dstUri === 'number') return c.body(null, dstUri);
+  if (dstUri.path === base.path) return c.body(null, 403);
 
   const fs = new FileSystemService(ctx);
   const isCopy = c.req.method === 'COPY';
@@ -1043,32 +1039,20 @@ davRoutes.on(['COPY', 'MOVE'], '*', async (c) => {
     // Created），与上游 performCopyMove 一致。
     const dstExists = dst !== null;
 
-    // 目标语义（RFC 4918 + 上游 handleCopyMove）：
-    //   dst 是目录  → 目标落在 dst/<src.name>
-    //   dst 是文件  → Overwrite=T 先删，再落到 dst.parent()/src.name
-    //   dst 不存在 → dst.parent() 是落点，最后一段是新名字
-    let targetParent: URI;
-    let targetName = srcUri.name;
-    // 覆盖模式下「待删除的旧目标」：先复制成功再删，见下方说明。
-    let overwriteTarget: URI | null = null;
-    if (dst && isFolderRow(fs, dst)) {
-      targetParent = dstUri;
-    } else if (dst) {
-      if (!overwrite) return c.body(null, 412);
-      // ⚠️ 不能在这里 skipSoftDelete 删掉目标：那是**永久删除**（释放实体、
-      // 删物理对象、退配额），而紧接着的 moveOrCopy 完全可能失败（容量不足；
-      // 507、存储报错、名称冲突 412）——那时用户既没得到新文件，也没了旧文件。
-      // 正确顺序：先写到临时名，成功后再删目标、把临时名改成目标名。
-      // 注册待删目标，复制成功后再处理。
-      overwriteTarget = dstUri;
-      targetParent = dstUri.parent();
-      // 覆盖时落点就是 Destination 自己（不是源文件名）：把 a.txt 覆盖成 b.txt
-      // 的结果必须是 b.txt，否则「另存为」会静默变成同目录多出一个 a.txt。
-      targetName = dstUri.name;
-    } else {
-      targetParent = dstUri.parent();
-      targetName = dstUri.name;
+    if (dst && !overwrite) return c.body(null, 412);
+    if (dst && dst.id === src.id) return c.body(null, 403);
+
+    // Existing files require a guarded replacement even for a same-directory
+    // MOVE. A writable share does not grant permanent replacement rights.
+    if (dst && !isFolderRow(fs, dst)) {
+      if (base.fsType !== 'my') return c.body(null, 403);
+      if (isFolderRow(fs, src)) return c.body(null, 409);
+      await fs.replaceDavFile(src, dst, isCopy);
+      if (!isCopy) await moveLockRoots(c, decodedPath(srcUri), decodedPath(dstUri));
+      return c.body(null, 204);
     }
+    const targetParent = dst ? dstUri : dstUri.parent();
+    const targetName = dst ? srcUri.name : dstUri.name;
 
     // 父目录必须存在且是目录（否则 409）
     const parent = await fs.resolve(targetParent);
@@ -1076,37 +1060,13 @@ davRoutes.on(['COPY', 'MOVE'], '*', async (c) => {
 
     // 同目录 MOVE 改名：走 rename（少几次查询，且它自带同名冲突校验）。
     if (!isCopy && targetParent.path === srcUri.parent().path) {
-      await fs.rename(srcUri, targetName);
+      await fs.rename(srcUri, targetName, src.id);
       // 锁跟着资源走（RFC 4918 §7.5）
       await moveLockRoots(c, decodedPath(srcUri), decodedPath(targetParent.child(targetName)));
       return c.body(null, dstExists ? 204 : 201);
     }
 
-    // `destName` 一步到位。之前是「先按原名落、再 rename 成目标名」，同目录
-    // COPY 另存为新名字时前半步会撞到源文件自己（`(parent, name)` 唯一），
-    // 直接 412 —— 也就是「复制一份」永远失败。
-    // 覆盖模式：目标占着最终名字，先复制到临时名，成功后再换。
-    const finalName = overwriteTarget ? `${targetName}.cr-overwrite-${Date.now()}` : targetName;
-    await fs.moveOrCopy([srcUri], targetParent, isCopy, finalName);
-
-    if (overwriteTarget) {
-      // 复制已经成功落到临时名，现在才删除旧目标并改名 —— 顺序反了就会
-      // 在复制失败时丢掉用户的文件（见上面 overwriteTarget 的说明）。
-      try {
-        await fs.delete([overwriteTarget], { skipSoftDelete: true });
-        await fs.rename(targetParent.child(finalName), targetName);
-      } catch (e) {
-        // 删旧目标或改名失败：临时副本还在，别把它留成垃圾。
-        // 只记错误类型与码 —— 路径来自请求，DAV 的 Destination 允许带
-        // userinfo，把整个错误对象打进日志会泄漏凭据。
-        await fs.delete([targetParent.child(finalName)], { skipSoftDelete: true }).catch((cleanupErr) => {
-          const name = cleanupErr instanceof Error ? cleanupErr.name : typeof cleanupErr;
-          const code = (cleanupErr as { code?: unknown })?.code;
-          console.error('webdav overwrite cleanup failed:', name, typeof code === 'number' ? code : '');
-        });
-        throw e;
-      }
-    }
+    await fs.moveOrCopy([srcUri], targetParent, isCopy, targetName, [src.id]);
 
     if (!isCopy) {
       await moveLockRoots(c, decodedPath(srcUri), decodedPath(targetParent.child(targetName)));
@@ -1119,7 +1079,7 @@ davRoutes.on(['COPY', 'MOVE'], '*', async (c) => {
     if (code === CodeParentNotExist) return c.body(null, 409);
     if (code === CodeInsufficientCapacity) return c.body(null, 507);
     if (code === CodeLockConflict) return c.body(null, 423);
-    if (code === CodeOwnerOnly) return c.body(null, 403);
+    if (code === CodeOwnerOnly || code === CodeNoPermissionErr) return c.body(null, 403);
     if (code === CodeFileNotFound) return c.body(null, 404);
     console.error('webdav copy/move failed', e);
     return c.body(null, 409);
@@ -1133,7 +1093,7 @@ davRoutes.on('PROPPATCH', '*', async (c) => {
   if (!uri) return c.body(null, 404);
   const blocked = await lockedWriteResponse(c, [uri]);
   if (blocked) return blocked;
-  const href = `${DAV_PREFIX}${uri.path}`;
+  const href = davHref(clientPath(mountRoot(c), decodedPath(uri)), new URL(c.req.url).pathname.endsWith('/'));
   const xml =
     `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">` +
     `<D:response><D:href>${escapeXml(href)}</D:href>` +
@@ -1285,7 +1245,7 @@ function ifAssertsToken(lists: IfList[], token: string): boolean {
 }
 
 /** 单个 <D:activelock>（RFC 4918 §14.11）。 */
-function activelockXml(lock: DavLock): string {
+function activelockXml(lock: DavLock, root: string): string {
   const remaining = Math.max(0, Math.round((lock.expiresAt - Date.now()) / 1000));
   return (
     '<D:activelock>' +
@@ -1295,20 +1255,20 @@ function activelockXml(lock: DavLock): string {
     (lock.owner ? `<D:owner>${lock.owner}</D:owner>` : '') +
     `<D:timeout>Second-${remaining}</D:timeout>` +
     `<D:locktoken><D:href>opaquelocktoken:${lock.token}</D:href></D:locktoken>` +
-    `<D:lockroot><D:href>${escapeXml(pathHref(lock.path, lock.isDir))}</D:href></D:lockroot>` +
+    `<D:lockroot><D:href>${escapeXml(pathHref(clientPath(root, lock.path), lock.isDir))}</D:href></D:lockroot>` +
     '</D:activelock>'
   );
 }
 
-function lockDiscoveryXml(locks: DavLock[]): string {
+function lockDiscoveryXml(locks: DavLock[], root: string): string {
   if (locks.length === 0) return '<D:lockdiscovery/>';
-  return `<D:lockdiscovery>${locks.map(activelockXml).join('')}</D:lockdiscovery>`;
+  return `<D:lockdiscovery>${locks.map(lock => activelockXml(lock, root)).join('')}</D:lockdiscovery>`;
 }
 
 function lockResponse(c: AppRequest, lock: DavLock, status: 200 | 201): Response {
   const xml =
     '<?xml version="1.0" encoding="utf-8"?><D:prop xmlns:D="DAV:">' +
-    lockDiscoveryXml([lock]) +
+    lockDiscoveryXml([lock], mountRoot(c)) +
     '</D:prop>';
   const remaining = Math.max(0, Math.round((lock.expiresAt - Date.now()) / 1000));
   return c.body(xml, status, {
@@ -1438,6 +1398,7 @@ davRoutes.on('LOCK', '*', async (c) => {
     let file = await fs.resolve(uri);
     let created = false;
     if (!file) {
+      if (isMountRoot(c, uri)) return c.body(null, 409);
       // RFC 4918 §7.3：锁一个还不存在的 URL → 先建一个空资源
       try {
         await fs.create(uri, 'file', { errOnConflict: true });

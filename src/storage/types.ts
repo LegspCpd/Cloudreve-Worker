@@ -7,6 +7,28 @@
  *   - 新增 `get`，用于服务端代理下载时把对象以流的形式取回。
  */
 import type { StoragePolicyRow, PolicySetting } from '../db/types';
+import { PolicyType } from '../lib/boolset';
+
+/** An agent can write its own disk or a direct upload URL. Worker-only
+ * bindings and relay-only policies must stay on the Worker. */
+export function canWriteTaskOutput(policy: StoragePolicyRow, nodeId: number): boolean {
+  switch (policy.type) {
+    case PolicyType.Local:
+    case PolicyType.Remote:
+      return policy.node_id === nodeId;
+    case PolicyType.S3:
+      return !!policy.access_key;
+    case PolicyType.Oss:
+    case PolicyType.Cos:
+    case PolicyType.Obs:
+    case PolicyType.Ks3:
+    case PolicyType.Qiniu:
+    case PolicyType.OneDrive:
+      return true;
+    default:
+      return false;
+  }
+}
 
 /** 上传请求：一次上传会话需要知道的全部信息。 */
 export interface UploadRequest {
@@ -48,14 +70,9 @@ export interface UploadSession {
   /** 创建会话时目标文件是否已存在（决定收尾时是新建还是新版本） */
   newFileCreated: boolean;
   mimeType: string;
-  /**
-   * 会话是从「可写分享」里发起的。
-   *
-   * 这种会话的 `uid` 是**分享属主**（文件要落在属主配额和属主目录下），
-   * 但写分片、取消会话的是访客 —— 所以那些方法里的
-   * `session.uid === 当前用户` 校验对它不成立，改成认会话 ID + 回调密钥。
-   */
+  /** A share's owner pays for storage. Only the initiating visitor can mutate the session. */
   viaShare?: boolean;
+  uploaderId?: number;
   /**
    * 由哪个从节点发起（`/slave/statelessUpload/prepare` 写入）。
    *

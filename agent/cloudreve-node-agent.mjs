@@ -27,6 +27,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import http from 'node:http';
 import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 
@@ -295,8 +296,8 @@ async function masterRpc(masterSiteUrl, method, path, payload, nodeId) {
     ...(payload === undefined ? {} : { body: bodyText }),
   });
   const json = await res.json().catch(() => null);
-  if (!json) throw new Error(`master returned HTTP ${res.status} (non-JSON)`);
-  if ((json.code ?? 0) !== 0) throw new Error(`master returns code ${json.code}: ${json.msg ?? ''}`);
+  if (!res.ok || !json) throw new Error(`master returned HTTP ${res.status}`);
+  if (json.code !== 0) throw new Error(`master returns code ${json.code}: ${json.msg ?? ''}`);
   return json.data;
 }
 
@@ -543,13 +544,15 @@ async function safeFetch(raw, init = {}) {
 /** 远端文件大小：HEAD 拿不到就用 Range 探测（CDN 常见）。全部走 safeFetch。 */
 async function remoteSize(url) {
   const head = await safeFetch(url, { method: 'HEAD' }).catch(() => null);
-  let size = Number(head?.headers.get('content-length') ?? 0);
-  if (size > 0) return size;
-  const probe = await safeFetch(url, { method: 'GET', headers: { Range: 'bytes=0-0' } }).catch(() => null);
-  const range = probe?.headers.get('content-range');
-  const total = range ? Number(range.split('/')[1]) : 0;
-  if (total > 0) return total;
-  return Number(probe?.headers.get('content-length') ?? 0);
+  const size = head?.ok ? Number(head.headers.get('content-length')) : 0;
+  if (Number.isSafeInteger(size) && size > 0) return size;
+  const probe = await safeFetch(url, { method: 'GET', headers: { Range: 'bytes=0-0' } });
+  await probe.body?.cancel();
+  if (!probe.ok) return 0;
+  const total = probe.status === 206
+    ? Number(probe.headers.get('content-range')?.split('/')[1])
+    : Number(probe.headers.get('content-length'));
+  return Number.isSafeInteger(total) && total > 0 ? total : 0;
 }
 // [agent-ssrf-block:end]
 
@@ -561,62 +564,22 @@ function startTask(type, stateRaw) {
   console.log(`[node-agent] 接任务 #${id} ${type}`);
 
   (async () => {
-    let sessionId = null;
-    let abs = null;
     try {
       if (type === 'remote_download') {
-        // 先取到会话 id，失败时才能通知主站放弃
         const st = JSON.parse(stateRaw);
-        assertSafeRemoteUrl(st.url);
         const size = await remoteSize(st.url);
         if (!size) throw new Error('remote file size is unknown');
-        const session = await masterRpc(st.master_site_url, 'PUT', 'statelessUpload/prepare', {
-          upload_request: { props: { uri: st.dst, size } },
-          user_id: st.user_id,
-        }, st.node_id);
-        sessionId = session?.Props?.UploadSessionID ?? null;
-        const savePath = session?.Props?.SavePath;
-        if (!savePath || !sessionId) throw new Error('master did not return a usable upload session');
-
-        abs = resolveInRoot(savePath);
-        await fsp.mkdir(path.dirname(abs), { recursive: true });
-        const controller = new AbortController();
-        const res = await safeFetch(st.url, { signal: controller.signal });
-        if (!res.ok || !res.body) throw new Error(`failed to fetch remote file: HTTP ${res.status}`);
-        // 流式计数 + 硬上限：恶意源站可以声明小 Content-Length 然后
-        // 无限吐数据，等写完再 stat 对比就晚了 —— 磁盘已经被写满。
-        // 超过声明 size（+1MB 容差）立刻中止连接。
-        const MAX_OVERSHOOT = 1 << 20;
-        let seen = 0;
-        const counter = new Transform({
-          transform(chunk, _enc, cb) {
-            seen += chunk.length;
-            if (seen > size + MAX_OVERSHOOT) {
-              controller.abort();
-              cb(new Error(`remote sent more than the declared ${size} bytes`));
-              return;
-            }
-            cb(null, chunk);
-          },
+        await withTaskUpload(st, size, undefined, async (session) => {
+          const tmp = tmpPathFor(`download_${id}`);
+          try {
+            const res = await safeFetch(st.url);
+            const written = await saveResponse(res, tmp, size);
+            if (written !== size) throw new Error(`downloaded ${written} bytes but expected ${size}`);
+            await publishTaskFile(st, session, tmp, size);
+          } finally {
+            await fsp.rm(tmp, { force: true }).catch(() => {});
+          }
         });
-        // fetch 的 body 是 web ReadableStream，没有 .pipe —— 要转成 Node 流
-        await new Promise((resolve, reject) => {
-          const out = fs.createWriteStream(abs);
-          Readable.fromWeb(res.body).pipe(counter).pipe(out);
-          out.on('finish', resolve);
-          out.on('error', reject);
-        });
-        const written = (await fsp.stat(abs)).size;
-        if (written !== size) throw new Error(`downloaded ${written} bytes but expected ${size}`);
-
-        await masterRpc(
-          st.master_site_url,
-          'POST',
-          'statelessUpload/complete',
-          { upload_session: { Props: { UploadSessionID: sessionId } }, user_id: st.user_id },
-          st.node_id,
-        );
-        console.log(`[node-agent] 远程下载完成 ${st.url} → ${savePath}（${size} B）`);
       } else if (type === 'transcode') {
         await runTranscodeTask(JSON.parse(stateRaw), id);
       } else {
@@ -625,30 +588,12 @@ function startTask(type, stateRaw) {
       const t = tasks.get(id);
       if (t) t.status = 'completed';
     } catch (err) {
-      // 失败清理：不删的话每次下载失败都在磁盘留一个孤儿文件
-      if (abs) {
-        await fsp.rm(abs, { force: true }).catch(() => {});
-      }
       const t = tasks.get(id);
       if (t) {
         t.status = 'error';
         t.error = err.message;
       }
       console.error(`[node-agent] 任务 #${id} 失败：`, err.message);
-      if (sessionId) {
-        try {
-          const st = JSON.parse(stateRaw);
-          await masterRpc(
-            st.master_site_url,
-            'POST',
-            'statelessUpload/failed',
-            { upload_session: { Props: { UploadSessionID: sessionId } }, user_id: st.user_id },
-            st.node_id,
-          );
-        } catch {
-          /* 通知失败不影响任务状态 */
-        }
-      }
     }
   })();
 
@@ -662,10 +607,127 @@ function startTask(type, stateRaw) {
 /** 按画质档取目标高度（与主站 WorkflowService.TRANSCODE_PRESETS 一致）。 */
 const TRANSCODE_PRESETS = { '480p': 480, '720p': 720, '1080p': 1080 };
 
-/** 一次性清理函数注册表：进程退出 / 任务失败时兜底删临时文件。 */
 function tmpPathFor(name) {
-  // 统一放 ROOT 下，避免部署盘 /tmp 与数据盘分离导致跨盘 rename 或权限问题
-  return path.join(ROOT, `_transcode_tmp_${process.pid}_${name}`);
+  return path.join(ROOT, `_task_tmp_${crypto.randomUUID()}_${name}`);
+}
+
+async function saveResponse(res, file, maxBytes) {
+  if (!res.ok || !res.body) throw new Error(`source returned HTTP ${res.status}`);
+  let seen = 0;
+  const limit = new Transform({
+    transform(chunk, _encoding, cb) {
+      seen += chunk.length;
+      if (seen > maxBytes) return cb(new Error(`source exceeds ${maxBytes} bytes`));
+      cb(null, chunk);
+    },
+  });
+  // Propagate source and counter errors and close the file before cleanup.
+  await pipeline(Readable.fromWeb(res.body), limit, fs.createWriteStream(file, { flags: 'wx' }));
+  return seen;
+}
+
+async function withTaskUpload(st, size, mimeType, write) {
+  const session = await masterRpc(st.master_site_url, 'PUT', 'statelessUpload/prepare', {
+    upload_request: { props: { uri: st.dst, size, mime_type: mimeType } },
+    user_id: st.user_id,
+  }, st.node_id);
+  const sessionId = session?.Props?.UploadSessionID;
+  if (!sessionId) throw new Error('master did not return a usable upload session');
+  try {
+    await write(session);
+  } catch (error) {
+    await masterRpc(st.master_site_url, 'POST', 'statelessUpload/failed', {
+      upload_session: { Props: { UploadSessionID: sessionId } }, user_id: st.user_id,
+    }, st.node_id).catch(() => {});
+    throw error;
+  }
+}
+
+// ETags are opaque values in XML text, never markup. Keep quotes intact.
+const xmlTextEntities = { '&': '&amp;', '<': '&lt;', '>': '&gt;' };
+function partETag(value) {
+  return value.replace(/[&<>]/g, ch => xmlTextEntities[ch]);
+}
+
+// Some providers send whitespace while assembling the object, then an XML
+// error with HTTP 200. Require the result itself to be the complete envelope.
+function hasCompletedMerge(xml) {
+  const body = xml.trim().replace(/^<\?xml\s[^?]*\?>\s*/, '');
+  const root = /^<((?:[\w.-]+:)?CompleteMultipartUploadResult)(?:\s[^<>]*?)?(\/?)>/.exec(body);
+  if (!root) return false;
+  if (root[2]) return root[0].length === body.length;
+  return body.endsWith('</' + root[1] + '>');
+}
+
+async function publishTaskFile(st, session, file, size) {
+  const props = session.Props;
+  const sessionId = props.UploadSessionID;
+  if (!props.UploadUrls?.length) {
+    if (!props.SavePath || (props.Driver && !['local', 'remote'].includes(props.Driver))) {
+      throw new Error('task requires a direct upload policy or storage on this node');
+    }
+    const savePath = props.SavePath;
+    const abs = resolveInRoot(savePath);
+    await fsp.mkdir(path.dirname(abs), { recursive: true });
+    await fsp.rename(file, abs);
+    await masterRpc(st.master_site_url, 'POST', 'statelessUpload/complete', {
+      upload_session: { Props: { UploadSessionID: sessionId } }, user_id: st.user_id,
+    }, st.node_id);
+    sessions.delete(sessionId);
+    return;
+  }
+
+  const driver = props.Driver;
+  const drive = driver === 'onedrive';
+  const chunkSize = session.ChunkSize || size;
+  const count = Math.ceil(size / chunkSize);
+  if (!driver || !session.CallbackSecret || !Number.isSafeInteger(chunkSize) || chunkSize <= 0 ||
+      !Array.isArray(props.UploadUrls) || props.UploadUrls.length !== (drive ? 1 : count) ||
+      (!drive && !props.CompleteURL)) {
+    throw new Error('master returned incomplete direct upload credentials');
+  }
+  const parts = [];
+  const contentType = 'application/octet-stream';
+  for (let i = 0; i < count; i++) {
+    const start = i * chunkSize;
+    const end = Math.min(size, start + chunkSize) - 1;
+    const response = await fetch(props.UploadUrls[drive ? 0 : i], {
+      method: 'PUT', redirect: 'error', duplex: 'half',
+      body: fs.createReadStream(file, { start, end }),
+      headers: {
+        'Content-Type': contentType, 'Content-Length': String(end - start + 1),
+        ...(drive ? { 'Content-Range': `bytes ${start}-${end}/${size}` } : {}),
+      },
+    });
+    await response.body?.cancel();
+    if (!response.ok || (drive && (response.status === 202) !== (i + 1 < count))) {
+      throw new Error(`unexpected storage response for part ${i + 1}: HTTP ${response.status}`);
+    }
+    if (!drive) {
+      const tag = response.headers.get('etag');
+      if (!tag) throw new Error(`missing ETag for part ${i + 1}`);
+      const escaped = partETag(tag);
+      parts.push(`<Part><PartNumber>${i + 1}</PartNumber><ETag>${escaped}</ETag></Part>`);
+    }
+  }
+  if (!drive) {
+    const merge = await fetch(props.CompleteURL, {
+      method: 'POST', redirect: 'error', headers: { 'Content-Type': contentType },
+      body: `<CompleteMultipartUpload>${parts.join('')}</CompleteMultipartUpload>`,
+    });
+    // CompleteMultipartUpload can report a storage error inside an HTTP 200.
+    const xml = await merge.text();
+    if (!merge.ok || !hasCompletedMerge(xml)) {
+      throw new Error(`storage merge failed: HTTP ${merge.status}`);
+    }
+  }
+  const base = st.master_site_url.replace(/\/+$/, '');
+  const callbackUrl = `${base}/api/v4/callback/${driver}/${sessionId}/${session.CallbackSecret}`;
+  const callback = await fetch(callbackUrl, { method: driver === 'onedrive' ? 'POST' : 'GET', redirect: 'error' });
+  const result = await callback.json().catch(() => null);
+  if (!callback.ok || result?.code !== 0) {
+    throw new Error(`upload callback failed: HTTP ${callback.status}, code ${result?.code ?? 'unknown'}`);
+  }
 }
 
 function runFfmpeg(args) {
@@ -684,124 +746,32 @@ function runFfmpeg(args) {
   });
 }
 
-/**
- * 转码任务主体：
- *   1. safeFetch 下载源文件（流式 + 硬上限，SSRF 校验与远程下载同一套）；
- *   2. FFmpeg 转码（H.264 + AAC + faststart，产物 ≤5GB）；
- *   3. prepare 拿会话 —— S3 系直传策略返回 UploadUrls，产物 PUT 直接进
- *      存储桶后调 /callback/<driver>/... 转正；中转/节点策略写 SavePath
- *      后调 statelessUpload/complete（与远程下载同款）。
- * 全程不把产物留在节点磁盘：直传路径连落盘都发生在存储桶侧。
- */
 async function runTranscodeTask(st, taskId) {
   if (!ENABLE_TRANSCODE) {
     throw new Error('transcode is not enabled on this node (start with --enable-transcode)');
   }
-  const height = TRANSCODE_PRESETS[st.preset] ?? 720;
+  const height = Object.hasOwn(TRANSCODE_PRESETS, st.preset) ? TRANSCODE_PRESETS[st.preset] : 720;
   const srcPath = tmpPathFor(`src_${taskId}`);
   const outPath = tmpPathFor(`out_${taskId}.mp4`);
-
-  // 1. 下载源（safeFetch：SSRF 校验 + 逐跳重定向 + DNS 解析后校验）
-  console.log(`[node-agent] 转码任务 #${taskId}：下载源 ${st.src_url}`);
-  const controller = new AbortController();
-  const res = await safeFetch(st.src_url, { signal: controller.signal });
-  if (!res.ok || !res.body) throw new Error(`failed to fetch source: HTTP ${res.status}`);
-  let seen = 0;
-  const limit = new Transform({
-    transform(chunk, _enc, cb) {
-      seen += chunk.length;
-      if (seen > TRANSCODE_MAX_SOURCE_BYTES) {
-        controller.abort();
-        cb(new Error(`source exceeds ${TRANSCODE_MAX_SOURCE_BYTES} bytes`));
-        return;
-      }
-      cb(null, chunk);
-    },
-  });
-  await new Promise((resolve, reject) => {
-    const out = fs.createWriteStream(srcPath);
-    Readable.fromWeb(res.body).pipe(limit).pipe(out);
-    out.on('finish', resolve);
-    out.on('error', reject);
-  });
-  console.log(`[node-agent] 转码任务 #${taskId}：源文件 ${seen} B，开始 FFmpeg → ${height}p`);
-
-  // 2. FFmpeg 转码。faststart 把 moov 挪到文件头（网盘播放必须）；
-  //    音频统一转 AAC（源可能是 AC3/DTS，浏览器放不了）。
   try {
+    const res = await safeFetch(st.src_url);
+    const seen = await saveResponse(res, srcPath, TRANSCODE_MAX_SOURCE_BYTES);
+    console.log(`[node-agent] 转码任务 #${taskId}：源文件 ${seen} B，开始 FFmpeg → ${height}p`);
     await runFfmpeg([
-      '-y', '-i', srcPath,
+      '-nostdin', '-protocol_whitelist', 'file', '-i', srcPath,
       '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23',
-      '-vf', `scale=-2:'min(ih,${height})'`,
-      '-c:a', 'aac', '-b:a', '128k',
-      '-movflags', '+faststart',
+      '-vf', `scale=-2:'trunc(min(ih,${height})/2)*2'`,
+      '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart',
       outPath,
     ]);
+    const size = (await fsp.stat(outPath)).size;
+    if (!size || size > TRANSCODE_MAX_OUTPUT_BYTES) throw new Error(`invalid transcoded size: ${size}`);
+    await withTaskUpload(st, size, 'video/mp4', session => publishTaskFile(st, session, outPath, size));
   } finally {
     await fsp.rm(srcPath, { force: true }).catch(() => {});
-  }
-  const outSize = (await fsp.stat(outPath)).size;
-  if (outSize > TRANSCODE_MAX_OUTPUT_BYTES) {
-    throw new Error(`transcoded output is ${outSize} bytes, exceeding the ${TRANSCODE_MAX_OUTPUT_BYTES} byte single-PUT limit`);
-  }
-  console.log(`[node-agent] 转码任务 #${taskId}：FFmpeg 完成，产物 ${outSize} B，开始上传`);
-
-  // 3. 建上传会话。注意 prepare 走 masterRpc 的签名 RPC。
-  const session = await masterRpc(
-    st.master_site_url,
-    'PUT',
-    'statelessUpload/prepare',
-    {
-      upload_request: { props: { uri: st.dst, size: outSize, mime_type: 'video/mp4' } },
-      user_id: st.user_id,
-    },
-    st.node_id,
-  );
-  const props = session?.Props ?? {};
-  const sessionId = props.UploadSessionID;
-  if (!sessionId) throw new Error('master did not return a usable upload session');
-
-  if (Array.isArray(props.UploadUrls) && props.UploadUrls.length > 0) {
-    // 4a. 直传存储桶：单 PUT 预签名 URL。S3 系策略的回调按 driver 分路径，
-    //     OneDrive 是 POST、其余 GET（与官方前端发送方式一致）。
-    const putRes = await fetch(props.UploadUrls[0], {
-      method: 'PUT',
-      body: fs.createReadStream(outPath),
-      headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(outSize) },
-    });
-    if (!putRes.ok) {
-      throw new Error(`storage PUT failed: HTTP ${putRes.status}`);
-    }
-    const driver = String(props.Driver || 's3');
-    const base = String(st.master_site_url || '').replace(/\/+$/, '');
-    const callbackUrl = `${base}/api/v4/callback/${driver}/${sessionId}/${props.CallbackSecret}`;
-    const cbRes = await fetch(callbackUrl, { method: driver === 'onedrive' ? 'POST' : 'GET' });
-    if (!cbRes.ok) {
-      throw new Error(`upload callback failed: HTTP ${cbRes.status}`);
-    }
-    console.log(`[node-agent] 转码任务 #${taskId} 完成：产物已直传存储桶（${outSize} B）`);
-  } else {
-    // 4b. 中转/节点存储策略：产物写 SavePath，主站 statelessUpload/complete 转正。
-    const savePath = props.SavePath;
-    if (!savePath) throw new Error('master did not return a usable upload session');
-    const abs = resolveInRoot(savePath);
-    await fsp.mkdir(path.dirname(abs), { recursive: true });
-    await fsp.rename(outPath, abs).catch(async () => {
-      // 跨盘 rename 失败退化为复制
-      await fsp.copyFile(outPath, abs);
-      await fsp.rm(outPath, { force: true });
-    });
-    await masterRpc(
-      st.master_site_url,
-      'POST',
-      'statelessUpload/complete',
-      { upload_session: { Props: { UploadSessionID: sessionId } }, user_id: st.user_id },
-      st.node_id,
-    );
-    console.log(`[node-agent] 转码任务 #${taskId} 完成：${savePath}（${outSize} B）`);
+    await fsp.rm(outPath, { force: true }).catch(() => {});
   }
 }
-
 // ---------------------------------------------------------------------------
 // 路由
 // ---------------------------------------------------------------------------

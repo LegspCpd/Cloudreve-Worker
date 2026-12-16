@@ -166,13 +166,14 @@ fileRoutes.get('/info', async (c) => {
       const id = ctx.codec.decodeFileID(idHash);
       if (id === null) throw Err.fileNotFound();
       const target = await ctx.files.byId(id);
-      if (!target) throw Err.fileNotFound();
+      if (!target || target.owner_id !== ctx.requireUser().id) throw Err.fileNotFound();
       // 与原版 `GetFileInfoService.Get` 一致：id 先还原成 URI（`m.TraverseFile`），
       // 再交给 navigator 做权限校验 —— 否则就是凭 hashid 越权读元数据。
       const backUri = service.isInTrash(target)
         ? URI.trash(target.name)
         : URI.my(await service.pathOf(target));
       file = await service.mustResolve(backUri);
+      if (file.id !== id) throw Err.fileNotFound();
     } else {
       return fail(c, Err.param('uri or id is required'));
     }
@@ -849,7 +850,11 @@ fileRoutes.delete('/', async (c) => {
     unlink?: boolean;
     skip_soft_delete?: boolean;
   };
-  if (!body.uris?.length) return fail(c, Err.param('uris is required'));
+  if (!Array.isArray(body?.uris) || !body.uris.length) return fail(c, Err.param('uris is required'));
+  if ((body.unlink !== undefined && typeof body.unlink !== 'boolean') ||
+      (body.skip_soft_delete !== undefined && typeof body.skip_soft_delete !== 'boolean')) {
+    return fail(c, Err.param('Deletion options must be boolean'));
+  }
   // 批量上限：与其它 uris 端点保持一致。缺了它，一个请求就能让边缘把
   // 每条 URI 各做一次解析/查库（/metadata 还是 for 循环逐个写），
   // 既放大延迟也放大连接占用。
@@ -1067,7 +1072,7 @@ fileRoutes.delete('/upload', async (c) => {
   try {
     const service = new FileSystemService(ctx);
     const upload = new UploadService(ctx, service);
-    await upload.deleteSession(body.id, body.uri);
+    await upload.deleteSession(body.id);
     return ok(c);
   } catch (e) {
     return fail(c, e);

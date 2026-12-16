@@ -16,16 +16,21 @@ function check(label, ok, detail) {
   else { failed += 1; console.log('FAIL ' + label + (detail ? ' :: ' + detail : '')); }
 }
 
-// 1) 源码契约：transferOne 在搬移前判断共享并脱钩
+// The service must not detach a shared version or remove the original object
+// until storage and the guarded SQL publication have both succeeded.
+// test/transfer-storage.mjs also executes the complete path against PostgreSQL.
 {
   const src = readFileSync(path.join(ROOT, 'src/services/fs.ts'), 'utf8');
-  const i = src.indexOf('private async transferOne(');
-  const fn = i < 0 ? '' : src.slice(i, src.indexOf('async delete(uris', i));
-  check('找到 transferOne', fn.length > 0);
-  check('判断了共享实体', /reference_count\)\s*>\s*1/.test(fn));
-  check('共享时创建独立实体', /entities\.create\(/.test(fn));
-  check('把当前文件改成独占新实体', /updatePrimaryEntity\(file\.id, split\.id\)/.test(fn));
-  check('用的是 workingEntity 而非原始 entity', /workingEntity\.id/.test(fn));
+  const fn = src.slice(src.indexOf('private async transferOne('), src.indexOf('async delete(uris'));
+  const put = fn.indexOf('await newDriver.put(');
+  const verify = fn.indexOf('await newDriver.meta(');
+  const commit = fn.indexOf('await this.ctx.entities.commitTransfer(');
+  const remove = fn.indexOf('await oldDriver.delete(');
+  check('目标落盘后再确认大小', put > 0 && verify > put);
+  check('校验后才提交新实体或转移独占实体', commit > verify);
+  check('不提前修改引用', !/entities\.(create|release|unlinkFile)\(/.test(fn.slice(0, commit)));
+  check('只有独占转移成功才删除原对象', remove > commit &&
+    /if \(result === 'moved'\) \{\s*await oldDriver\.delete/.test(fn));
 }
 
 const db = new PGlite();

@@ -896,6 +896,7 @@ export class ShareService {
       throw Err.param('Destination is not a folder');
     }
 
+    if (dstFolder.is_symbolic || dstFolder.owner_id !== user.id) throw Err.noPermission();
     const conflict = await this.ctx.files.childByName(dstFolder.id, file!.name);
     if (conflict) throw Err.objectExist();
 
@@ -933,31 +934,9 @@ export class ShareService {
         }
       }
 
-      // 实体引用 +1，不产生新的物理对象（与原版复制语义一致）
-      const cloned = await this.ctx.files.create({
-        type: file!.type,
-        name: file!.name,
-        ownerId: user.id,
-        parentId: dstFolder.id,
-        size: file!.size,
-        policyId: file!.storage_policy_files,
-        props: file!.props ?? {},
-        // 加密标志跟着文件走：实体被复用（enc_meta 在实体上），但新文件行
-        // 也要标上，否则列表/详情不显示锁标，UI 与内容不一致。
-        encrypted: file!.encrypted,
-      });
-
-      if (file!.type === FileType.File && file!.primary_entity) {
-        const entities = await this.ctx.entities.listByFile(file!.id);
-        for (const e of entities) {
-          await this.ctx.entities.retain([e.id]);
-          await this.ctx.entities.linkFile(cloned.id, e.id);
-        }
-        await this.ctx.files.updatePrimaryEntity(cloned.id, file!.primary_entity);
+      if (!await this.ctx.files.saveSharedFile(file, user.id, dstFolder.id)) {
+        throw Err.param('Source file or destination changed while saving the share');
       }
-
-      // 配额已在上面原子预占（reserveShareDownload 同时 +downloads 并 -remain），
-      // 这里不能再 increment 一次，否则同一次转存被记两次。
     } catch (e) {
       if (reserved) {
         // 预占了容量但转存没完成：退还，别让用户凭空丢空间
@@ -972,6 +951,7 @@ export class ShareService {
       }
       throw e;
     }
+    await this.fs.invalidateDirList(user.id, dstFolder.id);
   }
 
   // -------------------------------------------------------------------------

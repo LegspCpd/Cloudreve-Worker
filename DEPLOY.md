@@ -169,7 +169,7 @@ node agent/cloudreve-node-agent.mjs --root /data/cloudreve --port 8666 --secret 
 
 **节点密钥要当管理员口令对待。** 拿到它就能在允许范围内替用户收发文件，所以：
 
-- **必配 `capabilities.allowed_users`**（节点编辑页的能力 JSON 里）。**不配就是拒绝**：节点密钥将无法代表任何用户（以前是「不配 = 全站有效」，密钥一泄漏就是任意用户可写）。写成用户 id 数组后只能操作列表里的用户，越界会拒绝并写 `slave_scope_denied` 审计；要保留旧的全局范围必须在数组里显式写 `"*"`。
+- **分派任务前配置 `settings.allowed_users`**。在节点的 `settings` 对象中加入 `"allowed_users": [7, 8]`，把示例值换成获准使用节点的用户数字 ID。`capabilities` 保留原有的 Base64 能力位。分派任务和处理回调都会核对用户范围，未配置时默认拒绝。只有明确允许节点代表全站用户时才使用 `["*"]`。旧版 JSON 格式的 `capabilities.allowed_users` 仍可用于回调，显式设置的新字段优先。
 - 轮换：从机换 `--secret` → 后台节点页把密钥改成新的 → 点测试。旧密钥立刻失效，不需要重启 Worker。
 - 别把 `--secret` 写进 systemd 单元文件明文（用 `EnvironmentFile` + `chmod 600`），也别让它出现在 shell history 里。
 - 审计页搜 `slave_upload_*` / `slave_scope_denied`，异常时段有记录就说明密钥可能外泄了。
@@ -411,7 +411,7 @@ Workers Builds 会在仓库有新提交时自动重新部署。你是 fork 的�
 | 报 `Invalid siteURL` | 站点地址每段都要带 `https://` |
 | Windows 挂载 WebDAV 说「位置不可用」 | `wrangler.toml` 的 `run_worker_first` 里**必须有 `/dav/*`**，不然静态层对 PROPFIND / PUT 直接回 405 |
 | 定时任务没跑 | Cloudflare → Worker → 触发器，看 Cron 在不在，或者手动触发一次。EdgeOne 这类 HTTP 调度走 `/api/v4/site/cron/tick`，**没配 `CRON_SECRET` 时该端点直接 403**，调度 URL 上要带 `?token=<secret>` |
-| 从节点上传突然全 403，提示 `allowed_users` | 不是节点坏了：安全修复后「未配置 = 拒绝」。给节点的 `capabilities` 补 `allowed_users: [用户id...]`，或显式写 `["*"]` 恢复旧的全局范围 |
+| 从节点上传提示 `allowed_users` | 检查节点的 `settings.allowed_users` 是否包含任务所属用户的数字 ID，并确认 `capabilities` 启用了对应的任务能力 |
 | 想清空重来 | 删掉 Neon 项目重建再改 `DATABASE_URL`，或者跑 `npm run kv:purge` 清缓存 |
 | 构建从一两分钟变八九分钟 | 前端没走预构建包、退回源码现构建了。先确认构建命令是 `npm install` 不是 `npm run build`，再看构建日志有没有「✅ 前端就绪（Release 预构建包）」这行 |
 

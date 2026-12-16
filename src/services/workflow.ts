@@ -353,41 +353,31 @@ export class WorkflowService {
       /^\d{1,3}(?:\.\d{1,3}){3}$/.test(dispatchHost) || dispatchHost.includes(':');
     const canDispatch =
       isIpLiteral || this.ctx.env.REMOTE_DOWNLOAD_ALLOW_SLAVE_DOMAIN === '1';
+    let dispatch: Awaited<ReturnType<typeof dispatchRemoteDownload>> = null;
     try {
-      const dispatch = canDispatch
+      dispatch = canDispatch && URI.tryParse(args.dst)?.fsType === FileSystemType.My
         ? await dispatchRemoteDownload(this.ctx.env, {
             taskId: task.id,
             userId: user.id,
+            policy: await this.ctx.preferredPolicy(),
             url: safeUrl,
             dst: args.dst,
           })
         : null;
-      if (dispatch) {
-        try {
-          await markDispatched(this.ctx, task.id, dispatch);
-          return (await this.ctx.tasks.byId(task.id))!;
-        } catch (e) {
-          // 节点已经在跑了，但主站没记下分派信息 → cron 永远不会同步它，
-          // 任务会永远停在 queued。这种情况必须显式置错，让用户能看到原因，
-          // 而不是看着一个永远不结束的任务。
-          const message = e instanceof Error ? e.message : String(e);
-          await this.ctx.tasks.updateStatus(task.id, 'error', {
-            summary: {
-              props: { src: args.url, dst: args.dst },
-              error: `Dispatched to node ${dispatch.nodeId} but failed to record it: ${message}`,
-            },
-          });
-          throw e;
-        }
-      }
     } catch (e) {
-      if (e instanceof AppError) throw e;
+      if (e instanceof AppError) {
+        await this.ctx.tasks.updateStatus(task.id, 'error', { error: e.message });
+        throw e;
+      }
       console.error(
         `remote download dispatch failed, falling back to in-request execution: ${
           e instanceof Error ? e.message : e
         }`,
       );
     }
+
+    // Once accepted, a recording failure must never start a second download.
+    if (dispatch) return this.recordDispatch(task.id, dispatch);
 
     try {
       // 先 HEAD 拿长度；拿不到就按流式未知长度处理（上传会话必须要一个确定长度，
@@ -470,7 +460,7 @@ export class WorkflowService {
    */
   async createTranscode(args: { uri: string; preset?: string }): Promise<TaskRow> {
     const user = this.ctx.requireUser();
-    const preset = args.preset && args.preset in WorkflowService.TRANSCODE_PRESETS
+    const preset = args.preset && Object.hasOwn(WorkflowService.TRANSCODE_PRESETS, args.preset)
       ? args.preset
       : '720p';
 
@@ -499,9 +489,10 @@ export class WorkflowService {
     // 产物落点：与源文件同目录，`<名>_<档位>.mp4`。目录名从源 uri 推，
     // 不让调用方自由指定（省掉一整套 dst 越权校验面）。
     const parentUri = uri.parent();
-    const dst = `${parentUri.toString().replace(/\/+$/, '')}/${validateName(
-      `${file.name.slice(0, file.name.length - ext.length - 1)}_${preset}.mp4`,
-    )}`;
+    const name = `${file.name.slice(0, file.name.length - ext.length - 1)}_${preset}.mp4`;
+    const nameError = validateName(name);
+    if (nameError) throw Err.param(nameError);
+    const dst = parentUri.withQuery(new URLSearchParams()).child(name).toString();
 
     const task = await this.ctx.tasks.create({
       type: 'transcode',
@@ -515,6 +506,7 @@ export class WorkflowService {
         taskId: task.id,
         userId: user.id,
         srcUrl,
+        policy: await this.ctx.preferredPolicy(),
         dst,
         preset,
         fileName: file.name,
@@ -527,15 +519,27 @@ export class WorkflowService {
     }
     if (!dispatch) {
       await this.ctx.tasks.updateStatus(task.id, 'error', {
-        error: 'No slave node with the transcode capability is available. Install FFmpeg on a node and enable the "transcode" capability flag.',
+        error: 'No eligible transcode node. Check the capability, allowed_users and destination storage policy.',
       });
       throw new AppError(
         CodeFeatureNotEnabled,
-        'Video transcoding requires a slave node with FFmpeg and the transcode capability',
+        'Video transcoding requires a slave node with FFmpeg, user permission and access to the destination storage policy',
       );
     }
-    await markDispatched(this.ctx, task.id, dispatch);
-    return (await this.ctx.tasks.byId(task.id))!;
+    return this.recordDispatch(task.id, dispatch);
+  }
+
+  private async recordDispatch(taskId: number, dispatch: { nodeId: number; nodeTaskId: number }): Promise<TaskRow> {
+    try {
+      await markDispatched(this.ctx, taskId, dispatch);
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      await this.ctx.tasks.updateStatus(taskId, 'error', {
+        error: `Dispatched to node ${dispatch.nodeId} but failed to record it: ${message}`,
+      });
+      throw e;
+    }
+    return (await this.ctx.tasks.byId(taskId))!;
   }
 
   // -------------------------------------------------------------------------
@@ -1256,7 +1260,7 @@ export class WorkflowService {
       }
     } catch (e) {
       // 失败要把占位实体清掉，否则用户目录里会留下一个 0 字节的幽灵文件
-      await upload.deleteSession(session.session_id, uri).catch(() => undefined);
+      await upload.deleteSession(session.session_id).catch(() => undefined);
       throw e;
     }
   }

@@ -90,16 +90,13 @@ check('R2 回收过期租约', payDb.includes('reclaimExpiredLeases'));
 check('R2 完成/失败必须持令牌', payDb.includes('AND fulfill_token = ${token}'));
 check('R2 重试前先回收租约', paySvc.includes('reclaimExpiredLeases'));
 
-// 3 上传收尾：认领 → 单事务（记账 + 关联 + 指针）
+// 3 上传收尾的事务语义由 test/upload-accounting.mjs 用 PostgreSQL 验证。
 const uploadSrc = read('src/services/upload.ts');
-check('R3 收尾用事务', uploadSrc.includes('sql.transaction(['));
-check('R3 预占失败靠守回滚整个事务', uploadSrc.includes('isQuotaGuardError'));
-check('R3 认领失败要还回去', uploadSrc.includes('releaseUploadSession'));
-check(
-  'R3 指针更新在认领之后（不再先改后认领）',
-  uploadSrc.indexOf('claimUploadSession(') < uploadSrc.indexOf('primary_entity = ${session.entityId}'),
-);
-
+const versionSQL = read('src/db/repo.ts').split('async commitUpload(')[1].split('async discardPending(')[0];
+check('R3 两种写入共用同一条提交语句', uploadSrc.match(/\.commitUpload\(/g)?.length === 2);
+check('R3 只有锁住待上传实体的请求可以扣容量', /pending AS [\s\S]*?FOR UPDATE[\s\S]*?charged AS [\s\S]*?EXISTS \(SELECT 1 FROM pending\)/.test(versionSQL));
+check('R3 只有成功扣容量才能转正', versionSQL.includes('AND EXISTS (SELECT 1 FROM charged)'));
+check('R3 主版本来自已关联的实体', versionSQL.includes('FROM claimed e JOIN linked l'));
 // 4 从节点：会话绑定 + 用户范围 + 审计
 const slaveSrc = read('src/routes/slave.ts');
 check('R4 会话绑定发起节点', slaveSrc.includes('session.nodeId') && slaveSrc.includes('belongs to another node'));

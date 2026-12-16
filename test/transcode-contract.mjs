@@ -36,14 +36,14 @@ const agent = read('agent/cloudreve-node-agent.mjs');
 check('能力位 Transcode=4 已注册',
   nodePool.includes('Transcode: 4'));
 check('dispatchTranscode 只挑具备 transcode 能力位的节点',
-  nodeTasks.includes('pickNode(env, NodeCapability.Transcode)') &&
+  nodeTasks.includes('pickNode(env, NodeCapability.Transcode, args.userId, args.policy)') &&
   nodeTasks.includes("createNodeTask(node, meta, { type: 'transcode', state })"));
 check('任务 state 携带 src_url/dst/preset/user_id/master_site_url',
   /src_url: args\.srcUrl[\s\S]{0,260}master_site_version: meta\.version/.test(nodeTasks));
 check('createTranscode 校验扩展名与画质档',
   workflow.includes('TRANSCODE_SOURCE_EXTS') &&
   workflow.includes('TRANSCODE_PRESETS') &&
-  workflow.includes("const preset = args.preset && args.preset in WorkflowService.TRANSCODE_PRESETS"));
+  workflow.includes("Object.hasOwn(WorkflowService.TRANSCODE_PRESETS, args.preset)"));
 check('源直链走 DownloadService 且 TTL 24h（任务可能跑很久）',
   workflow.includes('ttlSeconds: 24 * 3600'));
 check('产物落点固定同目录 <名>_<档位>.mp4（不给调用方自由 dst，收掉越权面）',
@@ -81,9 +81,10 @@ check('源下载复用 safeFetch（SSRF/逐跳/DNS 校验）并有 8GB 硬上限
   /const res = await safeFetch\(st\.src_url/.test(agent));
 check('产物 5GB 上限（对象存储单 PUT 限制）',
   agent.includes('TRANSCODE_MAX_OUTPUT_BYTES = 5 * 1024 * 1024 * 1024'));
-check('直传路径：PUT upload_urls[0] 后按 driver 调回调端点转正',
-  agent.includes('fetch(props.UploadUrls[0]') &&
-  /api\/v4\/callback\/\$\{driver\}\/\$\{sessionId\}\/\$\{props\.CallbackSecret\}/.test(agent) &&
+check('直传路径：逐片 PUT、合并 S3 分片，再用会话顶层密钥回调',
+  agent.includes('fetch(props.UploadUrls[drive ? 0 : i]') &&
+  agent.includes('fetch(props.CompleteURL') &&
+  /api\/v4\/callback\/\$\{driver\}\/\$\{sessionId\}\/\$\{session\.CallbackSecret\}/.test(agent) &&
   agent.includes("driver === 'onedrive' ? 'POST' : 'GET'"));
 check('中转路径：写 SavePath 后走 statelessUpload/complete（与远程下载同款）',
   agent.includes('resolveInRoot(savePath)') &&

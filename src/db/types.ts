@@ -292,6 +292,8 @@ export interface ExplorerView {
 
 export interface FileProps {
   view?: ExplorerView;
+  /** Version whose share-save charge belongs to this file, never to a local copy. */
+  share_charge_entity?: number;
 }
 
 export interface ShareProps {

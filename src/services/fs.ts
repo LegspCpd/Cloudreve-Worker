@@ -8,9 +8,10 @@
  *     （删除 = 把父指针置空但保留名字；恢复 = 把父指针指回去）
  *   - 目录内容：`file_children = 父 id`
  */
-import { AppContext, AppContext as AppContextClass } from './context';
+import type { AppContext } from './context';
 import { logAudit } from './audit';
 import { SearchService } from './search';
+import { evictUserCache } from './userCache';
 import { FileSystemType, SearchQueryKeys, URI, validateName } from './uri';
 import type { EntityRow, ExplorerView, FileRow, MetadataRow, StoragePolicyRow } from '../db/types';
 import { BooleanSet, EntityType, FileType, GroupPermission, PolicyType } from '../lib/boolset';
@@ -76,6 +77,7 @@ import {
   CodeEncryptError,
   CodeGroupNotAllowed,
   CodeIllegalObjectName,
+  CodeMetaMismatch,
   CodeIncorrectPassword,
   CodeRateLimited,
   CodeNoPermissionErr,
@@ -94,6 +96,8 @@ import {
   MetadataExpectedCollectTime,
   MetadataRestoreUri,
   MetadataSharedRedirect,
+  MetadataSharedOwner,
+  MetadataSysPrefix,
   MetadataUploadSessionID,
 } from '../lib/sysmeta';
 import { isShareInvalid, shareAclAllows, type ShareAcl } from './share-rules';
@@ -101,20 +105,8 @@ import { publish } from './events';
 import { RATE_LIMITS, hitRateLimit } from '../lib/rateLimit';
 import { CATEGORY_QUERIES, parseSearchFilters, type SearchFilters } from '../lib/searchQuery';
 import { stageMark } from '../lib/timings';
-import { coloCacheDelete, coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
+import { coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
 
-/**
- * 目录列表的纪元表（进程内）。值每次写操作 +1，缓存的键里带着它。
- *
- * 为什么用纪元而不是删键：删键必须知道键长什么样，而列表的键由
- * 「页 × 页大小 × 排序字段 × 方向 × typeFilter」组合而成，永远枚举不完。
- * 纪元只关心「这个目录被改过」，不关心缓存里存了多少种视图。
- *
- * 进程内 Map 只是**本 isolate 的加速层**；真值在 colo 里，每次 dirEpochOf 都会读
- * （1~3ms，colo 内内存级）。这样别的 isolate 递增纪元后，本 isolate 立刻能看到，
- * 而不是等缓存 TTL 自然过期。
- */
-const dirEpoch = new Map<string, number>();
 import { normalizeFile } from '../db/repo';
 
 /**
@@ -364,35 +356,10 @@ export class FileSystemService {
       ownerId = decoded;
     }
 
-    // 路径 → 目录行的 colo 级缓存（60s）：这个站的流量稀疏，几乎每个请求都是
-    // 新 isolate，进程内缓存不命中，没有这层每次导航都要重走一遍逐段查询。
-    //
-    // ⚠️ 两条纪律（都是踩出来的）：
-    //  1. **只缓存目录行**。文件行绝不进缓存 —— overwriteContent 一进来就会
-    //     mustResolve 一次，那时 entity 还没挂上，缓存 60s 会让「PUT 完立刻
-    //     GET」拿到没有 entity 的旧行：DAV GET 404、/file/url 40077，Explorer
-    //     写完就读必踩。文件的解析永远走库。
-    //  2. 命中校验「还挂在树上」+ 是目录：**Cache API 实测会活过声明的
-    //     max-age**（删掉的目录 15 分钟后还能从缓存解析出来）。moveToTrash
-    //     会把 file_children 置 NULL，校验让删除/恢复天然自愈。
-    const cacheKey = `dirresolve:${ownerId}:${uri.elements.join('/')}`;
-    const hit = await coloCacheGetJson<Record<string, unknown>>(cacheKey, 60);
-    if (hit) {
-      const row = normalizeFile(hit);
-      if (row.type === FileType.Folder && row.file_children !== null) {
-        if (row.is_symbolic) throw Err.symbolicFolder();
-        return row;
-      }
-      // 文件行 / 脱离树的旧行：当 miss，顺手清掉
-      void coloCacheDelete(cacheKey);
-    }
-
+    // A cached row cannot prove that its ancestors are still at this path.
+    // Keep the stable root and the paginated listing caches, but walk live edges.
     const root = await this.ctx.files.ensureRoot(ownerId);
-    const target = await this.walk(root, uri.elements);
-    if (target && target.type === FileType.Folder && target.file_children !== null) {
-      void coloCachePutJson(cacheKey, { ...target }, 120);
-    }
-    return target;
+    return this.walk(root, uri.elements);
   }
 
   private async resolveTrash(uri: URI): Promise<FileRow | null> {
@@ -929,55 +896,21 @@ export class FileSystemService {
    * 的副本靠 TTL 自然过期。对「列表」这种 8s 容忍度的数据是可接受的。
    */
   /** 公开：上传路径（UploadService）在 createSession 里建好文件行后也要失效。 */
-  invalidateDirList(ownerId: number | null, dirId: number | null): void {
-    // ⚠️ 用**纪元号**而不是枚举键。
-    //
-    // 原来按「页 × 页大小 × 排序字段 × 方向 × typeFilter」穷举删除，但组合永远
-    // 不可能是完备的：`typeFilter` 有 0/1/null 三种、页大小是用户可控的、排序
-    // 字段也能扩展。漏掉的那一格就会在写完之后继续返回旧列表，直到 TTL。
-    //
-    // 改成：每个目录一个单调递增的版本号，缓存键把它带上。写操作只递增版本号，
-    // 所有历史键（任何分页/排序/过滤组合）立刻不再被查找 —— 不需要知道它们长
-    // 什么样。旧键靠物理 TTL 自然回收，不占额外删除成本。
+  async invalidateDirList(ownerId: number | null, dirId: number | null): Promise<void> {
+    // Different isolates can both start at zero. A fresh token avoids reusing
+    // another writer's cache keys, without a read/modify/write race or a
+    // process-wide map of every directory ever touched.
     const key = this.dirEpochKey(ownerId, dirId);
-    const next = (dirEpoch.get(key) ?? 0) + 1;
-    dirEpoch.set(key, next);
-    // 写进 colo 让同节点内其它 isolate 也能看到（Cache API 跨 isolate 共享）。
-    // 失败无所谓：本 isolate 的 dirEpoch 已经递增，最坏情况是别的 isolate
-    // 继续命中旧键直到 TTL —— 与之前的行为相同，不会更差。
-    void coloCachePutJson(key, next, 60);
+    await coloCachePutJson(key, crypto.randomUUID(), 60);
   }
 
-  /** 目录列表缓存的纪元键（与数据键分开，避免前缀冲突）。 */
   private dirEpochKey(ownerId: number | null, dirId: number | null): string {
     return `direpoch:${ownerId ?? '-'}:${dirId ?? '-'}`;
   }
 
-  /**
-   * 读当前纪元。
-   *
-   * ⚠️ **每次都读 colo**，不能「本地有值就直接返回」。
-   *
-   * 之前那样写有个真实缺陷（reviewer 指出）：纪元是 per-directory 的，写操作发生在
-   * 某个 isolate 里。如果本 isolate 缓存了纪元 N，而另一个 isolate 把该目录改成
-   * N+1，本 isolate 仍会返回 N —— 于是它继续命中纪元 N 下的旧数据键，直到 8s TTL。
-   * 也就是说 colo 里的那份只有「冷 isolate」会读到，注释里「让同节点其它 isolate
-   * 也能感知」的说法对热 isolate 并不成立。
-   *
-   * 现在：先读 colo（1~3ms，colo 内内存级），和本地取较大值。写入路径的本地
-   * 递增不会因为 colo 里还是旧值而回退（取 max），跨 isolate 的递增也能立刻被
-   * 看到。读失败就当 0 —— 最坏退化成「只能看到本地递增」，不比之前更差。
-   */
-  private async dirEpochOf(ownerId: number | null, dirId: number | null): Promise<number> {
-    const key = this.dirEpochKey(ownerId, dirId);
-    const local = dirEpoch.get(key) ?? 0;
-    const remote = await coloCacheGetJson<number>(key, 60);
-    const remoteValue =
-      typeof remote === 'number' && Number.isFinite(remote) ? remote : 0;
-    // 取较大值：本 isolate 刚递增过而 colo 还没写回时，不能因为读到旧值就回退。
-    const value = Math.max(local, remoteValue);
-    if (value !== local) dirEpoch.set(key, value);
-    return value;
+  private async dirEpochOf(ownerId: number | null, dirId: number | null): Promise<string> {
+    const epoch = await coloCacheGetJson<string | number>(this.dirEpochKey(ownerId, dirId), 60);
+    return String(epoch ?? 0);
   }
   private async cachedList(
     ownerId: number | null,
@@ -1407,45 +1340,42 @@ export class FileSystemService {
     // 策略校验/默认策略都按 ctx.user 的组来取，所以可写分享必须先切到属主
     // 身份；否则访客自己的组策略里没有属主的策略，会误报 40035，或者更糟
     // ——用访客的落点建了一个属主名下的文件。
-    let actor = this.ctx;
-    if (uri.fsType === FileSystemType.Share) {
-      await this.resolve(uri.parent());
-      const ownerId = this.assertShareWritable(uri)!; // share 下不会返回 null
-      if (ownerId !== this.ctx.user?.id) {
-        const owner = await this.ctx.users.byIdWithGroup(ownerId);
-        if (!owner) throw new AppError(CodeNoPermissionErr, 'Share owner is unavailable');
-        actor = new AppContextClass(
-          this.ctx.env,
-          this.ctx.settings,
-          this.ctx.codec,
-          this.ctx.jwt,
-          owner,
-        );
-      }
-    } else if (uri.fsType !== FileSystemType.My) {
+    const shared = uri.fsType === FileSystemType.Share;
+    if (!shared && uri.fsType !== FileSystemType.My) {
       throw new AppError(CodePolicyNotAllowed, 'Creation is not supported in this file system');
     }
-    const ownerId = actor.requireUser().id;
-
-    const name = uri.elements.at(-1);
+    const name = uri.name;
     if (!name) throw new AppError(CodeRootProtected, 'Cannot create at root');
-
     const nameError = validateName(name);
     if (nameError) throw new AppError(CodeIllegalObjectName, nameError);
 
-    const existing = await this.ctx.files.resolvePath(ownerId, uri.elements);
-    // 回收站里的同名旧节点（已脱离树）不算「已存在」—— 删了再建同名是合法操作，
-    // 拿回收站行当结果会把后续写操作全部带到废节点上（外键 500 的根源之一）。
-    if (existing && !this.isInTrash(existing)) {
-      if (options.errOnConflict) throw Err.objectExist();
-      return this.buildFileResponse(existing, { owned: true });
+    // Shortcut metadata is part of the public create API. Session, collection
+    // and restore markers belong to the corresponding server operations.
+    for (const key of Object.keys(options.metadata ?? {})) {
+      if (key.startsWith(MetadataSysPrefix) && key !== MetadataSharedRedirect && key !== MetadataSharedOwner) {
+        throw Err.param('Reserved metadata keys cannot be modified');
+      }
     }
 
-    const parentUri = uri.parent();
-    const parent = await this.ctx.files.resolvePath(ownerId, parentUri.elements);
+    // Resolve once as the visitor. A share-relative path must never be looked
+    // up a second time from the owner's personal root.
+    const parent = await this.resolve(uri.parent());
     if (!parent) throw new AppError(40016, 'Parent folder does not exist');
-    if (parent.type !== FileType.Folder) {
-      throw new AppError(40016, 'Parent is not a folder');
+    if (parent.type !== FileType.Folder) throw new AppError(40016, 'Parent is not a folder');
+    if (parent.is_symbolic) throw Err.symbolicFolder();
+    const ownerId = this.assertShareWritable(uri) ?? this.ctx.requireUser().id;
+    if (parent.owner_id !== ownerId) throw Err.noPermission();
+
+    let actor = this.ctx;
+    if (ownerId !== this.ctx.user?.id) {
+      const owner = await this.ctx.users.byIdWithGroup(ownerId);
+      if (!owner) throw new AppError(CodeNoPermissionErr, 'Share owner is unavailable');
+      actor = this.ctx.withUser(owner);
+    }
+    const existing = await actor.files.childByName(parent.id, name);
+    if (existing) {
+      if (options.errOnConflict) throw Err.objectExist();
+      return this.buildFileResponse(existing, { uri });
     }
 
     // 策略选择优先级：① 用户显式指定（必须属组策略集）② 父目录绑定的策略（Pro 目录级策略）
@@ -1495,8 +1425,8 @@ export class FileSystemService {
       kind: file.type === FileType.Folder ? 'folder' : 'file',
     });
     // 新建后立刻让父目录列表失效 —— 用户上传完马上刷新必须看得见
-    this.invalidateDirList(ownerId, parent.id);
-    return this.buildFileResponse(file, { owned: true });
+    await this.invalidateDirList(ownerId, parent.id);
+    return this.buildFileResponse(file, { uri });
   }
 
   /**
@@ -1513,6 +1443,7 @@ export class FileSystemService {
 
       const next = await this.ctx.files.childByName(current.id, name);
       if (next) {
+        if (next.is_symbolic) throw Err.symbolicFolder();
         if (next.type !== FileType.Folder || next.file_children === null) {
           throw new AppError(40016, 'Path segment is not a folder');
         }
@@ -1541,6 +1472,8 @@ export class FileSystemService {
         name,
         policyId: policy.id,
       });
+      if (current.is_symbolic) throw Err.symbolicFolder();
+      await this.invalidateDirList(ownerId, current.file_children);
     }
     return current;
   }
@@ -1584,8 +1517,10 @@ export class FileSystemService {
     notifyFsEvent(this.ctx, updated ?? file, 'rename', file.name, updated?.name ?? newName);
     logAudit(this.ctx, 'file_rename', userId, { from: file.name, to: updated?.name ?? newName });
     // 改名/移动位置都会改变父目录列表内容
-    this.invalidateDirList(userId, file.file_children);
-    return this.buildFileResponse(updated!, { owned: true });
+    await this.invalidateDirList(userId, file.file_children);
+    return this.buildFileResponse(updated!, {
+      uri: uri.fsType === FileSystemType.Share ? uri.parent().child(newName) : undefined,
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -1628,12 +1563,13 @@ export class FileSystemService {
     //   copy=false 允许 my → my / my → trash / trash → my / share → share
     const dstFs = dstUri.fsType;
     if (copy) {
-      if (dstFs !== FileSystemType.My) {
+      if (dstFs !== FileSystemType.My || uris.some(uri => uri.fsType !== FileSystemType.My)) {
         throw new AppError(CodeGroupNotAllowed, 'Copy is only allowed within personal file system');
       }
     } else if (shareOwnerId === null) {
-      const allowed =
-        (dstFs === FileSystemType.My || dstFs === FileSystemType.Trash);
+      const allowed = (dstFs === FileSystemType.My || dstFs === FileSystemType.Trash) &&
+        uris.every(uri => uri.fsType === FileSystemType.My ||
+          (uri.fsType === FileSystemType.Trash && dstFs === FileSystemType.My));
       if (!allowed) {
         throw new AppError(CodeGroupNotAllowed, 'Move is not allowed to this location');
       }
@@ -1644,6 +1580,8 @@ export class FileSystemService {
       throw new AppError(CodeObjectExist, 'Destination is not a folder');
     }
 
+    if (dstFolder?.is_symbolic) throw Err.symbolicFolder();
+    const sources: FileRow[] = [];
     for (let i = 0; i < uris.length; i += 1) {
       const uri = uris[i]!;
       const src = await this.mustResolve(uri);
@@ -1655,7 +1593,17 @@ export class FileSystemService {
       }
       if (this.isRootFolder(src)) throw new AppError(CodeRootProtected, 'Cannot move root folder');
       this.assertOwner(src, shareOwnerId ?? user.id);
+      sources.push(src);
+    }
 
+    // Finish checking every source ID before changing even the first path.
+    for (const src of sources) {
+      if (this.isInTrash(src)) {
+        if (copy || dstFs !== FileSystemType.My || !dstFolder) throw Err.noPermission();
+        await this.restoreOne(src, dstFolder, destName);
+        logAudit(this.ctx, 'move_to', user.id, { name: src.name, dst: dstFolder.name });
+        continue;
+      }
       const finalName = destName ?? src.name;
       const nameError = validateName(finalName);
       if (nameError) throw new AppError(CodeIllegalObjectName, nameError);
@@ -1671,6 +1619,7 @@ export class FileSystemService {
         const conflict = await this.ctx.files.childByName(dstFolder!.id, finalName);
         if (conflict) throw Err.objectExist();
         await this.copyRecursive(src, dstFolder!.id, user.id, finalName);
+        await this.invalidateDirList(user.id, dstFolder!.id);
         logAudit(this.ctx, 'copy_from', user.id, { name: src.name });
         logAudit(this.ctx, 'copy_to', user.id, { name: finalName, dst: dstFolder!.name });
       } else if (dstFs === FileSystemType.Trash) {
@@ -1683,22 +1632,57 @@ export class FileSystemService {
         }
         const conflict = await this.ctx.files.childByName(dstFolder!.id, finalName);
         if (conflict) throw Err.objectExist();
-        await this.ctx.files.updateParent(src.id, dstFolder!.id);
-        // 改名要单独走一次（`updateParent` 只换父目录）；跨目录 MOVE 同时改名
-        // 在 WebDAV 里很常见（Destination 最后一段不同）。
-        if (finalName !== src.name) await this.ctx.files.rename(src.id, finalName);
+        await this.ctx.files.updateParent(src.id, dstFolder!.id, finalName);
         logAudit(this.ctx, 'move_to', user.id, { name: finalName, dst: dstFolder!.name });
-        // 目标目录列表要立刻反映这次移动/复制
-        this.invalidateDirList(user.id, dstFolder?.id ?? null);
+        await Promise.all([
+          this.invalidateDirList(src.owner_id, src.file_children),
+          this.invalidateDirList(src.owner_id, dstFolder!.id),
+        ]);
       }
     }
   }
 
+  /** Replace an existing personal file without a visible temporary name. */
+  async replaceDavFile(src: FileRow, dst: FileRow, copy: boolean): Promise<void> {
+    const uid = this.ctx.requireUser().id;
+    if (src.owner_id !== uid || dst.owner_id !== uid || src.id === dst.id) throw Err.noPermission();
+    if (src.type !== FileType.File || dst.type !== FileType.File) throw Err.param('Expected two files');
+    const replacement = await this.ctx.files.replaceFile(src, dst, copy);
+    if (!replacement) throw Err.objectExist();
+
+    // The path now belongs to the replacement. Never delete by path, even
+    // during recovery. Failed cleanup leaves the old row in the trash.
+    try {
+      await this.purgeByIds([dst.id]);
+    } catch {
+      const displaced = await this.ctx.files.byId(dst.id).catch(() => null);
+      if (displaced && this.isInTrash(displaced)) {
+        const parent = await this.parentOf(dst).catch(() => null);
+        const path = parent ? await this.pathOf(parent).catch(() => '/') : '/';
+        const restore = URI.my().join(...path.split('/').filter(Boolean), dst.name);
+        await this.ctx.metadata.upsert(dst.id, MetadataRestoreUri, restore.toString(), true).catch(() => {});
+      }
+      console.error('WebDAV cleanup of displaced file failed', dst.id);
+    }
+    await this.invalidateDirList(uid, dst.file_children);
+    if (!copy && src.file_children !== dst.file_children) await this.invalidateDirList(uid, src.file_children);
+    if (replacement.primary_entity) {
+      const search = new SearchService(this.ctx);
+      if (copy) await search.copy({ srcFileId: src.id, dstFileId: replacement.id,
+        dstOwnerId: uid, dstEntityId: replacement.primary_entity });
+      await search.rename(replacement.id, replacement.primary_entity, dst.name);
+    }
+    logAudit(this.ctx, copy ? 'copy_to' : 'move_to', uid, { name: dst.name, overwrite: true });
+  }
+
   /** 目标是否是源的后代。 */
   private async isDescendant(candidateId: number, ancestorId: number): Promise<boolean> {
+    if (candidateId === ancestorId) return true;
     let current: FileRow | null = await this.ctx.files.byId(candidateId);
-    let guard = 0;
-    while (current && current.file_children !== null && guard++ < 256) {
+    const visited = new Set<number>();
+    while (current && current.file_children !== null) {
+      if (visited.has(current.id) || visited.size >= 256) throw Err.param('Invalid directory ancestry');
+      visited.add(current.id);
       if (current.file_children === ancestorId) return true;
       current = await this.ctx.files.byId(current.file_children);
     }
@@ -1756,28 +1740,13 @@ export class FileSystemService {
     ownerId: number,
     destName?: string,
   ): Promise<FileRow> {
+    this.assertOwner(src, ownerId);
+    if (src.is_symbolic) throw Err.symbolicFolder();
     const policy = await this.ctx.resolvePolicy(src.storage_policy_files);
-    const created = await this.ctx.files.create({
-      type: src.type,
-      name: destName ?? src.name,
-      ownerId,
-      parentId: dstParentId,
-      size: src.size,
-      policyId: policy.id,
-      primaryEntity: null,
-      props: src.props ?? {},
-      // 复制复用同一批实体（enc_meta 跟着实体走），加密标志也要一起继承，
-      // 否则副本会被当成未加密文件，下载时可能直接给存储直链（拿到密文）。
-      encrypted: src.encrypted,
-    });
+    const created = await this.ctx.files.copyEntry(src, dstParentId, destName ?? src.name, policy.id);
+    if (!created) throw Err.fileNotFound();
 
     if (src.type === FileType.File && src.primary_entity) {
-      const entities = await this.ctx.entities.listByFile(src.id);
-      for (const e of entities) {
-        await this.ctx.entities.retain([e.id]);
-        await this.ctx.entities.linkFile(created.id, e.id);
-      }
-      await this.ctx.files.updatePrimaryEntity(created.id, src.primary_entity);
       // 复制复用同一实体，但全文索引是按 file_id 存的 —— 不补一条的话副本
       // 永远搜不到（上游 fulltextindex.go:498-507 的 IndexToCopy）。
       await new SearchService(this.ctx).copy({
@@ -1857,56 +1826,27 @@ export class FileSystemService {
       return;
     }
 
-    const entity = await this.ctx.entities.byId(entityId);
-    if (!entity) {
+    const workingEntity = await this.ctx.entities.byId(entityId);
+    if (!workingEntity) throw new AppError(CodeEntityNotExist, 'Source entity is unavailable');
+    // A policy binding changes the default for future writes, not the bucket
+    // containing the current version.
+    const oldPolicy = await this.ctx.policies.byId(workingEntity.storage_policy_entities);
+    if (!oldPolicy) throw new AppError(CodePolicyNotAllowed, 'Source storage policy is unavailable');
+    if (oldPolicy.id === newPolicy.id) {
       await this.ctx.files.updateStoragePolicy(file.id, newPolicy.id);
+      await this.invalidateDirList(file.owner_id, file.file_children);
       return;
     }
-
-    const oldPolicy = await this.ctx.policies.byId(file.storage_policy_files ?? newPolicy.id);
-    if (!oldPolicy || oldPolicy.id === newPolicy.id) {
-      // 源策略未知或与目标相同：只改归属，不搬对象
-      await this.ctx.files.updateStoragePolicy(file.id, newPolicy.id);
-      return;
-    }
-
+    const owner = file.owner_id === uid ? null : await this.ctx.users.byIdWithGroup(file.owner_id);
+    if (file.owner_id !== uid && !owner) throw Err.noPermission();
+    const maxStorage = owner ? this.ctx.maxStorageFor(owner) : this.ctx.maxStorage;
     const oldDriver = this.ctx.driverFor(oldPolicy);
     const newDriver = this.ctx.driverFor(newPolicy);
-
-    // ⚠️ 实体可能被**多个文件共享**（复制/转存只加 file_entities 引用，不复制
-    // 物理对象）。原地搬移会出事：updateSource 改的是共享实体的 source，而
-    // storage_policy_files 只改了当前这一个文件；随后 oldDriver.delete 又把旧
-    // 对象删了 —— 于是其它引用者的「策略列」仍指向旧策略、对象却已在新区且旧
-    // 位置被删，它们下载时必然 404。
-    //
-    // 所以共享实体必须**脱钩成独立实体**：复制一行实体归当前文件独占，再搬。
-    const sharedWithOthers = Number(entity.reference_count) > 1;
-    let workingEntity = entity;
-    if (sharedWithOthers && file.primary_entity === entity.id) {
-      const split = await this.ctx.entities.create({
-        type: entity.type,
-        // 新实体先指向旧对象；搬移成功后 updateSource 会改成新键。
-        source: entity.source,
-        size: Number(entity.size),
-        policyId: entity.storage_policy_entities,
-        createdBy: uid,
-        encMeta: entity.enc_meta ?? null,
-      });
-      // 当前文件改成独占新实体，并从共享实体上摘掉引用。
-      await this.ctx.entities.unlinkFile(file.id, entity.id);
-      await this.ctx.entities.linkFile(file.id, split.id);
-      await this.ctx.files.updatePrimaryEntity(file.id, split.id);
-      // 引用数 1 → 0 才有资格删旧对象；这里不动它，交给 release 流程。
-      await this.ctx.entities.release([entity.id]);
-      workingEntity = split;
-    }
-
     const content = await oldDriver.get(workingEntity.source, null);
-    if (!content) {
-      // 旧对象读不到（已丢失/驱动不支持）：仍把归属切到新策略，避免卡死
-      await this.ctx.entities.updateSource(workingEntity.id, workingEntity.source, newPolicy.id);
-      await this.ctx.files.updateStoragePolicy(file.id, newPolicy.id);
-      return;
+    if (!content) throw new AppError(CodeEntityNotExist, 'Source object is unavailable');
+    if (!workingEntity.enc_meta && content.size !== Number(workingEntity.size)) {
+      await content.body.cancel().catch(() => {});
+      throw new AppError(CodeMetaMismatch, 'Source object size mismatch');
     }
 
     const savePath = generateSavePath(newPolicy, {
@@ -1931,7 +1871,6 @@ export class FileSystemService {
 
     let body = content.body as ReadableStream<Uint8Array>;
     let nextEncMeta: string | null | undefined; // undefined = 不变
-    let nextEncrypted = sourceEncrypted;
     // 落盘的字节数 —— 与实体的 size 不是一回事，必须分开算。
     //
     // 语义对照（容易搞混，这里是唯一权威）：
@@ -1963,7 +1902,6 @@ export class FileSystemService {
       // （后者是密文对象的字节数，AEAD 下更大）。
       storedSize = Number(workingEntity.size);
       nextEncMeta = null;
-      nextEncrypted = false;
     } else if (!sourceEncrypted && targetEncrypted) {
       // 明文 → 加密策略：生成每文件新密钥，边搬边加密，落信封化的元数据
       const entityId = String(file.id ?? 'transfer');
@@ -1979,7 +1917,6 @@ export class FileSystemService {
         // CTR 是流加密，密文与明文等长。
       }
       nextEncMeta = JSON.stringify(await wrapEncryptMetadata(meta, master));
-      nextEncrypted = true;
     }
     // 两边都加密：密文原样搬，enc_meta 里的文件密钥继续有效，不必重新加密
 
@@ -1991,13 +1928,27 @@ export class FileSystemService {
       storedSize,
     );
 
-    // 先在新后端落盘成功，再切实体指针与文件归属，最后删旧的
-    await this.ctx.entities.updateSource(workingEntity.id, savePath, newPolicy.id, nextEncMeta);
-    await this.ctx.files.updateStoragePolicy(file.id, newPolicy.id);
-    if (nextEncrypted !== sourceEncrypted) {
-      await this.ctx.files.setEncrypted(file.id, nextEncrypted);
+    const stored = await newDriver.meta(savePath);
+    if (!stored || stored.size !== storedSize) {
+      throw new AppError(CodeMetaMismatch, 'Transferred object size mismatch');
     }
-    await oldDriver.delete([workingEntity.source]).catch(() => {});
+    const result = await this.ctx.entities.commitTransfer(file, workingEntity, {
+      path: savePath, policyId: newPolicy.id, maxStorage,
+      encMeta: nextEncMeta === undefined ? workingEntity.enc_meta ?? null : nextEncMeta,
+    });
+    if (result === 'quota' || result === 'stale') {
+      // Only a definitive non-commit permits cleanup. A transport exception
+      // during commit can also mean the database already published the object.
+      await newDriver.delete([savePath]).catch(() => {});
+      if (result === 'quota') this.ctx.throwCapacity();
+      throw Err.param('Source file changed during transfer');
+    }
+    if (result === 'moved') {
+      await oldDriver.delete([workingEntity.source]).catch(() => {});
+    } else {
+      await evictUserCache(file.owner_id).catch(() => {});
+    }
+    await this.invalidateDirList(file.owner_id, file.file_children);
 
     logAudit(this.ctx, 'file_transfer', uid, {
       name: file.name,
@@ -2016,8 +1967,12 @@ export class FileSystemService {
     // 不能通过一条分享链接触发（属主自己删的才走 purge 分支）。
     const anyShare = uris.some((u) => u.fsType === FileSystemType.Share);
 
-    if (options.unlinkOnly && !anyShare) {
+    if (options.unlinkOnly) {
       this.ctx.requireGroupPermission(GroupPermission.AdvanceDelete, 'Advanced delete is not allowed');
+      if (anyShare) throw Err.noPermission();
+      if (!options.skipSoftDelete && uris.some(uri => uri.fsType !== FileSystemType.Trash)) {
+        throw Err.param('Unlink requires permanent deletion');
+      }
     }
 
     const errors: string[] = [];
@@ -2030,8 +1985,6 @@ export class FileSystemService {
         const userId = shareOwnerId ?? this.ctx.requireUser().id;
         if (this.isRootFolder(file)) throw new AppError(CodeRootProtected, 'Cannot delete root folder');
         this.assertOwner(file, userId);
-        // 删除会改变父目录列表：逐个失效（同一批里同目录的重复调用是廉价的本地 Cache API 操作）
-        this.invalidateDirList(userId, file.file_children);
 
         if (shareOwnerId != null) {
           // 分享入口：已进回收站的、或显式要求彻底删除的，一律拒绝
@@ -2046,14 +1999,14 @@ export class FileSystemService {
 
         if (this.isInTrash(file)) {
           // 已在回收站中的再删一次 = 彻底删除
-          await this.purge(file);
-          logAudit(this.ctx, 'delete_file', userId, { name: file.name, purge: true });
+          await this.purge(file, options.unlinkOnly);
+          logAudit(this.ctx, 'delete_file', userId, { name: file.name, purge: true, unlink: options.unlinkOnly });
           continue;
         }
 
         if (options.skipSoftDelete) {
-          await this.purge(file);
-          logAudit(this.ctx, 'delete_file', userId, { name: file.name, purge: true });
+          await this.purge(file, options.unlinkOnly);
+          logAudit(this.ctx, 'delete_file', userId, { name: file.name, purge: true, unlink: options.unlinkOnly });
         } else {
           await this.softDeleteFile(file);
           logAudit(this.ctx, 'move_to_trash', userId, { name: file.name });
@@ -2066,7 +2019,7 @@ export class FileSystemService {
         // 不足 / 文件不存在 / 策略不允许）在单个删除时能抛出、批量时却被
         // 整个丢掉，线上排查只能靠猜。
         const reason = e instanceof AppError ? e.message : e instanceof Error ? e.message : String(e);
-        errors.push(`${uri.toString()}: ${reason}`);
+        errors.push(`${uri.withoutCredentials()}: ${reason}`);
         if (uris.length === 1) throw e;
       }
     }
@@ -2098,6 +2051,7 @@ export class FileSystemService {
     await this.ctx.metadata.upsert(file.id, MetadataRestoreUri, restoreUri, true);
 
     await this.ctx.files.moveToTrash([file.id]);
+    await this.invalidateDirList(file.owner_id, file.file_children);
 
     // 进回收站的文件不该再被搜到：从全文索引剔除，恢复时重建。
     // 索引服务异常（如 Meilisearch 抖动）绝不应阻断回收站逻辑，吞掉即可。
@@ -2140,7 +2094,7 @@ export class FileSystemService {
    * 翻页找子节点，一帧的子树处理完才轮到这一帧自己的目录行 —— 保证任何时刻
    * 中断，库里剩下的都是一棵结构完整的子树，下次重试能接着删。
    */
-  private async purgeMany(rootIds: number[]): Promise<void> {
+  private async purgeMany(rootIds: number[], unlinkOnly = false): Promise<void> {
     if (rootIds.length === 0) return;
 
     const rows = await this.ctx.files.byIds(rootIds);
@@ -2156,7 +2110,7 @@ export class FileSystemService {
       (parentIds, afterId, limit) => this.ctx.files.listChildrenForDelete(parentIds, afterId, limit),
       roots,
     )) {
-      await this.purgeBatch(batch);
+      await this.purgeBatch(batch, unlinkOnly);
     }
   }
 
@@ -2167,12 +2121,15 @@ export class FileSystemService {
    * 按存储策略分组批量删（原版 `lo.GroupBy` + `lo.Chunk(..., 100)`），容量回冲
    * 按用户合并 —— 逐实体删会直接把子请求预算烧穿。
    */
-  private async purgeBatch(ids: number[]): Promise<void> {
+  private async purgeBatch(ids: number[], unlinkOnly = false): Promise<void> {
     if (ids.length === 0) return;
 
-    const entities = await this.ctx.entities.listByFiles(ids);
+    // Finish dependent cleanup before touching any shared reference counts.
     await this.ctx.metadata.removeAllForFiles(ids);
-    const garbage = await this.ctx.entities.release(entities.map((e) => e.id));
+    await this.ctx.directLinks.deleteByFileIds(ids);
+    await this.ctx.shares.softDeleteByFileIds(ids);
+    const { garbage, refunded } = await this.ctx.entities.purgeFiles(ids, unlinkOnly);
+    await Promise.all(refunded.map(uid => evictUserCache(uid).catch(() => {})));
 
     if (garbage.length > 0) {
       // 按策略分组取一次策略行（byIds 走 L1、批量 SQL），再按策略批量删对象。
@@ -2180,14 +2137,10 @@ export class FileSystemService {
       const policies = await this.ctx.policies.byIds(policyIds);
       const policyById = new Map(policies.map((p) => [p.id, p]));
       const sourcesByPolicy = new Map<number, string[]>();
-      const refundByUser = new Map<number, number>();
       for (const entity of garbage) {
         const sources = sourcesByPolicy.get(entity.storage_policy_entities) ?? [];
         sources.push(entity.source);
         sourcesByPolicy.set(entity.storage_policy_entities, sources);
-        if (entity.created_by) {
-          refundByUser.set(entity.created_by, (refundByUser.get(entity.created_by) ?? 0) + Number(entity.size));
-        }
       }
       for (const [policyId, sources] of sourcesByPolicy) {
         const policy = policyById.get(policyId);
@@ -2202,25 +2155,16 @@ export class FileSystemService {
           // 物理删除失败不回滚数据库，留待人工清理（原版同样容忍）
         }
       }
-      for (const [uid, delta] of refundByUser) {
-        await this.ctx.users.addStorage(uid, -delta);
-      }
       await this.ctx.entities.hardDelete(garbage.map((e) => e.id));
     }
-
-    // 先删直链（外键约束：direct_links.file_id → files.id）
-    await this.ctx.directLinks.deleteByFileIds(ids);
-    // 软删这些文件关联的分享（shares.file_shares → files.id 是 ON DELETE SET NULL：
-    // 不删会留下 file_shares=NULL 的孤儿分享，用户点开即 500）
-    await this.ctx.shares.softDeleteByFileIds(ids);
-    await this.ctx.files.deleteMany(ids);
 
     // 彻底删除的文件从全文索引剔除
     await new SearchService(this.ctx).deleteByFileIds(ids);
   }
 
-  private async purge(file: FileRow): Promise<void> {
-    await this.purgeMany([file.id]);
+  private async purge(file: FileRow, unlinkOnly = false): Promise<void> {
+    await this.purgeMany([file.id], unlinkOnly);
+    await this.invalidateDirList(file.owner_id, file.file_children);
   }
 
   /**
@@ -2306,7 +2250,10 @@ export class FileSystemService {
     );
     if (!target) throw new AppError(CodeEntityNotExist, 'Entity not exist');
 
-    await this.ctx.files.updatePrimaryEntity(file.id, versionId);
+    if (!await this.ctx.files.selectVersion(file.id, versionId)) {
+      throw new AppError(CodeEntityNotExist, 'Entity not exist');
+    }
+    await this.invalidateDirList(file.owner_id, file.file_children);
   }
 
   /**
@@ -2326,7 +2273,9 @@ export class FileSystemService {
     const target = entities.find((e) => e.id === versionId);
     if (!target) throw new AppError(CodeEntityNotExist, 'Entity not exist');
 
-    await this.ctx.entities.unlinkFile(file.id, target.id);
+    if (!await this.ctx.entities.detachVersion(file.id, target.id)) {
+      throw new AppError(CodeNoPermissionErr, 'Version is current or already removed');
+    }
     // 原版在实体仍是「未完成上传」状态时，会顺带清掉文件上的上传会话标记
     if (target.upload_session_id !== null) {
       await this.ctx.metadata.remove(file.id, MetadataUploadSessionID);
@@ -2368,56 +2317,37 @@ export class FileSystemService {
   }
 
   async restore(uris: URI[]): Promise<void> {
-    const user = this.ctx.requireUser();
     for (const uri of uris) {
-      const file = await this.mustResolve(uri);
-      if (!this.isInTrash(file)) {
-        throw new AppError(CodeFileNotFound, 'File is not in trash bin');
-      }
-      this.assertOwner(file, user.id);
-
-      // 原版要求必须带 sys:restore_uri 标记，否则拒绝恢复 —— 没有它就不知道该还原到哪
-      const marks = await this.ctx.metadata.listByFile(file.id, false);
-      const mark = marks.find((m) => m.name === MetadataRestoreUri);
-      const original = mark ? URI.tryParse(mark.value) : null;
-      if (!original) {
-        // 兜底：兼容早期版本 / 异常遗留的脏数据 —— 没有 restore_uri 也能还原
-        // （落到根目录），避免用户被 403 永远卡在回收站里。正常路径不会走到这里。
-        const root = await this.ctx.files.ensureRoot(user.id);
-        await this.ctx.files.rename(file.id, file.name);
-        await this.ctx.files.updateParent(file.id, root.id);
-        await this.ctx.metadata.remove(file.id, MetadataRestoreUri).catch(() => undefined);
-        await this.ctx.metadata.remove(file.id, MetadataExpectedCollectTime).catch(() => undefined);
-        const restored = await this.ctx.files.byId(file.id);
-        if (restored) {
-          await new SearchService(this.ctx).indexFile(restored).catch(() => undefined);
-        }
-        continue;
-      }
-
-      // 目标目录 = 原路径的父目录。原目录也已被删的话，兜底还原到根目录，
-      // 而不是把文件永久卡在回收站里。
-      let dstDir = await this.resolve(original.parent());
-      if (!dstDir) {
-        dstDir = await this.ctx.files.ensureRoot(user.id);
-      }
-
-      // 回收站里 name 是随机串，恢复时还原成原始文件名
-      const originalName = original.name;
-      const conflict = await this.ctx.files.childByName(dstDir.id, originalName);
-      if (conflict && conflict.id !== file.id) throw Err.objectExist();
-
-      await this.ctx.files.rename(file.id, originalName);
-      await this.ctx.files.updateParent(file.id, dstDir.id);
-      await this.ctx.metadata.remove(file.id, MetadataRestoreUri);
-      await this.ctx.metadata.remove(file.id, MetadataExpectedCollectTime);
-
-      // 恢复后重建全文索引（软删时剔除过）
-      const restored = await this.ctx.files.byId(file.id);
-      if (restored) {
-        await new SearchService(this.ctx).indexFile(restored).catch(() => undefined);
-      }
+      if (uri.fsType !== FileSystemType.Trash) throw Err.fileNotFound();
+      await this.restoreOne(await this.mustResolve(uri));
     }
+  }
+
+  private async restoreOne(file: FileRow, destination?: FileRow, newName?: string): Promise<void> {
+    const uid = this.ctx.requireUser().id;
+    if (!this.isInTrash(file) || file.owner_id !== uid) throw Err.fileNotFound();
+    const marks = await this.ctx.metadata.listByFile(file.id, false);
+    const mark = marks.find(m => m.name === MetadataRestoreUri);
+    const original = mark ? URI.tryParse(mark.value) : null;
+    // Old rows may lack a usable restore marker. Only personal paths may
+    // select a parent. Missing or replaced directories fall back to the root.
+    const valid = original?.fsType === FileSystemType.My && !original.id &&
+      !original.isRoot && original.elements.every(part => !validateName(part));
+    const name = newName ?? (valid ? original.name : file.name);
+    const nameError = validateName(name);
+    if (nameError) throw new AppError(CodeIllegalObjectName, nameError);
+    let parent = destination ?? (valid ? await this.ctx.files.resolvePath(uid, original.parent().elements) : null);
+    if (!parent || parent.type !== FileType.Folder || parent.is_symbolic || parent.owner_id !== uid) {
+      if (destination) throw Err.noPermission();
+      parent = await this.ctx.files.ensureRoot(uid);
+    }
+    if (await this.ctx.files.childByName(parent.id, name)) throw Err.objectExist();
+    const restored = await this.ctx.files.restoreFromTrash(file, parent.id, name);
+    if (!restored) throw Err.fileNotFound();
+    await this.invalidateDirList(uid, parent.id);
+    await this.ctx.metadata.remove(file.id, MetadataExpectedCollectTime);
+    await this.ctx.metadata.remove(file.id, MetadataRestoreUri);
+    await new SearchService(this.ctx).indexFile(restored).catch(() => undefined);
   }
 
   /**

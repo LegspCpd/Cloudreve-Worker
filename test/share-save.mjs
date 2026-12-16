@@ -1,0 +1,403 @@
+import assert from 'node:assert/strict';
+import { test, after, beforeEach } from 'node:test';
+import { readFile } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
+import { PGlite } from '@electric-sql/pglite';
+import { build } from 'esbuild';
+
+const outfile = '.tmpbuild/share-save.mjs';
+await build({ stdin: { resolveDir: process.cwd(), contents: `
+  export * from './src/db/repo';
+  export { FileSystemService } from './src/services/fs';
+  export { ShareService } from './src/services/share';
+  export { URI } from './src/services/uri';
+  export { SearchService } from './src/services/search';
+` }, outfile, bundle: true, platform: 'node', format: 'esm', packages: 'external',
+  alias: { 'cloudflare:sockets': './src/esa/socket-stub.ts' } });
+const { EntityRepo, FileRepo, UserRepo, ShareRepo, FileSystemService, ShareService, URI, SearchService } = await import(pathToFileURL(outfile));
+const db = new PGlite();
+after(() => db.close());
+const sql = async (strings, ...values) => {
+  if (typeof strings === 'string') return (await db.query(strings, values[0])).rows;
+  return (await db.query(strings.reduce((s, part, i) => s + (i ? '$' + i : '') + part, ''), values)).rows;
+};
+for (const file of ['0001_init', '0017_entity_encryption']) {
+  await db.exec(await readFile('migrations/' + file + '.sql', 'utf8'));
+}
+await db.exec(`
+  INSERT INTO groups(id,name) VALUES (1,'g');
+  INSERT INTO users(id,email,nick,group_users) VALUES (1,'a@example.invalid','a',1),(2,'b@example.invalid','b',1);
+  INSERT INTO storage_policies(id,name,type) VALUES (1,'disk','s3');
+`);
+const files = new FileRepo(sql);
+const shares = new ShareRepo(sql);
+const entities = new EntityRepo(sql);
+const visitor = { id: 2 };
+const ctx = {
+  files, entities, shares, users: new UserRepo(sql), user: visitor, requireUser: () => visitor,
+  maxStorage: 6, metadata: { removeAllForFiles: async () => {} },
+  settings: { get: () => '', fts: { enabled: false } }, directLinks: { deleteByFileIds: async () => {} },
+  policies: { byIds: async () => [{ id: 1 }] }, driverFor: () => ({ delete: async () => {} }),
+};
+const fs = new FileSystemService(ctx);
+const service = new ShareService(ctx, fs);
+const invalidated = [];
+fs.invalidateDirList = (uid, parent) => invalidated.push([uid, parent]);
+fs.mustResolve = () => files.byId(20);
+service.resolveShareSource = async () => ({ share: await shares.byId(1), file: await files.byId(30) });
+const save = () => service.saveToMyFiles('share', '', 'cloudreve://my/');
+const cache = new Map();
+globalThis.caches = { default: {
+  async match(req) { return cache.get(req.url)?.clone(); },
+  async put(req, res) { cache.set(req.url, res.clone()); },
+  async delete(req) { return cache.delete(req.url); },
+} };
+beforeEach(async () => {
+  invalidated.length = 0;
+  cache.clear();
+  await db.exec(`
+    TRUNCATE files, entities, file_entities, shares RESTART IDENTITY CASCADE;
+    UPDATE users SET storage=0;
+    INSERT INTO entities(type,source,size,reference_count,storage_policy_entities,created_by,enc_meta)
+      VALUES (0,'old',8,1,1,1,null),(0,'current',6,1,1,1,'{}'),(1,'thumb',3,1,1,1,null);
+    INSERT INTO files(id,type,name,owner_id) VALUES (10,1,'',1),(20,1,'',2);
+    INSERT INTO files(id,type,name,owner_id,size,primary_entity,file_children,storage_policy_files,encrypted)
+      VALUES (30,0,'shared.txt',1,6,2,10,1,true);
+    INSERT INTO file_entities VALUES (30,1),(30,2),(30,3);
+    INSERT INTO shares(id,user_shares,file_shares,remain_downloads,props) VALUES (1,1,30,2,'{"writable":true}');
+  `);
+});
+const usage = async () => Number((await sql`SELECT storage FROM users WHERE id=2`)[0].storage);
+const counts = async () => (await sql`SELECT reference_count FROM entities ORDER BY id`).map(r => r.reference_count);
+const copy = () => files.childByName(20, 'shared.txt');
+test('saving a share retains just the current completed version and refreshes the recipient list', async () => {
+  await save();
+  const saved = await copy();
+  assert.equal(saved.primary_entity, 2);
+  assert.equal(saved.encrypted, true);
+  assert.deepEqual((await entities.listByFile(saved.id)).map(e => e.id), [2]);
+  assert.deepEqual(await counts(), [1,2,1]);
+  assert.equal(await usage(), 6);
+  assert.equal((await shares.byId(1)).remain_downloads, 1);
+  assert.deepEqual(invalidated, [[2,20]]);
+});
+test('a failed link leaves no placeholder, extra reference, debit or spent download', async () => {
+  await db.exec('ALTER TABLE file_entities ADD CONSTRAINT existing_only CHECK (file_id=30)');
+  try {
+    await assert.rejects(save(), /existing_only/);
+    assert.equal(await usage(), 0);
+    assert.equal((await shares.byId(1)).remain_downloads, 2);
+    assert.equal(await copy(), null);
+    assert.deepEqual(await counts(), [1,1,1]);
+  } finally {
+    await db.exec('ALTER TABLE file_entities DROP CONSTRAINT existing_only');
+  }
+});
+test('purging the saved file refunds the recipient once while the original remains available', async () => {
+  await save();
+  const saved = await copy();
+  await fs.purgeBatch([saved.id]);
+  assert.equal(await usage(), 0);
+  assert.deepEqual(await counts(), [1,1,1]);
+  await db.exec('UPDATE users SET storage=3 WHERE id=2');
+  await fs.purgeBatch([saved.id]);
+  assert.equal(await usage(), 3);
+});
+test('pruning a saved version returns its charge without removing the new version', async () => {
+  await save();
+  const saved = await copy();
+  await db.exec(`
+    INSERT INTO entities(type,source,size,storage_policy_entities,created_by) VALUES (0,'new',2,1,2);
+    INSERT INTO file_entities VALUES (${saved.id},4);
+    UPDATE files SET primary_entity=4, size=2 WHERE id=${saved.id};
+    UPDATE users SET storage=8 WHERE id=2;
+  `);
+  assert.equal(await entities.detachVersion(saved.id, 2), true);
+  assert.equal(await entities.detachVersion(saved.id, 2), false);
+  assert.equal(await usage(), 2);
+  assert.equal((await files.byId(saved.id)).primary_entity, 4);
+});
+test('a version change while reserving storage cancels the copy and returns the quota', async () => {
+  const reserve = ctx.users.reserveStorage.bind(ctx.users);
+  ctx.users.reserveStorage = async (...args) => {
+    await db.exec('UPDATE files SET primary_entity=1, size=8 WHERE id=30');
+    return reserve(...args);
+  };
+  try {
+    await assert.rejects(save());
+    assert.equal(await copy(), null);
+    assert.equal(await usage(), 0);
+    assert.equal((await shares.byId(1)).remain_downloads, 2);
+  } finally { ctx.users.reserveStorage = reserve; }
+});
+test('changes to write permissions take effect without waiting for a cache TTL', async () => {
+  assert.equal((await shares.infoBundle(1)).share.props.writable, true);
+  await db.exec(`UPDATE shares SET props='{"writable":false}' WHERE id=1`);
+  assert.equal((await shares.infoBundle(1)).share.props.writable, false);
+});
+test('revoked and expired shares cannot reserve another download', async () => {
+  await db.exec("UPDATE shares SET expires=now()-interval '1 minute'");
+  assert.equal(await shares.reserveShareDownload(1), false);
+  await db.exec('UPDATE shares SET expires=null, deleted_at=now()');
+  assert.equal(await shares.reserveShareDownload(1), false);
+});
+test('retrying a purge after a database error cannot release a surviving file twice', async () => {
+  await db.exec(`
+    INSERT INTO files(id,type,name,owner_id,size,primary_entity,file_children,storage_policy_files)
+      VALUES (31,0,'copy.txt',1,6,2,10,1);
+    INSERT INTO file_entities VALUES (31,2);
+    UPDATE entities SET reference_count=2 WHERE id=2;
+  `);
+  ctx.directLinks.deleteByFileIds = async () => { throw Error('database interrupted'); };
+  await assert.rejects(fs.purgeBatch([31]), /database interrupted/);
+  ctx.directLinks.deleteByFileIds = async () => {};
+  await fs.purgeBatch([31]);
+  assert.equal((await entities.byId(2))?.reference_count, 1);
+  assert.equal(await files.byId(31), null);
+  assert.equal((await files.byId(30)).primary_entity, 2);
+});
+test('batch deletion removes all links and combines creator and recipient refunds', async () => {
+  await save();
+  await db.exec('UPDATE users SET storage=17 WHERE id=1');
+  const saved = await copy();
+  await fs.purgeBatch([saved.id, 30, saved.id]);
+  assert.deepEqual(await counts(), []);
+  assert.deepEqual((await sql`SELECT storage FROM users`).map(r => Number(r.storage)), [0,0]);
+});
+
+const owner = { id: 1, group: { id: 1 } };
+function personalFiles(deleted, permitted = true) {
+  return new FileSystemService({
+    ...ctx, env: {}, user: owner, requireUser: () => owner,
+    resolvePolicy: async () => ({ id: 1 }),
+    requireGroupPermission() { if (!permitted) throw Error('advanced delete denied'); },
+    driverFor: () => ({ delete: async keys => { deleted.push(...keys); } }),
+    settings: { ...ctx.settings, get: () => '{"delete_file":false,"copy_from":false,"copy_to":false}' },
+  });
+}
+const permanent = { unlinkOnly: true, skipSoftDelete: true };
+test('unlink removes records and refunds storage without issuing a storage delete, even on cleanup', async () => {
+  await db.exec('UPDATE users SET storage=17 WHERE id=1');
+  const deleted = [];
+  const personal = personalFiles(deleted);
+  await personal.delete([URI.my('/shared.txt')], permanent);
+  assert.deepEqual(deleted, []);
+  assert.equal(await files.byId(30), null);
+  assert.deepEqual(await counts(), []);
+  assert.equal(Number((await sql`SELECT storage FROM users WHERE id=1`)[0].storage), 0);
+  assert.equal(await personal.collectStaleEntities(), 0);
+  assert.deepEqual(deleted, []);
+});
+test('an interrupted unlink leaves no orphan for background deletion', async () => {
+  const deleted = [];
+  const personal = personalFiles(deleted);
+  const result = await entities.purgeFiles([30], true);
+  assert.deepEqual(result.garbage, []);
+  await db.exec("UPDATE entities SET updated_at=now()-interval '2 days'");
+  await personal.collectStaleEntities();
+  assert.deepEqual(deleted, []);
+  assert.deepEqual(await counts(), []);
+});
+test('unlink on a folder keeps shared content linked and a subsequent normal purge deletes it once', async () => {
+  await save();
+  await db.exec("INSERT INTO files(id,type,name,owner_id,file_children) VALUES (40,1,'folder',1,10); UPDATE files SET file_children=40 WHERE id=30");
+  const deleted = [];
+  const personal = personalFiles(deleted);
+  await personal.delete([URI.my('/folder')], permanent);
+  assert.deepEqual(deleted, []);
+  assert.equal(await files.byId(30), null);
+  assert.equal(await files.byId(40), null);
+  assert.deepEqual(await counts(), [1]);
+  assert.equal((await copy()).primary_entity, 2);
+  await personal.purgeByIds([(await copy()).id]);
+  assert.deepEqual(deleted, ['current']);
+  assert.equal(await usage(), 0);
+});
+test('mixed shares cannot skip the group check or partially unlink personal files', async () => {
+  const deleted = [];
+  const personal = personalFiles(deleted, false);
+  await assert.rejects(personal.delete([URI.my('/shared.txt')], permanent), /denied/);
+  for (const allowed of [false, true]) {
+    await assert.rejects(personalFiles(deleted, allowed).delete([URI.my('/shared.txt'), URI.share('1')], permanent));
+    assert.ok(await files.byId(30));
+    assert.deepEqual(deleted, []);
+  }
+});
+test('ordinary permanent deletion still removes the physical objects', async () => {
+  const deleted = [];
+  await personalFiles(deleted).delete([URI.my('/shared.txt')], { skipSoftDelete: true });
+  assert.deepEqual(deleted.sort(), ['current','old','thumb']);
+});
+test('unlink cannot silently turn a soft delete into a purge, and works on existing trash', async () => {
+  const deleted = [];
+  const personal = personalFiles(deleted);
+  await assert.rejects(personal.delete([URI.my('/shared.txt')], { unlinkOnly: true }), /permanent/);
+  assert.equal((await files.byId(30)).file_children, 10);
+  await db.exec("UPDATE files SET file_children=NULL,name='discarded' WHERE id=30");
+  await personal.delete([URI.trash('/discarded')], { unlinkOnly: true });
+  assert.equal(await files.byId(30), null);
+  assert.deepEqual(deleted, []);
+});
+
+const duplicate = () => personalFiles([]).moveOrCopy([URI.my('/shared.txt')], URI.my(), true, 'second.txt');
+test('a failed personal copy rolls back the file and all its reference counts', async t => {
+  const index = t.mock.method(SearchService.prototype, 'copy', async () => {});
+  await db.exec('ALTER TABLE file_entities ADD CONSTRAINT no_duplicate CHECK (file_id=30 OR entity_id<>2)');
+  try {
+    await assert.rejects(duplicate(), /no_duplicate/);
+    assert.equal(index.mock.callCount(), 0);
+    assert.equal(await files.childByName(10, 'second.txt'), null);
+    assert.deepEqual(await counts(), [1,1,1]);
+  } finally { await db.exec('ALTER TABLE file_entities DROP CONSTRAINT no_duplicate'); }
+});
+test('personal copies include completed versions and thumbnails but never live uploads or another charge', async t => {
+  const index = t.mock.method(SearchService.prototype, 'copy', async ({ dstFileId, dstEntityId }) => {
+    assert.equal((await files.byId(dstFileId)).primary_entity, dstEntityId);
+    assert.ok((await entities.listByFile(dstFileId)).some(e => e.id === dstEntityId));
+  });
+  await db.exec(`
+    UPDATE files SET props='{"share_charge_entity":2,"color":"blue"}' WHERE id=30;
+    INSERT INTO entities(type,source,size,reference_count,storage_policy_entities,created_by,upload_session_id)
+      VALUES (0,'pending',1,1,1,1,'d2c94ab6-50fc-4a54-8e55-65436f46fa25');
+    INSERT INTO file_entities VALUES (30,4);
+  `);
+  await duplicate();
+  const second = await files.childByName(10, 'second.txt');
+  assert.equal(index.mock.callCount(), 1);
+  assert.deepEqual(index.mock.calls[0].arguments[0], {
+    srcFileId: 30, dstFileId: second.id, dstOwnerId: 1, dstEntityId: 2,
+  });
+  assert.equal(second.primary_entity, 2);
+  assert.equal(second.encrypted, true);
+  assert.deepEqual(second.props, { color: 'blue' });
+  assert.deepEqual((await entities.listByFile(second.id)).map(e => e.id).sort(), [1,2,3]);
+  assert.deepEqual(await counts(), [2,2,2,1]);
+});
+test('a missing primary version cannot leave a copy pointing at an unrelated entity', async () => {
+  await db.exec('DELETE FROM file_entities WHERE file_id=30 AND entity_id=2');
+  await assert.rejects(duplicate());
+  assert.equal(await files.childByName(10, 'second.txt'), null);
+  assert.deepEqual(await counts(), [1,1,1]);
+});
+test('a stale copy cannot publish an old version after the source changes', async () => {
+  const source = await files.byId(30);
+  assert.equal(await files.selectVersion(30, 1), true);
+  await assert.rejects(personalFiles([]).copyRecursive(source, 10, 1, 'second.txt'));
+  assert.equal(await files.childByName(10, 'second.txt'), null);
+  assert.deepEqual(await counts(), [1,1,1]);
+});
+test('empty files can still be copied without allocating an entity', async () => {
+  await db.exec("INSERT INTO files(id,type,name,owner_id,file_children) VALUES (40,0,'empty',1,10)");
+  await personalFiles([]).moveOrCopy([URI.my('/empty')], URI.my(), true, 'second.txt');
+  assert.equal((await files.childByName(10, 'second.txt')).primary_entity, null);
+  assert.deepEqual(await counts(), [1,1,1]);
+});
+
+test('recursive copies retain their completed child versions and reject symbolic targets', async () => {
+  await db.exec(`
+    INSERT INTO files(id,type,name,owner_id,file_children) VALUES (40,1,'folder',1,10),(41,1,'shortcut',1,10);
+    UPDATE files SET file_children=40 WHERE id=30;
+    UPDATE files SET is_symbolic=true WHERE id=41;
+  `);
+  const personal = personalFiles([]);
+  await personal.moveOrCopy([URI.my('/folder')], URI.my(), true, 'another');
+  const folder = await files.childByName(10, 'another');
+  assert.equal((await files.childByName(folder.id, 'shared.txt')).primary_entity, 2);
+  assert.deepEqual(await counts(), [2,2,2]);
+  await assert.rejects(personal.moveOrCopy([URI.my('/shortcut')], URI.my(), true, 'broken'));
+  assert.equal(await files.childByName(10, 'broken'), null);
+  assert.equal(await files.copyEntry(await files.byId(30), 41, 'broken', 1), null);
+  assert.equal(await files.copyEntry(await files.byId(30), 20, 'foreign', 1), null);
+  assert.deepEqual(await counts(), [2,2,2]);
+});
+
+if (process.env.INCLUDE_PG === '1') {
+  test('selection, personal copy and WebDAV overwrite all wait for a concurrent detach', async () => {
+    const { withLocalDatabase } = await import('../scripts/fixtures/local-postgres.mjs');
+    await withLocalDatabase(async pg => {
+      for (const file of ['0001_init', '0017_entity_encryption']) {
+        await pg.unsafe(await readFile('migrations/' + file + '.sql', 'utf8')).simple();
+      }
+      await pg.unsafe(`
+        INSERT INTO groups(id,name) VALUES (1,'group');
+        INSERT INTO users(id,email,nick,group_users) VALUES (1,'u@example.invalid','u',1);
+        INSERT INTO storage_policies(id,name,type) VALUES (1,'bucket','s3');
+        INSERT INTO entities(type,source,size,reference_count,storage_policy_entities)
+          VALUES (0,'old',4,2,1),(0,'current',5,1,1);
+        INSERT INTO files(type,name,owner_id,size,primary_entity) VALUES (0,'one',1,5,2),(0,'two',1,4,1);
+        INSERT INTO files(id,type,name,owner_id) VALUES (10,1,'',1);
+        UPDATE files SET file_children=10 WHERE type=0;
+        INSERT INTO file_entities VALUES (1,1),(1,2),(2,1);
+      `).simple();
+      const repo = new FileRepo(pg);
+      const first = await repo.byId(1);
+      const second = await repo.byId(2);
+      let operations;
+      await pg.begin(async tx => {
+        assert.equal(await new EntityRepo(tx).detachVersion(1, 1), true);
+        operations = Promise.all([
+          repo.selectVersion(1, 1),
+          repo.copyEntry(first, 10, 'duplicate', 1),
+          repo.replaceFile(first, second, true),
+        ]);
+        for (let i = 0; i < 200; i++) {
+          await tx`SELECT pg_stat_clear_snapshot()`;
+          const [wait] = await tx`
+            SELECT count(*)::int AS n FROM pg_stat_activity
+            WHERE datname = current_database() AND wait_event_type = 'Lock' AND state = 'active'
+          `;
+          if (wait.n === 3) return;
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        throw Error('version operations did not overlap');
+      });
+      const [selected, duplicate, replacement] = await operations;
+      assert.equal(selected, false);
+      assert.equal((await repo.byId(1)).primary_entity, 2);
+      assert.equal((await repo.byId(2)).primary_entity, 1);
+      for (const published of [duplicate, replacement]) {
+        assert.equal(published.primary_entity, 2);
+        assert.deepEqual((await new EntityRepo(pg).listByFile(published.id)).map(e => e.id), [2]);
+      }
+    });
+  });
+  test('concurrent purge requests cannot release the other copy on native PostgreSQL', async () => {
+    const { withLocalDatabase } = await import('../scripts/fixtures/local-postgres.mjs');
+    await withLocalDatabase(async pg => {
+      for (const file of ['0001_init', '0017_entity_encryption']) {
+        await pg.unsafe(await readFile('migrations/' + file + '.sql', 'utf8')).simple();
+      }
+      await pg.unsafe(`
+        INSERT INTO groups(id,name) VALUES (1,'group');
+        INSERT INTO users(id,email,nick,group_users,storage) VALUES (1,'u@example.invalid','u',1,4);
+        INSERT INTO storage_policies(id,name,type) VALUES (1,'bucket','s3');
+        INSERT INTO entities(type,source,size,reference_count,storage_policy_entities,created_by)
+          VALUES (0,'original',4,2,1,1);
+        INSERT INTO files(type,name,owner_id,size,primary_entity) VALUES (0,'one',1,4,1),(0,'two',1,4,1);
+        INSERT INTO file_entities VALUES (1,1),(2,1);
+      `).simple();
+      const repo = new EntityRepo(pg);
+      const remove = id => Promise.all(Array.from({ length: 6 }, () => repo.purgeFiles([id])));
+      const first = await remove(1);
+      assert.equal(first.flatMap(r => r.garbage).length, 0);
+      assert.equal((await repo.byId(1)).reference_count, 1);
+      assert.equal(Number((await pg`SELECT storage FROM users`)[0].storage), 4);
+      const last = await remove(2);
+      assert.equal(last.flatMap(r => r.garbage).length, 1);
+      assert.deepEqual(last.flatMap(r => r.refunded), [1]);
+      assert.equal(Number((await pg`SELECT storage FROM users`)[0].storage), 0);
+      await pg.unsafe(`
+        INSERT INTO entities(type,source,size,reference_count,storage_policy_entities,created_by)
+          VALUES (0,'keep',4,2,1,1);
+        INSERT INTO files(type,name,owner_id,size,primary_entity) VALUES (0,'a',1,4,2),(0,'b',1,4,2);
+        INSERT INTO file_entities VALUES (3,2),(4,2);
+        UPDATE users SET storage=4;
+      `).simple();
+      const unlink = await Promise.all([3,4].map(id => repo.purgeFiles([id], true)));
+      assert.deepEqual(unlink.flatMap(r => r.garbage), []);
+      assert.deepEqual(unlink.flatMap(r => r.refunded), [1]);
+      assert.equal(await repo.byId(2), null);
+      assert.equal(Number((await pg`SELECT storage FROM users`)[0].storage), 0);
+    });
+  });
+}

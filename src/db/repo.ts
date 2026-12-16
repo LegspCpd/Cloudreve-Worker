@@ -1316,39 +1316,17 @@ export class FileRepo {
    * 每层都是独立的索引查找，计划器能展开。
    */
   async resolvePath(ownerId: number, elements: string[]): Promise<FileRow | null> {
-    // 路径 → 目录行的 colo 级缓存（60s）：桌面端同步、反复进出同一目录时，
-    // 命中就是零往返。
-    //
-    // ⚠️ 只缓存**目录行**（理由见 fs.ts resolveMy 的注释：文件行进缓存会让
-    // 「PUT 完立刻读」拿到没有 entity 的旧行）。命中校验 file_children 非 NULL
-    // （还挂在树上）：Cache API 实测会活过声明的 max-age，删掉的目录会从
-    // 缓存里爬出来 —— 拿它当父目录建文件直接外键 500（2026-10-26 实测）。
-    const cacheKey = `dirresolve:${ownerId}:${elements.join('/')}`;
-    const hit = await coloCacheGetJson<Record<string, unknown>>(cacheKey, 60);
-    if (hit) {
-      if (Number(hit.type) === 1 && hit.file_children != null) return normalizeFile(hit);
-      void coloCacheDelete(cacheKey);
-    }
-
+    // A cached parent ID may now belong to a renamed or trashed subtree.
     let current = await this.ensureRoot(ownerId);
     if (elements.length >= 3) {
       const fast = await this.resolvePathJoined(current.id, elements);
-      // 命中即返回；空结果交给下面的逐段路径（可能是符号目录，也可能不存在）。
-      // 不存在时多花 N 次查询，但这是异常路径，不在热路径上。
-      if (fast) {
-        if (fast.type === 1 && fast.file_children !== null) {
-          void coloCachePutJson(cacheKey, { ...fast }, 120);
-        }
-        return fast;
-      }
+      if (fast) return fast;
     }
     for (const el of elements) {
+      if (current.is_symbolic || current.type !== 1) return null;
       const next = await this.childByName(current.id, el);
       if (!next) return null;
       current = next;
-    }
-    if (current.type === 1 && current.file_children !== null) {
-      void coloCachePutJson(cacheKey, { ...current }, 120);
     }
     return current;
   }
@@ -1920,9 +1898,119 @@ export class FileRepo {
       WHERE id = ANY(${ids}::int[])
     `;
   }
-  async updateParent(id: number, parentId: number | null): Promise<void> {
+  /** A single entry, its completed versions and their reference counts must
+   * become visible together. Directory children are copied separately. */
+  async copyEntry(src: FileRow, parentId: number, name: string, policyId: number): Promise<FileRow | null> {
+    const rows = await this.sql`
+      WITH source AS (
+        SELECT f.* FROM files f JOIN files p ON p.id = ${parentId}
+        WHERE f.id = ${src.id} AND f.owner_id = ${src.owner_id} AND f.type = ${src.type}
+          AND f.file_children = ${src.file_children} AND f.name = ${src.name} AND NOT f.is_symbolic
+          AND f.primary_entity IS NOT DISTINCT FROM ${src.primary_entity}::int
+          AND p.owner_id = f.owner_id AND p.type = 1 AND NOT p.is_symbolic
+          AND (p.file_children IS NOT NULL OR p.name = '')
+        FOR SHARE OF f, p
+      ), available AS (
+        SELECT e.id, e.type FROM source s JOIN file_entities fe ON fe.file_id = s.id
+        JOIN entities e ON e.id = fe.entity_id
+        WHERE s.type = 0 AND s.primary_entity IS NOT NULL AND e.deleted_at IS NULL
+          AND e.upload_session_id IS NULL AND e.reference_count > 0
+        ORDER BY e.id FOR SHARE OF fe FOR UPDATE OF e
+      ), copied AS (
+        INSERT INTO files (type, name, owner_id, file_children, size, storage_policy_files,
+                           primary_entity, props, encrypted)
+        SELECT s.type, ${name}, s.owner_id, ${parentId}, s.size, ${policyId},
+               s.primary_entity, s.props - 'share_charge_entity', s.encrypted
+        FROM source s WHERE s.type = 1 OR (s.primary_entity IS NULL AND s.size = 0)
+          OR EXISTS (SELECT 1 FROM available WHERE id = s.primary_entity AND type = 0)
+        RETURNING *
+      ), retained AS (
+        UPDATE entities e SET reference_count = e.reference_count + 1, updated_at = now()
+        FROM available a WHERE a.id = e.id AND EXISTS (SELECT 1 FROM copied)
+        RETURNING e.id
+      ), linked AS (
+        INSERT INTO file_entities (file_id, entity_id)
+        SELECT c.id, r.id FROM copied c CROSS JOIN retained r
+      )
+      SELECT * FROM copied
+    ` as Record<string, unknown>[];
+    return rows[0] ? normalizeFile(rows[0]) : null;
+  }
+
+  /** WebDAV file overwrite. Vacate the unique name and publish the replacement
+   * in the same statement. A stale source or destination must leave both intact. */
+  async replaceFile(src: FileRow, dst: FileRow, copy: boolean): Promise<FileRow | null> {
+    if (src.id === dst.id || src.owner_id !== dst.owner_id) return null;
+    const rows = await this.sql`
+      WITH locked AS (
+        SELECT * FROM files WHERE owner_id = ${src.owner_id} AND type = 0 AND (
+          (id = ${src.id} AND name = ${src.name} AND file_children = ${src.file_children}
+            AND primary_entity IS NOT DISTINCT FROM ${src.primary_entity}::int)
+          OR (id = ${dst.id} AND name = ${dst.name} AND file_children = ${dst.file_children}
+            AND primary_entity IS NOT DISTINCT FROM ${dst.primary_entity}::int)
+        ) ORDER BY id FOR UPDATE
+      ), available AS (
+        SELECT e.id, e.type FROM locked s JOIN file_entities fe ON fe.file_id = s.id
+        JOIN entities e ON e.id = fe.entity_id
+        WHERE s.id = ${src.id} AND s.primary_entity IS NOT NULL AND e.deleted_at IS NULL
+          AND e.upload_session_id IS NULL AND e.reference_count > 0
+          AND (${copy}::boolean OR e.id = s.primary_entity)
+        ORDER BY e.id FOR SHARE OF fe FOR UPDATE OF e
+      ), displaced AS (
+        UPDATE files SET name = ${uuidv4()}, file_children = NULL, updated_at = now()
+        WHERE id = ${dst.id} AND (SELECT count(*) FROM locked) = 2
+          AND EXISTS (
+            SELECT 1 FROM locked s WHERE s.id = ${src.id} AND (
+              (s.primary_entity IS NULL AND s.size = 0) OR
+              EXISTS (SELECT 1 FROM available WHERE id = s.primary_entity AND type = 0)
+            )
+          )
+        RETURNING id
+      ), moved AS (
+        UPDATE files SET name = ${dst.name}, file_children = ${dst.file_children}, updated_at = now()
+        WHERE id = ${src.id} AND NOT ${copy}::boolean AND EXISTS (SELECT 1 FROM displaced)
+        RETURNING *
+      ), copied AS (
+        INSERT INTO files (type, name, owner_id, file_children, size, storage_policy_files,
+                           primary_entity, props, encrypted)
+        SELECT 0, ${dst.name}, owner_id, ${dst.file_children}, size, storage_policy_files,
+               primary_entity, props - 'share_charge_entity', encrypted
+        FROM locked WHERE id = ${src.id} AND ${copy}::boolean AND EXISTS (SELECT 1 FROM displaced)
+        RETURNING *
+      ), retained AS (
+        UPDATE entities e SET reference_count = e.reference_count + 1, updated_at = now()
+        FROM available a WHERE a.id = e.id AND EXISTS (SELECT 1 FROM copied)
+        RETURNING e.id
+      ), linked AS (
+        INSERT INTO file_entities (file_id, entity_id)
+        SELECT c.id, r.id FROM copied c CROSS JOIN retained r
+      )
+      SELECT * FROM moved UNION ALL SELECT * FROM copied
+    ` as Record<string, unknown>[];
+    return rows[0] ? normalizeFile(rows[0]) : null;
+  }
+
+  /** Match the exact trash entry. A retry must not move an already restored
+   * file or an entry that has been trashed again under another name. */
+  async restoreFromTrash(file: FileRow, parentId: number, name: string): Promise<FileRow | null> {
+    const rows = await this.sql`
+      WITH parent AS (
+        SELECT id FROM files WHERE id = ${parentId} AND owner_id = ${file.owner_id}
+          AND type = 1 AND NOT is_symbolic AND (file_children IS NOT NULL OR name = '')
+        FOR SHARE
+      )
+      UPDATE files f SET file_children = parent.id, name = ${name}, updated_at = now()
+      FROM parent WHERE f.id = ${file.id} AND f.owner_id = ${file.owner_id}
+        AND f.file_children IS NULL AND f.name <> '' AND f.name = ${file.name}
+      RETURNING f.*
+    ` as Record<string, unknown>[];
+    return rows[0] ? normalizeFile(rows[0]) : null;
+  }
+
+  async updateParent(id: number, parentId: number | null, newName?: string): Promise<void> {
     await this.sql`
-      UPDATE files SET file_children = ${parentId}, updated_at = now() WHERE id = ${id}
+      UPDATE files SET file_children = ${parentId}, name = COALESCE(${newName ?? null}::text, name),
+        updated_at = now() WHERE id = ${id}
     `;
   }
 
@@ -1938,6 +2026,70 @@ export class FileRepo {
   async updatePrimaryEntity(id: number, entityId: number | null): Promise<void> {
     await this.sql`
       UPDATE files SET primary_entity = ${entityId}, updated_at = now() WHERE id = ${id}
+    `;
+  }
+
+  async selectVersion(fileId: number, entityId: number): Promise<boolean> {
+    const rows = (await this.sql`
+      WITH target AS (
+        SELECT id FROM files WHERE id = ${fileId} AND type = 0 FOR UPDATE
+      ), version AS (
+        SELECT e.id, e.size, e.enc_meta, e.storage_policy_entities, t.id AS file_id
+        FROM target t JOIN file_entities fe ON fe.file_id = t.id JOIN entities e ON e.id = fe.entity_id
+        WHERE e.id = ${entityId} AND e.deleted_at IS NULL AND e.type = 0
+          AND e.upload_session_id IS NULL AND e.reference_count > 0
+        FOR SHARE OF fe, e
+      )
+      UPDATE files f SET primary_entity = e.id, size = e.size,
+        encrypted = (e.enc_meta IS NOT NULL), storage_policy_files = e.storage_policy_entities,
+        updated_at = now()
+      FROM version e WHERE f.id = e.file_id
+      RETURNING f.id
+    `) as { id: number }[];
+    return rows.length === 1;
+  }
+
+  /** The share grants the current version only. Keep the file, reference
+   * count and link in one statement so any failure unwinds all three. */
+  async saveSharedFile(file: FileRow, ownerId: number, parentId: number): Promise<boolean> {
+    const rows = await this.sql`
+      WITH source AS (
+        SELECT f.* FROM files f JOIN files p ON p.id = ${parentId}
+        WHERE p.owner_id = ${ownerId} AND p.type = 1 AND NOT p.is_symbolic
+          AND (p.file_children IS NOT NULL OR p.name = '')
+          AND f.id = ${file.id} AND f.owner_id = ${file.owner_id} AND f.type = 0
+          AND f.file_children IS NOT NULL AND f.name = ${file.name}
+          AND f.size = ${file.size} AND f.primary_entity IS NOT DISTINCT FROM ${file.primary_entity}::int
+        FOR SHARE OF f, p
+      ), retained AS (
+        UPDATE entities e SET reference_count = e.reference_count + 1, updated_at = now()
+        FROM source s JOIN file_entities fe ON fe.file_id = s.id AND fe.entity_id = s.primary_entity
+        WHERE e.id = fe.entity_id AND e.type = 0 AND e.deleted_at IS NULL
+          AND e.reference_count > 0 AND e.upload_session_id IS NULL AND e.size = s.size
+        RETURNING e.id, e.storage_policy_entities, e.enc_meta
+      ), saved AS (
+        INSERT INTO files (type, name, owner_id, file_children, size, primary_entity,
+                           storage_policy_files, encrypted, props)
+        SELECT 0, s.name, ${ownerId}, ${parentId}, s.size, r.id,
+               COALESCE(r.storage_policy_entities, s.storage_policy_files),
+               r.enc_meta IS NOT NULL, CASE WHEN r.id IS NOT NULL
+                 THEN jsonb_build_object('share_charge_entity', r.id) ELSE '{}'::jsonb END
+        FROM source s LEFT JOIN retained r ON r.id = s.primary_entity
+        WHERE r.id IS NOT NULL OR (s.primary_entity IS NULL AND s.size = 0)
+        RETURNING id, primary_entity
+      ), linked AS (
+        INSERT INTO file_entities (file_id, entity_id)
+        SELECT id, primary_entity FROM saved WHERE primary_entity IS NOT NULL
+      )
+      SELECT id FROM saved
+    ` as { id: number }[];
+    return rows.length === 1;
+  }
+
+  async deleteEmptyUpload(id: number, ownerId: number): Promise<void> {
+    await this.sql`
+      DELETE FROM files WHERE id = ${id} AND owner_id = ${ownerId} AND type = 0
+        AND primary_entity IS NULL AND NOT EXISTS (SELECT 1 FROM file_entities WHERE file_id = ${id})
     `;
   }
 
@@ -2216,53 +2368,179 @@ export class EntityRepo {
   }
 
   /**
-   * 原子抢占上传会话：仅当 entities.upload_session_id 仍等于本次会话时才清零并返回，
-   * 否则（已被并发/重试的另一次收尾清零）返回 false。这是收尾防重入的权威锁，
-   * 比 KV 完成标记可靠（KV 写是弱一致、存在竞态窗口，check-then-set 会漏）。
+   * Lock the destination and pending entity before debiting the owner. Every
+   * mutation depends on the preceding RETURNING rows. A failed link rolls the
+   * entire statement back, including the claim. A duplicate has no pending row.
    */
-  async claimUploadSession(id: number, sessionId: string, size?: number): Promise<boolean> {
+  async commitUpload(args: {
+    fileId: number; entityId: number; uid: number; id: string; size: number;
+  }, maxStorage: number | null, previous?: number | null): Promise<'ok' | 'duplicate' | 'stale' | 'quota'> {
+    const limit = maxStorage && maxStorage > 0 ? maxStorage : null;
     const rows = (await this.sql`
-      UPDATE entities SET upload_session_id = NULL,
-          size = COALESCE(${size ?? null}::bigint, size),
-          -- 认领成功说明这次收尾真的在走，之前登记的「可回收」标记要撤掉
-          recycle_options = COALESCE(recycle_options, '{}'::jsonb) - 'recyclable',
+      WITH target AS (
+        SELECT id FROM files
+        WHERE id = ${args.fileId} AND owner_id = ${args.uid} AND type = 0
+          AND (${previous === undefined}::boolean OR primary_entity IS NOT DISTINCT FROM ${previous ?? null}::int)
+        FOR UPDATE
+      ), pending AS (
+        SELECT id FROM entities
+        WHERE id = ${args.entityId} AND upload_session_id = ${args.id}::uuid
+          AND deleted_at IS NULL AND created_by = ${args.uid} AND size = ${args.size}
+          AND EXISTS (SELECT 1 FROM target)
+        FOR UPDATE
+      ), charged AS (
+        UPDATE users SET storage = storage + ${args.size}, updated_at = now()
+        WHERE id = ${args.uid} AND deleted_at IS NULL AND EXISTS (SELECT 1 FROM pending)
+          AND (${limit}::bigint IS NULL OR storage <= ${limit}::bigint - ${args.size})
+        RETURNING id
+      ), claimed AS (
+        UPDATE entities SET upload_session_id = NULL, updated_at = now(),
+          recycle_options = COALESCE(recycle_options, '{}'::jsonb) - 'recyclable'
+        WHERE id IN (SELECT id FROM pending) AND EXISTS (SELECT 1 FROM charged)
+        RETURNING id, size, enc_meta, storage_policy_entities
+      ), linked AS (
+        INSERT INTO file_entities (file_id, entity_id)
+        SELECT ${args.fileId}, id FROM claimed
+        RETURNING entity_id
+      ), promoted AS (
+        UPDATE files f SET primary_entity = e.id, size = e.size,
+          encrypted = (e.enc_meta IS NOT NULL), storage_policy_files = e.storage_policy_entities,
           updated_at = now()
-      WHERE id = ${id} AND upload_session_id = ${sessionId}::uuid
+        FROM claimed e JOIN linked l ON l.entity_id = e.id
+        WHERE f.id = ${args.fileId}
+        RETURNING f.id
+      )
+      SELECT CASE
+        WHEN EXISTS (SELECT 1 FROM promoted) THEN 'ok'
+        WHEN EXISTS (SELECT 1 FROM pending) THEN 'quota'
+        WHEN EXISTS (SELECT 1 FROM file_entities WHERE file_id = ${args.fileId} AND entity_id = ${args.entityId})
+          THEN 'duplicate'
+        ELSE 'stale'
+      END AS result
+    `) as { result: 'ok' | 'duplicate' | 'stale' | 'quota' }[];
+    const result = rows[0]!.result;
+    if (result !== 'stale') return result;
+
+    // A concurrent finisher can commit while we wait for the file lock.
+    // PostgreSQL rechecks the locked pending row, but a plain SELECT in the
+    // same statement still sees the pre-lock snapshot of file_entities.
+    // Only the ambiguous path needs another snapshot. Never repeat the debit.
+    const committed = (await this.sql`
+      SELECT 1 FROM file_entities fe JOIN files f ON f.id = fe.file_id
+      WHERE fe.file_id = ${args.fileId} AND fe.entity_id = ${args.entityId} AND f.owner_id = ${args.uid}
+    `) as unknown[];
+    return committed.length ? 'duplicate' : 'stale';
+  }
+
+  /**
+   * Publish an already verified storage write. Recheck both the version and
+   * the object read before streaming. The locked reference count decides
+   * whether to move the entity or split off an independent physical copy.
+   */
+  async commitTransfer(file: FileRow, source: EntityRow, dest: {
+    policyId: number; path: string; encMeta: string | null; maxStorage: number | null;
+  }): Promise<'moved' | 'split' | 'stale' | 'quota'> {
+    const limit = dest.maxStorage && dest.maxStorage > 0 ? dest.maxStorage : null;
+    const rows = await this.sql`
+      WITH target AS (
+        SELECT id FROM files WHERE id = ${file.id} AND owner_id = ${file.owner_id}
+          AND primary_entity = ${source.id} AND type = 0 FOR UPDATE
+      ), original AS (
+        SELECT e.* FROM entities e JOIN file_entities fe ON fe.entity_id = e.id
+        JOIN target t ON t.id = fe.file_id
+        WHERE e.id = ${source.id} AND e.source = ${source.source}
+          AND e.storage_policy_entities = ${source.storage_policy_entities}
+          AND e.enc_meta IS NOT DISTINCT FROM ${source.enc_meta ?? null}::text
+          AND e.deleted_at IS NULL AND e.upload_session_id IS NULL AND e.reference_count > 0
+        FOR UPDATE OF e, fe
+      ), moved AS (
+        UPDATE entities e SET source = ${dest.path}, storage_policy_entities = ${dest.policyId},
+          enc_meta = ${dest.encMeta}, updated_at = now()
+        FROM original o WHERE e.id = o.id AND o.reference_count = 1
+        RETURNING e.id
+      ), charged AS (
+        -- Saving another user's share already charged the recipient. A local
+        -- copy, in contrast, was free until it acquired its own object.
+        UPDATE users u SET storage = u.storage + o.size, updated_at = now()
+        FROM original o WHERE o.reference_count > 1 AND o.created_by = u.id
+          AND u.id = ${file.owner_id} AND u.deleted_at IS NULL
+          AND (${limit}::bigint IS NULL OR u.storage <= ${limit}::bigint - o.size)
+        RETURNING u.id
+      ), split AS (
+        INSERT INTO entities (type, source, size, reference_count, storage_policy_entities,
+                              created_by, enc_meta, recycle_options)
+        SELECT type, ${dest.path}, size, 1, ${dest.policyId}, ${file.owner_id}, ${dest.encMeta}, '{}'::jsonb
+        FROM original WHERE reference_count > 1
+          AND (created_by IS DISTINCT FROM ${file.owner_id}::int OR EXISTS (SELECT 1 FROM charged))
+        RETURNING id
+      ), relinked AS (
+        UPDATE file_entities SET entity_id = split.id FROM split
+        WHERE file_id = ${file.id} AND entity_id = ${source.id}
+        RETURNING entity_id
+      ), released AS (
+        UPDATE entities SET reference_count = reference_count - 1, updated_at = now()
+        WHERE id = ${source.id} AND EXISTS (SELECT 1 FROM relinked)
+        RETURNING id
+      ), published AS (
+        UPDATE files SET primary_entity = p.id, storage_policy_files = ${dest.policyId},
+          props = CASE WHEN p.id <> ${source.id} AND props->>'share_charge_entity' = ${String(source.id)}
+            THEN props - 'share_charge_entity' ELSE props END,
+          encrypted = ${dest.encMeta !== null}, updated_at = now()
+        FROM (SELECT id FROM moved UNION ALL SELECT entity_id FROM relinked) p
+        WHERE files.id = ${file.id} RETURNING files.id
+      )
+      SELECT CASE WHEN EXISTS (SELECT 1 FROM moved) THEN 'moved'
+        WHEN EXISTS (SELECT 1 FROM released) THEN 'split'
+        WHEN EXISTS (SELECT 1 FROM original) THEN 'quota'
+        ELSE 'stale' END AS result
+    ` as { result: 'moved' | 'split' | 'stale' | 'quota' }[];
+    return rows[0]!.result;
+  }
+
+  /** Only an unclaimed session can authorize physical cleanup. */
+  async discardPending(id: number, sessionId: string): Promise<boolean> {
+    const rows = (await this.sql`
+      DELETE FROM entities e WHERE id = ${id} AND upload_session_id = ${sessionId}::uuid
+        AND NOT EXISTS (SELECT 1 FROM file_entities WHERE entity_id = e.id)
       RETURNING id
     `) as { id: number }[];
-    return rows.length > 0;
+    return rows.length === 1;
   }
 
-  /**
-   * 把实体登记为「可回收」。
-   *
-   * 用在收尾失败但**保留会话可重试**的分支：实体还没挂到任何文件上，
-   * 如果用户从此不再重试，它就是永远查不到来源的孤儿（还有一份远端对象）。
-   * 标记后 listStale 会在较短宽限期后连对象带行一起清掉；用户重试成功时
-   * `claimUploadSession` 会把标记撤掉。
-   */
-  async markRecyclable(id: number): Promise<void> {
+  /** Release an abandoned write only if it was never committed. */
+  async markRecyclable(id: number, sessionId: string): Promise<void> {
     await this.sql`
-      UPDATE entities
-      SET recycle_options = COALESCE(recycle_options, '{}'::jsonb) || '{"recyclable": true}'::jsonb,
-          updated_at = now()
-      WHERE id = ${id}
+      UPDATE entities SET reference_count = 0, upload_session_id = NULL,
+        recycle_options = COALESCE(recycle_options, '{}'::jsonb) || '{"recyclable":true}'::jsonb,
+        updated_at = now()
+      WHERE id = ${id} AND upload_session_id = ${sessionId}::uuid
+        AND NOT EXISTS (SELECT 1 FROM file_entities WHERE entity_id = ${id})
     `;
   }
 
-  /**
-   * 把认领还回去（容量预占失败 / 事务回滚时用）。
-   *
-   * 只在 `upload_session_id` 仍是空（本会话刚认领过）时才写回，避免把别人的
-   * 新会话覆盖掉。写回后同一个会话可以重试收尾。
-   */
-  async releaseUploadSession(id: number, sessionId: string): Promise<void> {
-    await this.sql`
-      UPDATE entities SET upload_session_id = ${sessionId}::uuid, updated_at = now()
-      WHERE id = ${id} AND upload_session_id IS NULL
-    `;
+  /** Only the request that actually detached a historical version may release it. */
+  async detachVersion(fileId: number, entityId: number): Promise<boolean> {
+    const rows = (await this.sql`
+      WITH target AS (
+        SELECT id, owner_id, props FROM files WHERE id = ${fileId} AND primary_entity IS DISTINCT FROM ${entityId}
+        FOR UPDATE
+      ), removed AS (
+        DELETE FROM file_entities WHERE file_id IN (SELECT id FROM target) AND entity_id = ${entityId}
+        RETURNING entity_id
+      ), refunded AS (
+        UPDATE users u SET storage = GREATEST(0, u.storage - e.size), updated_at = now()
+        FROM target t, removed r JOIN entities e ON e.id = r.entity_id
+        WHERE u.id = t.owner_id AND t.props->>'share_charge_entity' = r.entity_id::text
+        RETURNING u.id
+      )
+      SELECT entity_id, (SELECT id FROM refunded) AS refunded FROM removed
+    `) as { entity_id: number; refunded: number | null }[];
+    if (rows[0]?.refunded) {
+      const { evictUserCache } = await import('../services/userCache');
+      await evictUserCache(rows[0].refunded).catch(() => {});
+    }
+    return rows.length === 1;
   }
-
   /** 增加引用计数（多个文件共用同一份内容时）。 */
   async retain(ids: number[]): Promise<void> {
     if (ids.length === 0) return;
@@ -2332,6 +2610,56 @@ export class EntityRepo {
       LIMIT ${limit}
     `) as Record<string, unknown>[];
     return rows.map(normalizeEntity);
+  }
+
+  /**
+   * Only the winning DELETE can release a file's references. PostgreSQL reads
+   * the links from the statement snapshot before ON DELETE CASCADE, while
+   * RETURNING excludes files already deleted by a concurrent purge or retry.
+   */
+  async purgeFiles(fileIds: number[], unlinkOnly = false): Promise<{ garbage: EntityRow[]; refunded: number[] }> {
+    if (!fileIds.length) return { garbage: [], refunded: [] };
+    const rows = await this.sql`
+      WITH removed AS (
+        DELETE FROM files WHERE id = ANY(${fileIds}::int[]) RETURNING id, owner_id, props
+      ), refs AS (
+        SELECT fe.entity_id, count(*)::int AS n
+        FROM file_entities fe JOIN removed r ON r.id = fe.file_id
+        GROUP BY fe.entity_id
+      ), targets AS (
+        SELECT e.id, e.size, refs.n, (${unlinkOnly}::boolean AND e.reference_count <= refs.n) AS unlink
+        FROM entities e JOIN refs ON e.id = refs.entity_id
+        WHERE e.reference_count > 0 AND e.deleted_at IS NULL
+        ORDER BY e.id FOR UPDATE OF e
+      ), unlinked AS (
+        -- Do not leave zero-reference rows for cron to delete from storage
+        -- if the request stops immediately after committing this statement.
+        DELETE FROM entities e USING targets t WHERE e.id = t.id AND t.unlink
+        RETURNING e.created_by, e.size
+      ), released AS (
+        UPDATE entities e SET reference_count = GREATEST(0, e.reference_count - t.n), updated_at = now()
+        FROM targets t WHERE e.id = t.id AND NOT t.unlink
+        RETURNING e.*
+      ), credits AS (
+        SELECT created_by AS uid, size FROM released WHERE reference_count = 0
+        UNION ALL
+        SELECT created_by, size FROM unlinked
+        UNION ALL
+        SELECT r.owner_id, e.size FROM removed r JOIN file_entities fe ON fe.file_id = r.id
+        JOIN targets e ON e.id = fe.entity_id
+        WHERE r.props->>'share_charge_entity' = e.id::text
+      ), refunded AS (
+        UPDATE users u SET storage = GREATEST(0, u.storage - c.bytes), updated_at = now()
+        FROM (SELECT uid, sum(size)::bigint AS bytes FROM credits GROUP BY uid) c
+        WHERE u.id = c.uid RETURNING u.id
+      )
+      SELECT e.*, u.id AS refunded FROM (SELECT * FROM released WHERE reference_count = 0) e
+      FULL JOIN refunded u ON false
+    ` as Record<string, unknown>[];
+    return {
+      garbage: rows.filter(r => r.id != null).map(normalizeEntity),
+      refunded: rows.filter(r => r.refunded != null).map(r => toNum(r.refunded)),
+    };
   }
 
   async listByFile(fileId: number): Promise<EntityRow[]> {
@@ -2405,25 +2733,8 @@ export class ShareRepo {
     owner: UserRow | null;
     ownerGroup: GroupRow | null;
   } | null> {
-    // ⚠️ colo 缓存（15s）。分享页是外链高频入口，每次访问都要这一条 JOIN。
-    // 15s 是权衡：分享属性（密码/过期/白名单）改完最多 15 秒生效，足够短；
-    // 而分享页的重复访问远密于修改。
-    //
-    // **remain_downloads 的陈旧值不影响正确性**：限次预占走的是
-    // reserveShareDownload 的原子 UPDATE（见 services/share.ts），它读的是库
-    // 里的真实值，不看这里的缓存快照。缓存只用于「展示与准入判定」。
-    const cacheKey = `sharebundle:${id}`;
-    const hit = await coloCacheGetJson<Record<string, unknown>>(cacheKey, 15);
-    if (hit) {
-      return {
-        share: normalizeShare(hit.share as Record<string, unknown>),
-        file: hit.file ? normalizeFile(hit.file as Record<string, unknown>) : null,
-        owner: hit.owner ? normalizeUser(hit.owner as Record<string, unknown>) : null,
-        ownerGroup: hit.ownerGroup
-          ? normalizeGroup(hit.ownerGroup as Record<string, unknown>)
-          : null,
-      };
-    }
+    // This join is used for access decisions. A cached bundle also contains
+    // the owner's private account fields and can outlive a revocation.
     const rows = (await this.sql`
       SELECT row_to_json(s.*) AS __share,
              row_to_json(f.*) AS __file,
@@ -2443,15 +2754,12 @@ export class ShareRepo {
     const fileRaw = toJson<Record<string, unknown> | null>(row.__file, null);
     const ownerRaw = toJson<Record<string, unknown> | null>(row.__owner, null);
     const groupRaw = toJson<Record<string, unknown> | null>(row.__group, null);
-    const bundle = {
+    return {
       share: normalizeShare(shareRaw),
       file: fileRaw ? normalizeFile(fileRaw) : null,
       owner: ownerRaw ? normalizeUser(ownerRaw) : null,
       ownerGroup: groupRaw ? normalizeGroup(groupRaw) : null,
     };
-    // 只缓存「分享存在」的情形：不存在的分享要能立刻被创建出来（新建后立即可见）
-    void coloCachePutJson(cacheKey, bundle, 60);
-    return bundle;
   }
 
   async create(args: {
@@ -2506,8 +2814,6 @@ export class ShareRepo {
         updated_at       = now()
       WHERE id = ${id}
     `;
-    // 分享属性变了（密码/过期/白名单/次数），缓存立刻作废
-    void coloCacheDelete(`sharebundle:${id}`);
   }
 
   /** 用户是否已购买过该分享（用于下载闸门与 UI 展示）。 */
@@ -2624,6 +2930,7 @@ export class ShareRepo {
           END,
           updated_at = now()
       WHERE id = ${id}
+        AND deleted_at IS NULL AND (expires IS NULL OR expires > now())
         AND (remain_downloads IS NULL OR remain_downloads > 0)
       RETURNING id
     `) as Array<{ id: number }>;
@@ -2690,14 +2997,10 @@ export class ShareRepo {
   }
 
   async softDelete(id: number): Promise<void> {
-    // 删了分享就要让它的 bundle 立刻失效，否则「删完还能打开」直到 15s TTL。
-    // 这与 softDeleteMany / update 保持一致 —— 之前只有单条删除漏了。
-    void coloCacheDelete(`sharebundle:${id}`);
     await this.sql`UPDATE shares SET deleted_at = now(), updated_at = now() WHERE id = ${id}`;
   }
 
   async softDeleteMany(ids: number[], userId: number): Promise<void> {
-    for (const id of ids) void coloCacheDelete(`sharebundle:${id}`);
     if (ids.length === 0) return;
     // ⚠️ 必须合成一条语句。原实现 for 循环逐 id UPDATE —— Neon HTTP 驱动下
     // 每条都是独立 HTTPS 往返（冷态 350~500ms），删 50 个分享就是 50 次往返，

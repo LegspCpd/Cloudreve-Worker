@@ -22,7 +22,7 @@ const code = codeOnly(src);
   const i = code.indexOf('const errors: string[] = [];');
   const block = i < 0 ? '' : code.slice(i, i + 2600);
   check('找到批量删除的 errors 收集处', i >= 0);
-  check('错误信息包含真实原因', /errors\.push\(`\$\{uri\.toString\(\)\}: \$\{reason\}`\)/.test(block),
+  check('错误信息保留路径和原因，移除密码与查询参数', /errors\.push\(`\$\{uri\.withoutCredentials\(\)\}: \$\{reason\}`\)/.test(block),
     '仍然只 push uri，丢了原因');
   check('reason 兼容 AppError/Error/其他',
     /e instanceof AppError/.test(block) && /e instanceof Error/.test(block));

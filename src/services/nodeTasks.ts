@@ -23,7 +23,7 @@
  */
 import type { Env } from '../env';
 import type { AppContext } from './context';
-import type { TaskRow } from '../db/types';
+import type { StoragePolicyRow, TaskRow } from '../db/types';
 import { loadSettings } from '../settings/provider';
 import { BACKEND_VERSION } from '../lib/version';
 import { pickNode, NodeCapability } from './nodePool';
@@ -70,9 +70,9 @@ export interface DispatchResult {
  */
 export async function dispatchRemoteDownload(
   env: Env,
-  args: { taskId: number; userId: number; url: string; dst: string },
+  args: { taskId: number; userId: number; url: string; dst: string; policy: StoragePolicyRow },
 ): Promise<DispatchResult | null> {
-  const node = await pickNode(env, NodeCapability.RemoteDownload);
+  const node = await pickNode(env, NodeCapability.RemoteDownload, args.userId, args.policy);
   if (!node) return null;
 
   const meta = await siteMeta(env);
@@ -107,12 +107,13 @@ export async function dispatchTranscode(
     taskId: number;
     userId: number;
     srcUrl: string;
+    policy: StoragePolicyRow;
     dst: string;
     preset: string;
     fileName: string;
   },
 ): Promise<DispatchResult | null> {
-  const node = await pickNode(env, NodeCapability.Transcode);
+  const node = await pickNode(env, NodeCapability.Transcode, args.userId, args.policy);
   if (!node) return null;
 
   const meta = await siteMeta(env);
