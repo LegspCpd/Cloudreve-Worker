@@ -141,7 +141,7 @@ try {
 if (process.env.INCLUDE_PG === '1') {
   const { withLocalDatabase } = await import('../scripts/fixtures/local-postgres.mjs');
   await withLocalDatabase(async pg => {
-    for (const migration of ['0001_init', '0017_entity_encryption']) {
+    for (const migration of ['0001_init', '0003_dav_passkey', '0017_entity_encryption', '0026_audit_v4b']) {
       await pg.unsafe(await readFile('migrations/' + migration + '.sql', 'utf8')).simple();
     }
     await pg.unsafe(`
