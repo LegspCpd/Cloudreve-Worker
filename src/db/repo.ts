@@ -1898,6 +1898,45 @@ export class FileRepo {
       WHERE id = ANY(${ids}::int[])
     `;
   }
+  /** A single entry, its completed versions and their reference counts must
+   * become visible together. Directory children are copied separately. */
+  async copyEntry(src: FileRow, parentId: number, name: string, policyId: number): Promise<FileRow | null> {
+    const rows = await this.sql`
+      WITH source AS (
+        SELECT f.* FROM files f JOIN files p ON p.id = ${parentId}
+        WHERE f.id = ${src.id} AND f.owner_id = ${src.owner_id} AND f.type = ${src.type}
+          AND f.file_children = ${src.file_children} AND f.name = ${src.name} AND NOT f.is_symbolic
+          AND f.primary_entity IS NOT DISTINCT FROM ${src.primary_entity}::int
+          AND p.owner_id = f.owner_id AND p.type = 1 AND NOT p.is_symbolic
+          AND (p.file_children IS NOT NULL OR p.name = '')
+        FOR SHARE OF f, p
+      ), available AS (
+        SELECT e.id, e.type FROM source s JOIN file_entities fe ON fe.file_id = s.id
+        JOIN entities e ON e.id = fe.entity_id
+        WHERE s.type = 0 AND s.primary_entity IS NOT NULL AND e.deleted_at IS NULL
+          AND e.upload_session_id IS NULL AND e.reference_count > 0
+        ORDER BY e.id FOR SHARE OF fe FOR UPDATE OF e
+      ), copied AS (
+        INSERT INTO files (type, name, owner_id, file_children, size, storage_policy_files,
+                           primary_entity, props, encrypted)
+        SELECT s.type, ${name}, s.owner_id, ${parentId}, s.size, ${policyId},
+               s.primary_entity, s.props - 'share_charge_entity', s.encrypted
+        FROM source s WHERE s.type = 1 OR (s.primary_entity IS NULL AND s.size = 0)
+          OR EXISTS (SELECT 1 FROM available WHERE id = s.primary_entity AND type = 0)
+        RETURNING *
+      ), retained AS (
+        UPDATE entities e SET reference_count = e.reference_count + 1, updated_at = now()
+        FROM available a WHERE a.id = e.id AND EXISTS (SELECT 1 FROM copied)
+        RETURNING e.id
+      ), linked AS (
+        INSERT INTO file_entities (file_id, entity_id)
+        SELECT c.id, r.id FROM copied c CROSS JOIN retained r
+      )
+      SELECT * FROM copied
+    ` as Record<string, unknown>[];
+    return rows[0] ? normalizeFile(rows[0]) : null;
+  }
+
   /** WebDAV file overwrite. Vacate the unique name and publish the replacement
    * in the same statement. A stale source or destination must leave both intact. */
   async replaceFile(src: FileRow, dst: FileRow, copy: boolean): Promise<FileRow | null> {
@@ -1910,14 +1949,22 @@ export class FileRepo {
           OR (id = ${dst.id} AND name = ${dst.name} AND file_children = ${dst.file_children}
             AND primary_entity IS NOT DISTINCT FROM ${dst.primary_entity}::int)
         ) ORDER BY id FOR UPDATE
+      ), available AS (
+        SELECT e.id, e.type FROM locked s JOIN file_entities fe ON fe.file_id = s.id
+        JOIN entities e ON e.id = fe.entity_id
+        WHERE s.id = ${src.id} AND s.primary_entity IS NOT NULL AND e.deleted_at IS NULL
+          AND e.upload_session_id IS NULL AND e.reference_count > 0
+          AND (${copy}::boolean OR e.id = s.primary_entity)
+        ORDER BY e.id FOR SHARE OF fe FOR UPDATE OF e
       ), displaced AS (
         UPDATE files SET name = ${uuidv4()}, file_children = NULL, updated_at = now()
         WHERE id = ${dst.id} AND (SELECT count(*) FROM locked) = 2
-          AND (${src.primary_entity == null}::boolean OR EXISTS (
-            SELECT 1 FROM file_entities fe JOIN entities e ON e.id = fe.entity_id
-            WHERE fe.file_id = ${src.id} AND e.id = ${src.primary_entity} AND e.deleted_at IS NULL
-              AND e.upload_session_id IS NULL AND e.reference_count > 0
-          ))
+          AND EXISTS (
+            SELECT 1 FROM locked s WHERE s.id = ${src.id} AND (
+              (s.primary_entity IS NULL AND s.size = 0) OR
+              EXISTS (SELECT 1 FROM available WHERE id = s.primary_entity AND type = 0)
+            )
+          )
         RETURNING id
       ), moved AS (
         UPDATE files SET name = ${dst.name}, file_children = ${dst.file_children}, updated_at = now()
@@ -1932,8 +1979,7 @@ export class FileRepo {
         RETURNING *
       ), retained AS (
         UPDATE entities e SET reference_count = e.reference_count + 1, updated_at = now()
-        FROM file_entities fe WHERE fe.file_id = ${src.id} AND e.id = fe.entity_id
-          AND e.deleted_at IS NULL AND e.upload_session_id IS NULL AND EXISTS (SELECT 1 FROM copied)
+        FROM available a WHERE a.id = e.id AND EXISTS (SELECT 1 FROM copied)
         RETURNING e.id
       ), linked AS (
         INSERT INTO file_entities (file_id, entity_id)
@@ -1985,12 +2031,19 @@ export class FileRepo {
 
   async selectVersion(fileId: number, entityId: number): Promise<boolean> {
     const rows = (await this.sql`
+      WITH target AS (
+        SELECT id FROM files WHERE id = ${fileId} AND type = 0 FOR UPDATE
+      ), version AS (
+        SELECT e.id, e.size, e.enc_meta, e.storage_policy_entities, t.id AS file_id
+        FROM target t JOIN file_entities fe ON fe.file_id = t.id JOIN entities e ON e.id = fe.entity_id
+        WHERE e.id = ${entityId} AND e.deleted_at IS NULL AND e.type = 0
+          AND e.upload_session_id IS NULL AND e.reference_count > 0
+        FOR SHARE OF fe, e
+      )
       UPDATE files f SET primary_entity = e.id, size = e.size,
         encrypted = (e.enc_meta IS NOT NULL), storage_policy_files = e.storage_policy_entities,
         updated_at = now()
-      FROM entities e JOIN file_entities fe ON fe.entity_id = e.id
-      WHERE f.id = ${fileId} AND fe.file_id = f.id AND e.id = ${entityId}
-        AND e.deleted_at IS NULL AND e.type = 0 AND e.upload_session_id IS NULL
+      FROM version e WHERE f.id = e.file_id
       RETURNING f.id
     `) as { id: number }[];
     return rows.length === 1;

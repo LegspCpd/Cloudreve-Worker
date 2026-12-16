@@ -1740,30 +1740,13 @@ export class FileSystemService {
     ownerId: number,
     destName?: string,
   ): Promise<FileRow> {
+    this.assertOwner(src, ownerId);
+    if (src.is_symbolic) throw Err.symbolicFolder();
     const policy = await this.ctx.resolvePolicy(src.storage_policy_files);
-    const props = { ...src.props };
-    delete props.share_charge_entity;
-    const created = await this.ctx.files.create({
-      type: src.type,
-      name: destName ?? src.name,
-      ownerId,
-      parentId: dstParentId,
-      size: src.size,
-      policyId: policy.id,
-      primaryEntity: null,
-      props,
-      // 复制复用同一批实体（enc_meta 跟着实体走），加密标志也要一起继承，
-      // 否则副本会被当成未加密文件，下载时可能直接给存储直链（拿到密文）。
-      encrypted: src.encrypted,
-    });
+    const created = await this.ctx.files.copyEntry(src, dstParentId, destName ?? src.name, policy.id);
+    if (!created) throw Err.fileNotFound();
 
     if (src.type === FileType.File && src.primary_entity) {
-      const entities = await this.ctx.entities.listByFile(src.id);
-      for (const e of entities) {
-        await this.ctx.entities.retain([e.id]);
-        await this.ctx.entities.linkFile(created.id, e.id);
-      }
-      await this.ctx.files.updatePrimaryEntity(created.id, src.primary_entity);
       // 复制复用同一实体，但全文索引是按 file_id 存的 —— 不补一条的话副本
       // 永远搜不到（上游 fulltextindex.go:498-507 的 IndexToCopy）。
       await new SearchService(this.ctx).copy({

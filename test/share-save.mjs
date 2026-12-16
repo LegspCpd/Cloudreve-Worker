@@ -11,9 +11,10 @@ await build({ stdin: { resolveDir: process.cwd(), contents: `
   export { FileSystemService } from './src/services/fs';
   export { ShareService } from './src/services/share';
   export { URI } from './src/services/uri';
+  export { SearchService } from './src/services/search';
 ` }, outfile, bundle: true, platform: 'node', format: 'esm', packages: 'external',
   alias: { 'cloudflare:sockets': './src/esa/socket-stub.ts' } });
-const { EntityRepo, FileRepo, UserRepo, ShareRepo, FileSystemService, ShareService, URI } = await import(pathToFileURL(outfile));
+const { EntityRepo, FileRepo, UserRepo, ShareRepo, FileSystemService, ShareService, URI, SearchService } = await import(pathToFileURL(outfile));
 const db = new PGlite();
 after(() => db.close());
 const sql = async (strings, ...values) => {
@@ -168,9 +169,10 @@ const owner = { id: 1, group: { id: 1 } };
 function personalFiles(deleted, permitted = true) {
   return new FileSystemService({
     ...ctx, env: {}, user: owner, requireUser: () => owner,
+    resolvePolicy: async () => ({ id: 1 }),
     requireGroupPermission() { if (!permitted) throw Error('advanced delete denied'); },
     driverFor: () => ({ delete: async keys => { deleted.push(...keys); } }),
-    settings: { ...ctx.settings, get: () => '{"delete_file":false}' },
+    settings: { ...ctx.settings, get: () => '{"delete_file":false,"copy_from":false,"copy_to":false}' },
   });
 }
 const permanent = { unlinkOnly: true, skipSoftDelete: true };
@@ -237,7 +239,128 @@ test('unlink cannot silently turn a soft delete into a purge, and works on exist
   assert.deepEqual(deleted, []);
 });
 
+const duplicate = () => personalFiles([]).moveOrCopy([URI.my('/shared.txt')], URI.my(), true, 'second.txt');
+test('a failed personal copy rolls back the file and all its reference counts', async t => {
+  const index = t.mock.method(SearchService.prototype, 'copy', async () => {});
+  await db.exec('ALTER TABLE file_entities ADD CONSTRAINT no_duplicate CHECK (file_id=30 OR entity_id<>2)');
+  try {
+    await assert.rejects(duplicate(), /no_duplicate/);
+    assert.equal(index.mock.callCount(), 0);
+    assert.equal(await files.childByName(10, 'second.txt'), null);
+    assert.deepEqual(await counts(), [1,1,1]);
+  } finally { await db.exec('ALTER TABLE file_entities DROP CONSTRAINT no_duplicate'); }
+});
+test('personal copies include completed versions and thumbnails but never live uploads or another charge', async t => {
+  const index = t.mock.method(SearchService.prototype, 'copy', async ({ dstFileId, dstEntityId }) => {
+    assert.equal((await files.byId(dstFileId)).primary_entity, dstEntityId);
+    assert.ok((await entities.listByFile(dstFileId)).some(e => e.id === dstEntityId));
+  });
+  await db.exec(`
+    UPDATE files SET props='{"share_charge_entity":2,"color":"blue"}' WHERE id=30;
+    INSERT INTO entities(type,source,size,reference_count,storage_policy_entities,created_by,upload_session_id)
+      VALUES (0,'pending',1,1,1,1,'d2c94ab6-50fc-4a54-8e55-65436f46fa25');
+    INSERT INTO file_entities VALUES (30,4);
+  `);
+  await duplicate();
+  const second = await files.childByName(10, 'second.txt');
+  assert.equal(index.mock.callCount(), 1);
+  assert.deepEqual(index.mock.calls[0].arguments[0], {
+    srcFileId: 30, dstFileId: second.id, dstOwnerId: 1, dstEntityId: 2,
+  });
+  assert.equal(second.primary_entity, 2);
+  assert.equal(second.encrypted, true);
+  assert.deepEqual(second.props, { color: 'blue' });
+  assert.deepEqual((await entities.listByFile(second.id)).map(e => e.id).sort(), [1,2,3]);
+  assert.deepEqual(await counts(), [2,2,2,1]);
+});
+test('a missing primary version cannot leave a copy pointing at an unrelated entity', async () => {
+  await db.exec('DELETE FROM file_entities WHERE file_id=30 AND entity_id=2');
+  await assert.rejects(duplicate());
+  assert.equal(await files.childByName(10, 'second.txt'), null);
+  assert.deepEqual(await counts(), [1,1,1]);
+});
+test('a stale copy cannot publish an old version after the source changes', async () => {
+  const source = await files.byId(30);
+  assert.equal(await files.selectVersion(30, 1), true);
+  await assert.rejects(personalFiles([]).copyRecursive(source, 10, 1, 'second.txt'));
+  assert.equal(await files.childByName(10, 'second.txt'), null);
+  assert.deepEqual(await counts(), [1,1,1]);
+});
+test('empty files can still be copied without allocating an entity', async () => {
+  await db.exec("INSERT INTO files(id,type,name,owner_id,file_children) VALUES (40,0,'empty',1,10)");
+  await personalFiles([]).moveOrCopy([URI.my('/empty')], URI.my(), true, 'second.txt');
+  assert.equal((await files.childByName(10, 'second.txt')).primary_entity, null);
+  assert.deepEqual(await counts(), [1,1,1]);
+});
+
+test('recursive copies retain their completed child versions and reject symbolic targets', async () => {
+  await db.exec(`
+    INSERT INTO files(id,type,name,owner_id,file_children) VALUES (40,1,'folder',1,10),(41,1,'shortcut',1,10);
+    UPDATE files SET file_children=40 WHERE id=30;
+    UPDATE files SET is_symbolic=true WHERE id=41;
+  `);
+  const personal = personalFiles([]);
+  await personal.moveOrCopy([URI.my('/folder')], URI.my(), true, 'another');
+  const folder = await files.childByName(10, 'another');
+  assert.equal((await files.childByName(folder.id, 'shared.txt')).primary_entity, 2);
+  assert.deepEqual(await counts(), [2,2,2]);
+  await assert.rejects(personal.moveOrCopy([URI.my('/shortcut')], URI.my(), true, 'broken'));
+  assert.equal(await files.childByName(10, 'broken'), null);
+  assert.equal(await files.copyEntry(await files.byId(30), 41, 'broken', 1), null);
+  assert.equal(await files.copyEntry(await files.byId(30), 20, 'foreign', 1), null);
+  assert.deepEqual(await counts(), [2,2,2]);
+});
+
 if (process.env.INCLUDE_PG === '1') {
+  test('selection, personal copy and WebDAV overwrite all wait for a concurrent detach', async () => {
+    const { withLocalDatabase } = await import('../scripts/fixtures/local-postgres.mjs');
+    await withLocalDatabase(async pg => {
+      for (const file of ['0001_init', '0017_entity_encryption']) {
+        await pg.unsafe(await readFile('migrations/' + file + '.sql', 'utf8')).simple();
+      }
+      await pg.unsafe(`
+        INSERT INTO groups(id,name) VALUES (1,'group');
+        INSERT INTO users(id,email,nick,group_users) VALUES (1,'u@example.invalid','u',1);
+        INSERT INTO storage_policies(id,name,type) VALUES (1,'bucket','s3');
+        INSERT INTO entities(type,source,size,reference_count,storage_policy_entities)
+          VALUES (0,'old',4,2,1),(0,'current',5,1,1);
+        INSERT INTO files(type,name,owner_id,size,primary_entity) VALUES (0,'one',1,5,2),(0,'two',1,4,1);
+        INSERT INTO files(id,type,name,owner_id) VALUES (10,1,'',1);
+        UPDATE files SET file_children=10 WHERE type=0;
+        INSERT INTO file_entities VALUES (1,1),(1,2),(2,1);
+      `).simple();
+      const repo = new FileRepo(pg);
+      const first = await repo.byId(1);
+      const second = await repo.byId(2);
+      let operations;
+      await pg.begin(async tx => {
+        assert.equal(await new EntityRepo(tx).detachVersion(1, 1), true);
+        operations = Promise.all([
+          repo.selectVersion(1, 1),
+          repo.copyEntry(first, 10, 'duplicate', 1),
+          repo.replaceFile(first, second, true),
+        ]);
+        for (let i = 0; i < 200; i++) {
+          await tx`SELECT pg_stat_clear_snapshot()`;
+          const [wait] = await tx`
+            SELECT count(*)::int AS n FROM pg_stat_activity
+            WHERE datname = current_database() AND wait_event_type = 'Lock' AND state = 'active'
+          `;
+          if (wait.n === 3) return;
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        throw Error('version operations did not overlap');
+      });
+      const [selected, duplicate, replacement] = await operations;
+      assert.equal(selected, false);
+      assert.equal((await repo.byId(1)).primary_entity, 2);
+      assert.equal((await repo.byId(2)).primary_entity, 1);
+      for (const published of [duplicate, replacement]) {
+        assert.equal(published.primary_entity, 2);
+        assert.deepEqual((await new EntityRepo(pg).listByFile(published.id)).map(e => e.id), [2]);
+      }
+    });
+  });
   test('concurrent purge requests cannot release the other copy on native PostgreSQL', async () => {
     const { withLocalDatabase } = await import('../scripts/fixtures/local-postgres.mjs');
     await withLocalDatabase(async pg => {
