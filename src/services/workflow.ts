@@ -26,7 +26,7 @@ import { AppContext } from './context';
 import { FileSystemService } from './fs';
 import { UploadService } from './upload';
 import type { EncryptMetadata, EntityRow, FileRow, TaskRow } from '../db/types';
-import { EntityType, FileType } from '../lib/boolset';
+import { EntityType, FileType, GroupPermission } from '../lib/boolset';
 import { FileSystemType } from '../services/uri';
 import { DownloadService, EMPTY_CONTENT_URL } from './download';
 import { decryptFull, decryptStream, importCtrKey, deriveFileMasterKeys } from '../lib/encCrypto';
@@ -205,6 +205,10 @@ export class WorkflowService {
    */
   async createArchive(args: { src: string[]; dst: string }): Promise<TaskRow> {
     const user = this.ctx.requireUser();
+    // 打包/解压/远程下载都是组权限位（RemoteDownload / ArchiveTask）控制的功能：
+    // 种子在 provision 里只发给 Admin 组，但三条入口此前从不校验 —— 默认组
+    // 用户可白嫖服务端压缩 CPU 与出网抓取（S29）。
+    this.ctx.requireGroupPermission(GroupPermission.ArchiveTask, 'Archive task is not allowed for your group');
     if (!args.src.length) throw Err.param('src is required');
     if (!args.dst) throw Err.param('dst is required');
 
@@ -304,6 +308,7 @@ export class WorkflowService {
    */
   async createRemoteDownload(args: { url: string; dst: string }): Promise<TaskRow> {
     const user = this.ctx.requireUser();
+    this.ctx.requireGroupPermission(GroupPermission.RemoteDownload, 'Remote download is not allowed for your group');
     if (!args.url) throw Err.param('url is required');
     if (!args.dst) throw Err.param('dst is required');
 
@@ -557,6 +562,7 @@ export class WorkflowService {
     password?: string;
   }): Promise<TaskRow> {
     const user = this.ctx.requireUser();
+    this.ctx.requireGroupPermission(GroupPermission.ArchiveTask, 'Archive task is not allowed for your group');
     if (!args.src?.length) throw Err.param('src is required');
     if (!args.dst) throw Err.param('dst is required');
     if (args.password) {

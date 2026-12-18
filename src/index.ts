@@ -586,6 +586,15 @@ app.notFound(async (c) => {
 });
 
 app.onError((err, c) => {
+  // WebDAV 协议端点不能复用 API 的「HTTP 200 + JSON 信封」约定：客户端只认
+  // 207/4xx/5xx，收到 200 非 XML 正文就报「文件夹无效」挂载失败（P0-3）。
+  // 未捕获异常（DB 抖动、分享在两次查询间失效、符号目录…）一律回真 5xx +
+  // 纯文本，协议层会重试/报错，而不是让调用方看到一个 200。
+  if (c.req.path === '/dav' || c.req.path.startsWith('/dav/')) {
+    const wrapped = err instanceof AppError ? err : new AppError(50005, 'Internal server error', err);
+    console.error('webdav unhandled error:', err instanceof Error ? err.stack ?? err.message : String(err));
+    return c.text(wrapped.msg || 'Internal server error', 500);
+  }
   // 未预期的异常统一转成标准信封，避免把堆栈暴露给客户端
   const wrapped = err instanceof AppError ? err : new AppError(50005, 'Internal server error', err);
   return fail(c, wrapped);
@@ -648,6 +657,14 @@ async function fetchWithFallback(
     // 连 Correlation ID 都拿不到时也要能回一个合规响应
     const id = request.headers.get('X-Correlation-ID') ?? crypto.randomUUID();
     console.error('unhandled error escaped Hono', describeError(e));
+    // WebDAV 是同协议端点：绝不能回 200 JSON 信封（同 onError 的 P0-3 处理）。
+    const path = new URL(request.url).pathname;
+    if (path === '/dav' || path.startsWith('/dav/')) {
+      return new Response('Internal server error', {
+        status: 500,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8', 'X-Correlation-ID': id },
+      });
+    }
     return new Response(
       JSON.stringify({
         code: 50005,

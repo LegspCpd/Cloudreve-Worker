@@ -85,19 +85,25 @@ export const fileRoutes = new Hono<AppBindings>();
 const FILE_READ_ONLY_POSTS = new Set(['/url', '/viewerSession', '/view']);
 
 /**
- * OAuth scope 校验：写操作必须带 `Files.Write`。
+ * OAuth scope 校验。
  *
- * 对应上游 `routers/router.go` 里每个 file 写路由上的
- * `RequiredScopes(ScopeFilesWrite)`。之前我们只解析了 scope、从没校验过 ——
- * 一个只申请了 `Files.Read` 的第三方客户端拿到 token 后能直接删文件。
+ * 对应上游 `routers/router.go:606` —— `file` 分组整体挂 `RequiredScopes(Files.Read)`，
+ * 写路由再叠加 `Files.Write`（`checkScope` 里 `.Write` 隐式包含对应的 `.Read`）。
+ * 原来只查了写路径的 Files.Write：一个只授 `openid profile` 的 token 能
+ * `GET /file` 列全盘、`POST /file/url` 签出全盘下载地址 —— 这些读权限从未
+ * 被同意过（S26）。
  * 内置登录签发的 token 没有 scopes，不受影响。
  */
 fileRoutes.use('*', async (c, next) => {
+  const ctx = ctxOf(c);
+  if (!ctx.hasScopes(['Files.Read'])) {
+    return fail(c, Err.scopeInsufficient('Files.Read'));
+  }
   const method = c.req.method.toUpperCase();
   if (method === 'GET' || method === 'HEAD') return next();
   const path = c.req.path.replace(/^\/api\/v4\/file/, '') || '/';
   if (FILE_READ_ONLY_POSTS.has(path) || path.startsWith('/wopi/')) return next();
-  if (!ctxOf(c).hasScopes(['Files.Write'])) {
+  if (!ctx.hasScopes(['Files.Write'])) {
     return fail(c, Err.scopeInsufficient('Files.Write'));
   }
   await next();
@@ -455,8 +461,26 @@ fileRoutes.get('/thumbimg', async (c) => {
   }
 
   const headers = new Headers();
+  // 存储侧 Content-Type 来自上传时客户端声明（S3/R2 都存这份元数据，可被
+  // 写成 text/html）。本端点**同源直出**且把响应边缘缓存 24h —— 原样回显
+  // 就是存储型 XSS（上传 evil.png + mime_type:text/html → 受害者打开就是
+  // 本站脚本）。走与 /file/content 同一套安全归一：可执行类型拒绝，SVG 加
+  // CSP 沙箱，其余按图片放行。
   const ct = res.headers.get('content-type');
-  if (ct) headers.set('content-type', ct);
+  let srcPath = '';
+  try {
+    srcPath = new URL(src).pathname;
+  } catch {
+    /* src 经签名校验后一般能 parse；失败就让 safeContentType 只看 ct */
+  }
+  const safe = safeContentType(ct ?? undefined, srcPath);
+  if (safe.forceAttachment) {
+    // 可执行类型（HTML/JS/XML…）不是合法图片来源：不回源内容，直接 404。
+    await res.body?.cancel().catch(() => undefined);
+    return fail(c, Err.fileNotFound(), 404);
+  }
+  headers.set('content-type', safe.contentType);
+  for (const [hk, hv] of Object.entries(safe.extraHeaders)) headers.set(hk, hv);
   headers.set('cache-control', 'public, max-age=86400');
   const disposition = res.headers.get('content-disposition');
   if (disposition) headers.set('content-disposition', disposition);
@@ -619,7 +643,11 @@ fileRoutes.get('/videocover/:id/:name', async (c) => {
     const meta = await ctx.metadata.listByFile(rows[0].id, false);
     const cover = meta.find((mm) => mm.name === 'thumb:cover')?.value;
     if (!cover) return fail(c, Err.fileNotFound());
-    const mm = /^data:([^;]+);base64,(.*)$/.exec(cover);
+    // 只认图片 MIME：`thumb:cover` 存在 metadata 里，属主可以用
+    // `PATCH /file/metadata` 把它改成 `data:text/html;base64,…` —— 原样回显
+    // 就是同源存储型 XSS（且边缘缓存 24h）。POST /file/videocover 的写入口
+    // 只收 image/(jpeg|png|webp)，读入口必须同样只认图片。
+    const mm = /^data:(image\/(?:jpeg|png|webp|gif|avif));base64,([A-Za-z0-9+/=\s]+)$/.exec(cover);
     if (!mm) return fail(c, Err.fileNotFound());
     const bin = atob(mm[2]!);
     const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));

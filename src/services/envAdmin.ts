@@ -9,27 +9,22 @@
  *   - 密码与 ADMIN_PASSWORD 一致；
  *   - 属于管理员组（id = 1）且处于激活状态。
  *
- * 幂等与失效：把「email + 密码摘要」的 SHA-256 记在 KV 里，只有这对
- * 环境变量的**值发生变化**时才重新落库 —— 站长事后在网页里改密码不会
+ * 幂等与失效：把「email + 环境变量里的明文密码」的 SHA-256 记在 KV 里，只有
+ * 这对环境变量的**值发生变化**时才重新落库 —— 站长事后在网页里改密码不会
  * 被下次冷启动覆盖；删掉这对环境变量则什么都不做（账号原样保留）。
  *
- * 密码摘要是带随机盐的（`lib/crypto.ts` digestPassword），两次摘要必然
- * 不同，所以不能靠「摘要是否相等」判断要不要写 —— 判断依据只有 KV 标记。
+ * ⚠️ marker 必须由**稳定输入**算出来：曾经拿 `digestPassword()`（每次随机盐）
+ * 的结果去算 marker，两次调用必然不同 → KV 比较永远不等 → 每次冷启动都把密码
+ * 重置回环境变量值（管理员在界面改的密码被静默回滚，环境变量里的密码成为
+ * 永久凭证）。落库的密码摘要仍然走带盐的 digestPassword。
  */
 import type { Env } from '../env';
-import { digestPassword } from '../lib/crypto';
+import { digestPassword, sha256Hex } from '../lib/crypto';
 import { FileRepo, UserRepo } from '../db/repo';
 import { kvFor } from '../lib/kvRouter';
 import { resolveDb, type DbHandle } from '../db/shard';
 
 const MARKER_KEY = 'bootstrap:env-admin:v1';
-
-function toHex(buf: ArrayBuffer): string {
-  const bytes = new Uint8Array(buf);
-  let hex = '';
-  for (const b of bytes) hex += b.toString(16).padStart(2, '0');
-  return hex;
-}
 
 /** 检查并应用环境变量里的管理员配置。未配置时直接返回。 */
 export async function ensureEnvAdmin(env: Env, db: DbHandle = resolveDb(env)): Promise<void> {
@@ -37,12 +32,10 @@ export async function ensureEnvAdmin(env: Env, db: DbHandle = resolveDb(env)): P
   const password = env.ADMIN_PASSWORD;
   if (!email || !password) return;
 
-  const digest = await digestPassword(password);
-  const marker = toHex(
-    await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${email}:${digest}`)),
-  );
+  const marker = await sha256Hex(`${email}\n${password}`);
   if ((await kvFor(env, 'flag').get(MARKER_KEY)) === marker) return;
 
+  const digest = await digestPassword(password);
   const users = new UserRepo(db.sql);
   const existing = await users.byEmailWithGroup(email);
   if (existing) {

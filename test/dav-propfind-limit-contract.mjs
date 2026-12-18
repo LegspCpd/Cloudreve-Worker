@@ -27,12 +27,14 @@ check('PROPFIND 用 PROPFIND_MAX 作为 pageSize', /pageSize: PROPFIND_MAX/.test
 
 // 2) 超限时必须显式失败
 {
-  const i = code.indexOf('davRoutes.on(\'PROPFIND\'');
+  const i = code.indexOf("davRoutes.on('PROPFIND'");
   const fn = i < 0 ? '' : code.slice(i, code.indexOf("davRoutes.on(['GET', 'HEAD']", i));
   check('找到 PROPFIND 处理器', fn.length > 0);
-  check('取了完整总数', /const totalItems = list\.pagination\?\.total_items/.test(fn));
-  check('超限时 return（不继续渲染）', /if \(totalItems > PROPFIND_MAX\)/.test(fn) && /return c\.body\(null, 507/.test(fn));
-  check('超限时有服务端日志', /console\.error\(\s*$|webdav PROPFIND truncated/.test(fn));
+  // 枚举走 listDirForPropfind：翻页取满到 PROPFIND_MAX（fs.list 单页被
+  // max_page_size clamp 到 2000），超过上限返回 null → 显式 507。
+  check('取了完整总数', /total = chunk\.pagination\?\.total_items/.test(code) && /total > cap\) return null/.test(code));
+  check('超限时 return（不继续渲染）', /if \(!listed\)[\s\S]{0,200}return c\.body\(null, 507/.test(fn));
+  check('超限时有服务端日志', /console\.error\([\s\S]{0,120}webdav PROPFIND too large/.test(fn));
   check('响应带可诊断头', /X-Dav-Error/.test(fn));
 }
 

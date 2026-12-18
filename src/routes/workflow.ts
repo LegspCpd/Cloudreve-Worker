@@ -376,6 +376,13 @@ workflowRoutes.post('/import', async (c) => {
  */
 workflowRoutes.post('/rebuildFtsIndex', async (c) => {
   const ctx = ctxOf(c);
+  // 全文索引是全站共享的单索引：重建的第一阶段 `deleteAll()` 会清空**所有
+  // 用户**的文档，随后却只索引调用者自己的文件。任何登录用户（或只拿
+  // `openid profile` 的 OAuth token）都能反复清空全站搜索 —— 必须管理员
+  // 才能触发（与相邻 /import 同一道门）。
+  if (!ctx.isAdmin) {
+    return fail(c, new AppError(40037, 'Only administrator can rebuild the search index'));
+  }
   const body = (await c.req.json().catch(() => ({}))) as { filtered_storage_policy?: number[] };
   const search = new SearchService(ctx);
 

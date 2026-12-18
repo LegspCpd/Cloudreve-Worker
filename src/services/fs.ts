@@ -18,6 +18,7 @@ import { walkForDelete, type DeleteNodeRow } from '../lib/deleteWalker';
 import { isPolicyTypeSupported } from '../storage';
 import { generateSavePath, extOf } from './savepath';
 import { mimeByExt } from '../lib/mime';
+import { timingSafeEqual } from '../lib/crypto';
 import {
   deriveFileMasterKey,
   deriveFileMasterKeys,
@@ -499,10 +500,11 @@ export class FileSystemService {
     // 密码校验：所有者不受限（原版 share_navigator.go:130-132）。
     // 失败时记一次（按 分享+IP 计数）：分享密码没有其他防护，6 位纯数字几分钟
     // 就能穷举完，这里把成本抬到不现实。
-    if (share.password && !isOwner && (uri.password || '') !== share.password) {
+    if (share.password && !isOwner && !timingSafeEqual(uri.password || '', share.password)) {
       const gate = await hitRateLimit(this.ctx.env, {
         ...RATE_LIMITS.sharePassword,
-        id: String(shareId),
+        // 分享 + IP 分桶（见 share.ts 同名注释 / clientIp.ts 设计注释）
+        id: `${shareId}:${this.ctx.clientIp}`,
       });
       if (!gate.ok) {
         throw new AppError(
@@ -1408,8 +1410,16 @@ export class FileSystemService {
     // 身份；否则访客自己的组策略里没有属主的策略，会误报 40035，或者更糟
     // ——用访客的落点建了一个属主名下的文件。
     let actor = this.ctx;
+    // share 分支的 exist / parent 必须走**分享导航器**（this.resolve，按分享 root
+    // 相对路径解析）。原来用 `this.ctx.files.resolvePath(ownerId, uri.elements)`
+    // ——那从属主网盘**根**开始下钻，两套锚点完全不同：访客在分享 `/Public` 里
+    // 建 `Documents/evil` 会落到属主真实的 `/Documents/evil`（出分享子树），
+    // 撞名时还把属主现有行当结果回给访客（泄露属主目录树）。
+    let shareMode = false;
+    let shareParent: FileRow | null = null;
     if (uri.fsType === FileSystemType.Share) {
-      await this.resolve(uri.parent());
+      shareMode = true;
+      shareParent = await this.resolve(uri.parent());
       const ownerId = this.assertShareWritable(uri)!; // share 下不会返回 null
       if (ownerId !== this.ctx.user?.id) {
         const owner = await this.ctx.users.byIdWithGroup(ownerId);
@@ -1433,7 +1443,22 @@ export class FileSystemService {
     const nameError = validateName(name);
     if (nameError) throw new AppError(CodeIllegalObjectName, nameError);
 
-    const existing = await this.ctx.files.resolvePath(ownerId, uri.elements);
+    // `sys:` 是内部保留前缀（restore_uri / expected_collect_time / upload_session_id）。
+    // PATCH /file/metadata 一直禁写它，create 这条入口原来只查键长 —— 用户可在
+    // 自己行上种内部键。唯一合法的客户端写入是 `sys:shared_redirect`（「保存到
+    // 我的网盘」用 create 建符号目录，见下方 isSymbolic）。在建行之前校验，
+    // 避免抛错时留下半成品文件行。
+    if (options.metadata) {
+      for (const k of Object.keys(options.metadata)) {
+        if (k.startsWith('sys:') && k !== MetadataSharedRedirect) {
+          throw Err.param('Reserved metadata keys cannot be modified');
+        }
+      }
+    }
+
+    const existing = shareMode
+      ? await this.resolve(uri)
+      : await this.ctx.files.resolvePath(ownerId, uri.elements);
     // 回收站里的同名旧节点（已脱离树）不算「已存在」—— 删了再建同名是合法操作，
     // 拿回收站行当结果会把后续写操作全部带到废节点上（外键 500 的根源之一）。
     if (existing && !this.isInTrash(existing)) {
@@ -1441,8 +1466,9 @@ export class FileSystemService {
       return this.buildFileResponse(existing, { owned: true });
     }
 
-    const parentUri = uri.parent();
-    const parent = await this.ctx.files.resolvePath(ownerId, parentUri.elements);
+    const parent = shareMode
+      ? shareParent
+      : await this.ctx.files.resolvePath(ownerId, uri.parent().elements);
     if (!parent) throw new AppError(40016, 'Parent folder does not exist');
     if (parent.type !== FileType.Folder) {
       throw new AppError(40016, 'Parent is not a folder');
@@ -2016,9 +2042,14 @@ export class FileSystemService {
     // 不能通过一条分享链接触发（属主自己删的才走 purge 分支）。
     const anyShare = uris.some((u) => u.fsType === FileSystemType.Share);
 
-    if (options.unlinkOnly && !anyShare) {
+    // 永久删除（跳过回收站）与 unlink 同样需要 AdvanceDelete：原实现只闸了
+    // unlinkOnly，`skip_soft_delete:true` 直接走 purge(file)（销毁实体引用 +
+    // 删物理对象 + 退配额，不可逆），且 `anyShare` 会把整批请求的闸门一起
+    // 带过。这里统一闸门、不再按批次豁免。
+    if (options.unlinkOnly || options.skipSoftDelete) {
       this.ctx.requireGroupPermission(GroupPermission.AdvanceDelete, 'Advanced delete is not allowed');
     }
+    void anyShare;
 
     const errors: string[] = [];
 

@@ -130,7 +130,11 @@ try {
 
   // aeab8c16 直链写需要 Files.Write scope：全局 file 中间件覆盖所有非读方法。
   check('T9 直链 PUT/DELETE 走 Files.Write scope 全局校验（aeab8c16）', () => {
-    assert.match(fileSrc, /fileRoutes\.use\('\*'[\s\S]{0,400}hasScopes\(\['Files\.Write'\]\)/, 'file 路由缺 scope 中间件');
+    // 全局中间件现在先查 Files.Read（S26），再对写方法查 Files.Write。
+    const middleware = fileSrc.match(/fileRoutes\.use\('\*'[\s\S]{0,1100}?\n\}\);/);
+    assert.ok(middleware, 'file 路由缺 scope 中间件');
+    assert.match(middleware[0], /hasScopes\(\['Files\.Read'\]\)/, '读路径缺 Files.Read 校验');
+    assert.match(middleware[0], /hasScopes\(\['Files\.Write'\]\)/, '写路径缺 Files.Write 校验');
     assert.match(fileSrc, /fileRoutes\.put\('\/source'/, '直链 PUT 端点缺失');
     assert.match(fileSrc, /fileRoutes\.delete\('\/source\/:id'/, '直链 DELETE 端点缺失');
   });

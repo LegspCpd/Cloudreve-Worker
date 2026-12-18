@@ -92,6 +92,32 @@ const SETTINGS_SECRET_KEYS: ReadonlySet<string> = new Set([
   'hash_id_salt',
 ]);
 
+/**
+ * 密钥类设置值（S24）：只读 scope 的 OAuth token **不得读出**这些值。
+ *
+ * `POST /admin/settings` 在 READ_ONLY_POSTS 里，`Admin.Read` 一个 scope 就能
+ * 调。而 `AUTO_SCOPES` / 授权范围里含 `Admin.Read`：一个只读授权绑定管理员
+ * 后即可拿到易支付商户 key（伪造支付回调白拿额度）、SMTP 密码、各 OAuth
+ * secret、Meilisearch key。
+ *
+ * ⚠️ 不能并进 SETTINGS_SECRET_KEYS —— 那份集合还管写入过滤，并进去就
+ * 再也保存不了支付/SMTP 配置。这里只在「读了会泄露」的路径按请求身份决定
+ * 是否回传：内置会话（scopes 为 undefined）与带 Admin.Write 的 token 照常
+ * （后者写权限本就等同管理员），仅 Admin.Read 的 token 不回。
+ */
+const SECRET_SETTING_KEYS: ReadonlySet<string> = new Set([
+  'payment',
+  'smtpPass',
+  'oidc_client_secret',
+  'qq_app_secret',
+  'captcha_ReCaptchaSecret',
+  'captcha_turnstile_site_secret',
+  'captcha_cap_secret_key',
+  'fts_meilisearch_api_key',
+  'media_meta_geocoding_mapbox_ak',
+  'map_mapbox_ak',
+]);
+
 export const adminRoutes = new Hono<AppBindings>();
 
 /**
@@ -344,6 +370,10 @@ adminRoutes.post('/settings', async (c) => {
   // 一旦漂移就会出现「存进去但读不回来」或「读回来却改不了」的错位。
   const stored = ctx.settings.snapshot();
   const out: Record<string, string> = {};
+  // 仅 Admin.Read 的 scope token 读不到 SECRET_SETTING_KEYS 的值（见上）。
+  const scopedReadOnly = ctx.scopes !== undefined && !ctx.hasScopes(['Admin.Write']);
+  const hidden = (key: string): boolean =>
+    SETTINGS_SECRET_KEYS.has(key) || (scopedReadOnly && SECRET_SETTING_KEYS.has(key));
 
   /** 库里有值就用库里的（空串也算用户显式清空），否则补默认值。 */
   const valueOf = (key: string): string => {
@@ -354,7 +384,7 @@ adminRoutes.post('/settings', async (c) => {
 
   if (wanted && wanted.length > 0) {
     for (const key of wanted) {
-      if (SETTINGS_SECRET_KEYS.has(key)) continue;
+      if (hidden(key)) continue;
       out[key] = valueOf(key);
     }
     return ok(c, out);
@@ -365,11 +395,11 @@ adminRoutes.post('/settings', async (c) => {
   // 管理端设置页读 `values.siteURL` 得到 undefined，直接
   // `undefined.split(',')` 崩在渲染阶段（整页白屏）。
   for (const [key, value] of stored) {
-    if (SETTINGS_SECRET_KEYS.has(key)) continue;
+    if (hidden(key)) continue;
     out[key] = value;
   }
   for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
-    if (SETTINGS_SECRET_KEYS.has(key) || key in out) continue;
+    if (hidden(key) || key in out) continue;
     out[key] = value ?? '';
   }
   return ok(c, out);
@@ -455,12 +485,19 @@ adminRoutes.patch('/settings', async (c) => {
     if (changed.length) {
       const { archivePut } = await import('../services/archive');
       for (const [key, newValue] of changed) {
+        // 归档存的是「被覆盖前的旧值」。payment / smtpPass / 各 OAuth secret
+        // 这些密钥键的旧值不能落进 KV 归档（S37）：每轮换一次就在归档里多留
+        // 一份旧凭据。只记一条占位，审计里仍能看到「这个键被改过」。
+        const isSecret = SECRET_SETTING_KEYS.has(key);
         await archivePut(
           ctx.env,
           'settings',
           key,
-          { name: key, value: oldValues.get(key) ?? '' },
-          { actor: ctx.user?.id, note: `updated to ${String(newValue).slice(0, 120)}` },
+          { name: key, value: isSecret ? '[redacted]' : (oldValues.get(key) ?? '') },
+          {
+            actor: ctx.user?.id,
+            note: isSecret ? 'secret rotated' : `updated to ${String(newValue).slice(0, 120)}`,
+          },
         );
       }
     }

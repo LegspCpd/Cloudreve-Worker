@@ -120,3 +120,21 @@ export function davHref(path: string, isDir: boolean): string {
   const full = `${DAV_PREFIX}${withSlash}`;
   return full === DAV_PREFIX ? `${DAV_PREFIX}/` : full;
 }
+
+/**
+ * 绝对解码路径 → 相对账号根的路径（WebDAV href 的基础）。
+ *
+ * WebDAV 的 `<D:href>` 必须**相对挂载点** `/dav`：账号根是 `cloudreve://my/docs`
+ * 时，PROPFIND `/dav` 的根资源 href 应为 `/dav/`（不是 `/dav/docs/`），子项
+ * `/dav/a.txt`（不是 `/dav/docs/a.txt`）。否则客户端把 href 与请求 URL 逐字节
+ * 比对失败→拼成 `/dav/docs/docs/...`→ 全线 404。
+ *
+ * 入参必须是**已解码**路径（`URI.elements` 拼出来的，或 `decodedPath(uri)`），
+ * 不能喂 `URI.path`（可能已百分号编码 → `davHref` 再编码就是双重编码）。
+ */
+export function davRelPath(decodedAbs: string, basePath: string): string {
+  if (basePath === '/') return decodedAbs || '/';
+  if (decodedAbs === basePath) return '/';
+  if (decodedAbs.startsWith(basePath + '/')) return decodedAbs.slice(basePath.length);
+  return decodedAbs;
+}

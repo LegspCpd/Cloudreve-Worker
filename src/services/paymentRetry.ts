@@ -16,7 +16,6 @@
 import type { Env } from '../env';
 import { loadSettings } from '../settings/provider';
 import { kvFor } from '../lib/kvRouter';
-import { BooleanSet, GroupPermission } from '../lib/boolset';
 import { AppContext } from './context';
 import { HashIDCodec } from '../lib/hashid';
 import { JWTService } from '../lib/jwt';
@@ -71,17 +70,18 @@ async function alertStuckOrders(env: Env, ctx: AppContext, remaining: number): P
     if (dedupe) return;
     await kvFor(env, 'site').put(ALERT_DEDUPE_KEY, '1', { expirationTtl: ALERT_DEDUPE_TTL });
 
-    // 管理员 = 用户组带 IsAdmin 位。按邮箱升序取第一个，保证多管理员时
-    // 收件人稳定（不会每轮换人）。
+    // 管理员 = 组权限字节第一位（IsAdmin=0 按 LSB-first 存成 0x01）。
+    // PostgreSQL 的 get_bit 从 MSB 计，所以是 bit 7。直接在 SQL 里筛出管理员：
+    // 原实现「按邮箱取前 50 个用户再在 JS 里找」—— 活跃用户 ≥50 且前 50 个
+    // 里没有管理员时，告警会被静默丢弃（S39）。
     const rows = (await ctx.sql(
-      `SELECT u.email, g.permissions FROM users u
+      `SELECT u.email FROM users u
         JOIN groups g ON g.id = u.group_users
        WHERE u.status = 'active' AND u.email IS NOT NULL AND u.email <> ''
-       ORDER BY u.email ASC LIMIT 50`,
+         AND get_bit(g.permissions, 7) = 1
+       ORDER BY u.email ASC LIMIT 1`,
     )) as Array<Record<string, unknown>>;
-    const adminEmail = rows.find((r) =>
-      permissionsOfRow(r.permissions).enabled(GroupPermission.IsAdmin),
-    )?.email;
+    const adminEmail = rows[0]?.email;
     if (typeof adminEmail !== 'string' || !adminEmail) return;
 
     const mail = new MailService(ctx);
@@ -96,10 +96,4 @@ async function alertStuckOrders(env: Env, ctx: AppContext, remaining: number): P
   } catch (e) {
     console.error('payment stuck alert failed:', e instanceof Error ? e.message : e);
   }
-}
-
-/** 组 `permissions` 列（bytea → Uint8Array 或 base64 串）转位集。 */
-function permissionsOfRow(raw: unknown): BooleanSet {
-  if (raw instanceof Uint8Array) return new BooleanSet(raw);
-  return BooleanSet.fromBase64(raw as unknown as string);
 }

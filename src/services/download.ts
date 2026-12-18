@@ -768,6 +768,19 @@ export class DownloadService {
       GroupPermission.ArchiveDownload,
       'Archive download is not allowed for your group',
     );
+    // 分享「禁止下载」与 getUrls 同一道闸门：取包端点会在后续 collect 时
+    // 逐个 mustResolve（付费/密码/白名单在那里复验），但 resolveShare 不看
+    // disable_download —— 不在这里拦，就能用打包下载把「禁止下载」分享的
+    // 完整内容打包拿走（S3）。
+    for (const uri of uris) {
+      if (uri.fsType === FileSystemType.Share && uri.id) {
+        const shareId = this.ctx.codec.decodeShareID(uri.id);
+        const share = shareId !== null ? await this.ctx.shares.byId(shareId) : null;
+        if (share?.props?.disable_download === true) {
+          throw new AppError(CodeNoPermissionErr, 'Download is disabled for this share');
+        }
+      }
+    }
     const user = this.ctx.requireUser();
     const sessionId = crypto.randomUUID();
     // 上游默认 20 秒（archive_timeout）；边缘版默认放宽到 600，下限 60（KV 最低 TTL）

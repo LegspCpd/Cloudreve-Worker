@@ -39,7 +39,7 @@ import {
   CodeGroupNotAllowed,
   Err,
 } from '../lib/errors';
-import { randomString } from '../lib/crypto';
+import { randomString, timingSafeEqual } from '../lib/crypto';
 import { bumpShareEpoch } from '../lib/edgeCacheAuth';
 import { ShareReportRepo, type ShareReportStatus } from '../db/shareReport';
 
@@ -357,11 +357,15 @@ export class ShareService {
     // /share/info 是独立的匿名入口，share navigator 的密码限速管不到这里；
     // 不补就是一个无限速的爆破预言机（unlocked 会直接回显对错）。
     const passwordOk =
-      !share.password || isOwner || (options.password ?? '') === share.password;
+      !share.password || isOwner || timingSafeEqual(options.password ?? '', share.password);
     if (!passwordOk) {
+      // 键 = 分享 id + 客户端 IP（对齐 clientIp.ts 里的设计注释）：原来是
+      // 全站共用一个「分享」桶 → 一个人每分钟错 10 次就能让该分享的**所有**
+      // 访客在 60 秒内看不到密码框（S33 廉价定向 DoS）；按分享+IP 分桶后
+      // 只限攻击者自己。
       const gate = await hitRateLimit(this.ctx.env, {
         ...RATE_LIMITS.sharePassword,
-        id: String(share.id),
+        id: `${share.id}:${this.ctx.clientIp}`,
       });
       if (!gate.ok) {
         throw new AppError(
@@ -825,12 +829,12 @@ export class ShareService {
         );
       }
     }
-    if (share.password && !isOwner && (password ?? '') !== share.password) {
+    if (share.password && !isOwner && !timingSafeEqual(password ?? '', share.password)) {
       // /share/save 是独立的匿名入口，导航器那条限速管不到这里；不补就是
       // 一个无限速的爆破口（和 share/info 同款问题，同款药方）。
       const gate = await hitRateLimit(this.ctx.env, {
         ...RATE_LIMITS.sharePassword,
-        id: String(share.id),
+        id: `${share.id}:${this.ctx.clientIp}`,
       });
       if (!gate.ok) {
         throw new AppError(

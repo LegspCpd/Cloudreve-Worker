@@ -20,27 +20,31 @@ import { Err } from '../lib/errors';
 export const shareRoutes = new Hono<AppBindings>();
 
 /**
- * OAuth scope 校验（对应上游分享写路由上的 `RequiresScopes(ScopeSharesWrite)`）：
+ * OAuth scope 校验（对应上游 share 分组上的 `RequiredScopes(Shares.Read)` +
+ * 写路由上的 `Shares.Write`）：
+ *   - 读分享（GET / POST 列表形态、/info）→ `Shares.Read`
  *   - 建/改/删分享 → `Shares.Write`
  *   - 转存（`/save/:id`）会写文件 → `Files.Write`
  *   - 购买付费分享（`/purchase/:id`）不碰分享本身，放行
+ * 原来只校验写路径：只授 `openid profile` 的 token 能读出分享列表与详情（S26）。
  * 内置登录签发的 token 没有 scopes，不受影响。
  */
 shareRoutes.use('*', async (c, next) => {
   const method = c.req.method.toUpperCase();
-  if (method === 'GET' || method === 'HEAD') return next();
   const path = c.req.path.replace(/^\/api\/v4\/share/, '') || '/';
-  if (path.startsWith('/purchase/')) return next();
   const ctx = ctxOf(c);
   // 举报不需要 Shares.Write（举报的是别人的分享）；仅需登录
   if (path.startsWith('/report/')) {
     if (!ctx.user) return fail(c, Err.loginRequired());
     return next();
   }
+  if (path.startsWith('/purchase/')) return next();
   if (path.startsWith('/save/')) {
     if (!ctx.hasScopes(['Files.Write'])) return fail(c, Err.scopeInsufficient('Files.Write'));
     return next();
   }
+  if (!ctx.hasScopes(['Shares.Read'])) return fail(c, Err.scopeInsufficient('Shares.Read'));
+  if (method === 'GET' || method === 'HEAD') return next();
   if (!ctx.hasScopes(['Shares.Write'])) return fail(c, Err.scopeInsufficient('Shares.Write'));
   await next();
 });

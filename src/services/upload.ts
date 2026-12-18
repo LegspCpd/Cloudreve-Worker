@@ -570,12 +570,19 @@ export class UploadService {
 
     await driver.completeUpload(session);
 
-    // 哨兵式校验：远端大小必须与声明一致（原版 CodeMetaMismatch）
+    // 哨兵式校验：远端对象必须存在，且大小与声明一致（原版 CodeMetaMismatch）。
+    // 原实现两个洞（S12）：① `meta === null`（对象根本不存在）直接跳过 ——
+    // 实体照样转正、旧版本还可能被 capVersionEntities 物理删掉；② 1 MiB 容差
+    // 是 OneDrive/SharePoint 的适配，却对所有驱动生效，S3/R2 的尺寸精确可控。
+    // 现在：对象不存在 → 拒；非 OneDrive 必须精确相等；网络/驱动错误仍不阻断。
+    const isOneDrive = session.policy?.type === PolicyType.OneDrive;
     try {
       const meta = await driver.meta(session.savePath);
-      if (meta && session.size > 0 && meta.size !== session.size) {
-        // OneDrive 对 SharePoint 有 1MB 容忍，这里统一给 1MB
-        if (Math.abs(meta.size - session.size) > 1024 * 1024) {
+      if (meta === null) {
+        throw new AppError(CodeMetaMismatch, 'Uploaded object is missing at the storage backend');
+      }
+      if (session.size > 0 && meta.size !== session.size) {
+        if (!isOneDrive || Math.abs(meta.size - session.size) > 1024 * 1024) {
           throw new AppError(
             CodeMetaMismatch,
             `File size mismatch: expected ${session.size}, got ${meta.size}`,

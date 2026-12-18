@@ -414,7 +414,14 @@ export class S3CompatibleDriver implements StorageDriver {
   }
 
   async token(session: UploadSession, file: UploadRequest): Promise<UploadCredential> {
-    const expires = Math.floor(session.expireAt / 1000);
+    // 两个时间语义完全不同：
+    //   - `expiresAt`：绝对 Unix 秒（响应里的 credential.expires，对齐上游
+    //     `credential.Expires = req.Props.ExpireAt.Unix()`）；
+    //   - `urlTTL`：相对秒数（X-Amz-Expires 要的是「从现在起多久」）。
+    // 之前把绝对时间戳当相对时长传给 presign，被钳到上限 604800 = 7 天，
+    // upload_session_timeout 对预签名 URL 完全无效。
+    const expiresAt = Math.floor(session.expireAt / 1000);
+    const urlTTL = Math.max(1, Math.floor((session.expireAt - Date.now()) / 1000));
     const chunks = this.chunkCountOf(file.size);
     const contentType = file.mimeType || 'application/octet-stream';
 
@@ -450,7 +457,7 @@ export class S3CompatibleDriver implements StorageDriver {
             ['partNumber', String(i)],
             ['uploadId', uploadId],
           ]),
-          expires,
+          urlTTL,
           new Date(),
           {},
           directHeaders,
@@ -463,7 +470,7 @@ export class S3CompatibleDriver implements StorageDriver {
     const completeURL = await this.presign(
       'POST',
       this.objectUrl(file.savePath, [['uploadId', uploadId]]),
-      expires,
+      urlTTL,
       new Date(),
       {},
       directHeaders,
@@ -472,7 +479,7 @@ export class S3CompatibleDriver implements StorageDriver {
     return {
       session_id: session.id,
       chunk_size: this.chunkSize,
-      expires,
+      expires: expiresAt,
       uploadID: uploadId,
       upload_urls: uploadUrls,
       completeURL,

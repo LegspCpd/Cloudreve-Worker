@@ -47,9 +47,10 @@ check('countDueRetries 走完整 COUNT 而非抽样',
 check('告警邮件 6 小时去重',
   paymentRetry.includes("ALERT_DEDUPE_KEY = 'cron:alert:payment_stuck:v1'") &&
   paymentRetry.includes('ALERT_DEDUPE_TTL = 6 * 3600'));
-check('告警收件人按 IsAdmin 位判定且按邮箱升序稳定取第一个',
-  paymentRetry.includes('GroupPermission.IsAdmin') &&
-  paymentRetry.includes('ORDER BY u.email ASC'));
+check('告警收件人在 SQL 直接按 IsAdmin 位筛（get_bit 7）且按邮箱升序取第一个',
+  paymentRetry.includes('get_bit(g.permissions, 7) = 1') &&
+  paymentRetry.includes('ORDER BY u.email ASC LIMIT 1') &&
+  !paymentRetry.includes('LIMIT 50'));
 check('SMTP 不可用时告警静默跳过（不干扰重试主流程）',
   paymentRetry.includes('if (!mail.available) return;'));
 
@@ -66,8 +67,8 @@ check('体检覆盖 secret_key / hash_id_salt / 存储策略 / 管理员 / SMTP 
 check('体检输出分级（error/warn/info）与汇总',
   adminContent.includes("level: 'error' | 'warn' | 'info'") &&
   adminContent.includes('summary: { errors, warns'));
-check('管理员判定走 SQL 位运算（get_bit）',
-  adminContent.includes('get_bit(g.permissions, 0) = 1'));
+check('管理员判定走 SQL 位运算（get_bit 7 = LSB of byte 0；PG get_bit 是 MSB-first）',
+  adminContent.includes('get_bit(g.permissions, 7) = 1'));
 
 // --- index.ts 兼容：retryPaymentFulfillments 返回对象后调用处不报错 ---
 const indexSrc = read('src/index.ts');

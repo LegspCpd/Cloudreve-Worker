@@ -36,6 +36,7 @@ import { assertSafeRedirectUri } from '../services/oauth';
 import { describeError } from '../lib/errors';
 import { getSql, type Sql } from '../db';
 import { invalidateNodeCache } from '../db/nodes';
+import { evictUserCache } from '../services/userCache';
 import { resolveDomainHandle } from '../db/shard';
 import type { HashIDCodec } from '../lib/hashid';
 import { numericId, paginationArgs, paginationOf, unwrapBody } from './shared';
@@ -328,7 +329,9 @@ async function upsertUser(c: Context<AppBindings>, id: number | null) {
     if (!['active', 'inactive', 'manual_banned', 'sys_banned'].includes(status)) {
       throw Err.param('Invalid status');
     }
-    await sql('UPDATE users SET status = $2, updated_at = now() WHERE id = $1', [id, status]);
+    // 走仓储方法（内部 touchCache → 清 L1/L2/KV 用户缓存）：原来裸 SQL UPDATE
+    // 不失效缓存，封禁后旧 access token 还能全权限操作到 TTL 过期（30 分钟）。
+    await ctx.users.updateStatus(id, status);
   }
   if (body.group_users !== undefined) {
     const gid = num(body.group_users);
@@ -355,6 +358,13 @@ async function upsertUser(c: Context<AppBindings>, id: number | null) {
   }
   if (raw.two_fa === 'clear') {
     await ctx.users.setTwoFactorSecret(id, null);
+  }
+
+  // email / nick 用裸 SQL 改，绕开了仓储方法的缓存失效：补一次（封禁状态
+  // 已在 updateStatus 里失效，这里再清一遍无副作用）。否则后台改了邮箱/
+  // 昵称，缓存里的旧行还会被当登录身份与展示名用一阵。
+  if (body.email !== undefined || body.nick !== undefined) {
+    await evictUserCache(id);
   }
 
   const after = (await sql('SELECT * FROM users WHERE id = $1 LIMIT 1', [id])) as Record<
@@ -399,6 +409,11 @@ adminContentRoutes.post('/user/batch/delete', async (c) => {
     () => `UPDATE users SET status = 'sys_banned', deleted_at = now(), updated_at = now() WHERE id = $1`,
     ids,
   );
+  // 批量封禁同样是裸 SQL：逐个清用户缓存，否则被封账号的旧 token 与
+  // 缓存身份在 TTL 内仍然有效（封禁形同没封）。
+  for (const id of ids) {
+    await evictUserCache(id).catch(() => undefined);
+  }
   // 上游 PR #3355：删除用户连带吊销其 OAuth 授权，防止已签发的 refresh token
   // 继续访问第三方应用（边缘版用户只软封禁，授权行同样软删）。
   await sql`UPDATE oauth_grants SET deleted_at = now(), updated_at = now()
@@ -1975,7 +1990,7 @@ adminContentRoutes.get('/system/prodCheck', async (c) => {
     const admins = (await sql(
       `SELECT COUNT(*)::int AS n FROM users u
         JOIN groups g ON g.id = u.group_users
-       WHERE u.deleted_at IS NULL AND u.status = 'active' AND get_bit(g.permissions, 0) = 1`,
+       WHERE u.deleted_at IS NULL AND u.status = 'active' AND get_bit(g.permissions, 7) = 1`,
     )) as Array<Record<string, unknown>>;
     const n = Number(admins[0]?.n ?? 0);
     push('admin_users', n > 0, 'error',

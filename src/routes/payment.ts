@@ -336,7 +336,10 @@ paymentAdminRoutes.post('/giftcode', async (c) => {
 
 paymentAdminRoutes.delete('/giftcode/:id', async (c) => {
   const ctx = ctxOf(c);
+  // Number('abc') 是 NaN，直接传进 SQL 会 500（S38）：照相邻路由的守卫先验整数。
+  const id = Number(c.req.param('id'));
+  if (!Number.isSafeInteger(id) || id <= 0) return fail(c, Err.param('Invalid gift code ID'));
   const { GiftCodeRepo } = await import('../db/payment');
-  await new GiftCodeRepo(ctx.env).remove(Number(c.req.param('id')));
+  await new GiftCodeRepo(ctx.env).remove(id);
   return ok(c, {}) as never;
 });

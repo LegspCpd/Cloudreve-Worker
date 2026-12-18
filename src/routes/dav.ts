@@ -32,7 +32,8 @@ import { ctxOf } from '../middleware/app';
 import { logAudit } from '../services/audit';
 import { AppContext, permissionsOf } from '../services/context';
 import { URI } from '../services/uri';
-import { FileSystemService } from '../services/fs';
+import { FileSystemService, type FileResponse } from '../services/fs';
+import { DownloadService } from '../services/download';
 import { UploadService } from '../services/upload';
 import type { FileRow } from '../db/types';
 import type { DavAccountRow } from '../db/repo';
@@ -51,7 +52,7 @@ import {
   CodeParentNotExist,
   CodePolicyNotAllowed,
 } from '../lib/errors';
-import { DAV_PREFIX, davChildHref, davHref, resolveDavTarget, safeDecode } from '../lib/davPath';
+import { DAV_PREFIX, davChildHref, davHref, davRelPath, resolveDavTarget, safeDecode } from '../lib/davPath';
 import { readBytesLimited } from '../lib/bodyLimit';
 import {
   acquireDavLock,
@@ -337,6 +338,19 @@ function targetUri(c: AppRequest): URI | null {
   return resolveDavTarget(davAccountOf(c).uri, new URL(c.req.url).pathname);
 }
 
+/**
+ * 账号根在网盘内的解码路径（`cloudreve://my/docs` → `/docs`；根账号 → `/`）。
+ *
+ * WebDAV 的 `<D:href>` 必须**相对挂载点** `/dav`：客户端把 href 与请求 URL 逐字节
+ * 比对，账号根不是 `/` 时（如 `cloudreve://my/docs`）如果返回 `/dav/docs/` 这种
+ * 带绝对路径的 href，客户端会拼成 `/dav/docs/docs/...` → 全线 404。
+ */
+function accountBasePath(c: AppRequest): string {
+  const base = URI.tryParse(davAccountOf(c).uri);
+  if (!base || base.elements.length === 0) return '/';
+  return `/${base.elements.join('/')}`;
+}
+
 // ---------------------------------------------------------------------------
 // XML 工具
 // ---------------------------------------------------------------------------
@@ -554,6 +568,7 @@ async function openEntityStream(
   ctx: AppContext,
   file: FileRow,
   range: string | null,
+  head = false,
 ): Promise<{
   body: ReadableStream;
   size: number;
@@ -565,6 +580,24 @@ async function openEntityStream(
   if (!entity) return null;
   const policy = await ctx.policies.byId(entity.storage_policy_entities);
   if (!policy) return null;
+  // 加密实体（客户端加密 / 服务端 AEAD）：存储里是密文，DAV 原来直接
+  // driver.get → 下到密文（浏览器端上传的密文原样下发、自己 PUT 上去被加密
+  // 的又读不回明文）。必须走 DownloadService 的统一解密路径：v1 CTR/v2
+  // AEAD 双格式、Range 按**明文**偏移解密、Content-Length 用明文 size。
+  if (entity.enc_meta) {
+    if (head) {
+      // HEAD 只要元信息：明文大小就是 entity.size（不需要拉回密文解密）
+      return { body: new Response(null).body as ReadableStream, size: Number(entity.size ?? 0) };
+    }
+    const dl = new DownloadService(ctx, new FileSystemService(ctx));
+    const content = await dl.serveEntity(ctx.codec.encodeEntityID(entity.id), file.name, range);
+    return {
+      body: content.body as ReadableStream,
+      size: Number(content.size ?? entity.size ?? 0),
+      ...(content.contentType !== undefined ? { contentType: content.contentType } : {}),
+      ...(content.contentRange !== undefined ? { contentRange: content.contentRange } : {}),
+    };
+  }
   return ctx.driverFor(policy).get(entity.source, range);
 }
 
@@ -616,9 +649,15 @@ async function readStreamCapped(body: ReadableStream, cap: number): Promise<Uint
   return out;
 }
 
-/** `<D:href>`：实现与两条硬要求见 lib/davPath.ts 的 `davHref`。 */
-function hrefFor(target: URI, isDir: boolean): string {
-  return davHref(target.path, isDir);
+/**
+ * `<D:href>`：实现与两条硬要求见 lib/davPath.ts 的 `davHref`。
+ *
+ * 输入必须是**已解码**且**相对账号根**的路径 —— 直接喂 `target.path`（已
+ * 百分号编码的绝对路径）会双重编码（中文根目录 `/dav/%25E5...`）且把账号
+ * 子路径重复带进 href（`/dav/docs/a.txt`）。
+ */
+function hrefFor(target: URI, isDir: boolean, basePath: string): string {
+  return davHref(davRelPath(decodedPath(target), basePath), isDir);
 }
 
 davRoutes.on('OPTIONS', '*', (c) => {
@@ -630,6 +669,37 @@ davRoutes.on('OPTIONS', '*', (c) => {
   c.header('MS-Author-Via', 'DAV');
   return c.body(null, 200);
 });
+
+/**
+ * 目录内容翻页拉满（PROPFIND 专用）。
+ *
+ * `fs.list` 会把 pageSize clamp 到站点设置 `max_page_size`（默认 2000），而
+ * PROPFIND 的上限是 5000 —— 一次 `pageSize: PROPFIND_MAX` 实际只拿回 2000 条，
+ * 2001~5000 项的目录被静默截断（P1-3）。这里按实际页大小循环取回，超过 cap
+ * 返回 null 让调用方回 507/终止，绝不截断。
+ */
+async function listDirForPropfind(
+  fs: FileSystemService,
+  uri: URI,
+  cap: number,
+): Promise<{ files: FileResponse[]; total: number } | null> {
+  const files: FileResponse[] = [];
+  let total = 0;
+  for (let page = 0; page < 1000; page += 1) {
+    const chunk = await fs.list(uri, {
+      page,
+      pageSize: PROPFIND_MAX,
+      orderBy: 'name',
+      orderDirection: 'asc',
+    });
+    total = chunk.pagination?.total_items ?? chunk.files.length;
+    if (total > cap) return null;
+    if (chunk.files.length === 0) break;
+    for (const f of chunk.files) files.push(f);
+    if (files.length >= total) break;
+  }
+  return { files, total };
+}
 
 davRoutes.on('PROPFIND', '*', async (c) => {
   const ctx = ctxOf(c);
@@ -661,6 +731,7 @@ davRoutes.on('PROPFIND', '*', async (c) => {
 
   const responses: string[] = [];
   const isDir = isFolderRow(fs, file);
+  const basePath = accountBasePath(c);
 
   // 活动锁一次性取出（锁数量很少），每个资源按「覆盖关系」挂自己的 lockdiscovery：
   // 上级目录的 Depth:infinity 锁也会出现在子项的 lockdiscovery 里（RFC 4918 §6.1）。
@@ -670,14 +741,14 @@ davRoutes.on('PROPFIND', '*', async (c) => {
   const lockDiscoveryFor = (path: string): string => {
     const covering = activeLocks.filter((l) => lockCovers(l.path, l.depth, path));
     if (covering.length === 0) return '<D:lockdiscovery/>';
-    return lockDiscoveryXml(covering);
+    return lockDiscoveryXml(covering, basePath);
   };
 
   responses.push(
     davResponseXml({
       // 集合统一带尾斜杠（Windows 对不带斜杠的集合报「找不到网络路径」；
       // 请求 /dav 与响应 /dav/ 的差异 Alist 等服务器同样存在，客户端都接受）。
-      href: hrefFor(uri, isDir),
+      href: hrefFor(uri, isDir, basePath),
       displayName: file.name || '/',
       isCollection: isDir,
       size: Number(file.size ?? 0),
@@ -688,24 +759,18 @@ davRoutes.on('PROPFIND', '*', async (c) => {
   );
 
   if (isDir && depth !== 0) {
-    const list = await fs.list(uri, {
-      page: 0,
-      pageSize: PROPFIND_MAX,
-      orderBy: 'name',
-      orderDirection: 'asc',
-    });
     // ⚠️ 目录项超过上限时**必须显式失败**，不能静默截断。
     // PROPFIND 是 WebDAV 客户端枚举目录的**唯一**入口：只回前 5000 项的话，
     // 客户端会认为目录就这么多项，后续同步直接漏掉其余文件且没有任何迹象。
-    const totalItems = list.pagination?.total_items ?? list.files.length;
-    if (totalItems > PROPFIND_MAX) {
-      console.error(
-        `webdav PROPFIND truncated: ${totalItems} entries > ${PROPFIND_MAX} at ${uri.path}`,
-      );
+    // 翻页取满到 PROPFIND_MAX（fs.list 单页会被 max_page_size clamp 到 2000）。
+    const listed = await listDirForPropfind(fs, uri, PROPFIND_MAX);
+    if (!listed) {
+      console.error(`webdav PROPFIND too large: > ${PROPFIND_MAX} entries at ${uri.path}`);
       return c.body(null, 507, {
         'X-Dav-Error': 'directory too large to enumerate in one request',
       });
     }
+    const list = { files: listed.files };
     for (const item of list.files) {
       const childUri = uri.child(item.name);
       const childIsDir = item.type === FileType.Folder;
@@ -713,7 +778,8 @@ davRoutes.on('PROPFIND', '*', async (c) => {
         davResponseXml({
           // ⚠️ 不能用 childUri.path：它已经被 encode 过一次，再编码就是双重编码
           // （中文/空格名字的 href 会变成 %25E7%2585… → 客户端 404）
-          href: davChildHref(decodedPath(uri), item.name, childIsDir),
+          // 且必须相对账号根：/docs 下的子项 href 是 /dav/<name> 而非 /dav/docs/<name>。
+          href: davChildHref(davRelPath(decodedPath(uri), basePath), item.name, childIsDir),
           displayName: item.name,
           isCollection: childIsDir,
           size: Number(item.size ?? 0),
@@ -736,25 +802,22 @@ davRoutes.on('PROPFIND', '*', async (c) => {
         if (item.type !== FileType.Folder) continue;
         queue.push({
           uri: uri.child(item.name),
-          decoded: joinDecoded(decodedPath(uri), item.name),
+          // decoded 全程保持「相对账号根」的路径（href 用），锁仍然查绝对 path。
+          decoded: joinDecoded(davRelPath(decodedPath(uri), basePath), item.name),
         });
       }
       let aborted = false;
       // BFS 而不是递归：目录树可能很深，递归会把 Worker 调用栈打爆。
       while (queue.length > 0 && !aborted) {
         const dir = queue.shift()!;
-        let sub;
+        let sub: { files: FileResponse[] } | null;
         try {
-          sub = await fs.list(dir.uri, {
-            page: 0,
-            pageSize: PROPFIND_MAX,
-            orderBy: 'name',
-            orderDirection: 'asc',
-          });
+          // 同样翻页拉满（不能只用一页 2000 条 —— 大子目录会静默漏项）
+          sub = await listDirForPropfind(fs, dir.uri, PROPFIND_MAX);
         } catch {
           continue; // 某个子目录读不了（权限/已删）不该让整次 PROPFIND 失败
         }
-        if ((sub.pagination?.total_items ?? sub.files.length) > PROPFIND_MAX) {
+        if (!sub) {
           aborted = true;
           break;
         }
@@ -846,7 +909,7 @@ davRoutes.on(['GET', 'HEAD'], '*', async (c) => {
     return c.html(html);
   }
 
-  const content = await openEntityStream(ctx, file, c.req.header('Range') ?? null);
+  const content = await openEntityStream(ctx, file, c.req.header('Range') ?? null, c.req.method === 'HEAD');
   if (!content) return c.body(null, 404);
 
   c.header('Content-Type', content.contentType ?? 'application/octet-stream');
@@ -873,7 +936,10 @@ davRoutes.on(['GET', 'HEAD'], '*', async (c) => {
   const length = Number(
     content.contentRange?.match(/\/(\d+)$/)?.[1] ?? content.size ?? file.size ?? 0,
   );
-  if (Number.isFinite(length) && length > 0) c.header('Content-Length', String(length));
+  // HEAD/GET 必须带实体长度，否则部分客户端（Explorer 映射、播放器）拿不到大小；
+  // 0 字节文件也要显式 `Content-Length: 0`（否则回成 Transfer-Encoding: chunked，
+  // 某些 WebDAV 客户端对空文件报错 —— P2-11）。
+  if (Number.isFinite(length) && length >= 0) c.header('Content-Length', String(length));
   if (c.req.method === 'HEAD') return c.body(null, 200);
   // Windows 的 WebClient 不接受分块响应：小文件整块回，带真实 Content-Length。
   if (Number.isFinite(length) && length > 0 && length <= DAV_BUFFER_MAX) {
@@ -1285,7 +1351,7 @@ function ifAssertsToken(lists: IfList[], token: string): boolean {
 }
 
 /** 单个 <D:activelock>（RFC 4918 §14.11）。 */
-function activelockXml(lock: DavLock): string {
+function activelockXml(lock: DavLock, basePath = '/'): string {
   const remaining = Math.max(0, Math.round((lock.expiresAt - Date.now()) / 1000));
   return (
     '<D:activelock>' +
@@ -1295,20 +1361,22 @@ function activelockXml(lock: DavLock): string {
     (lock.owner ? `<D:owner>${lock.owner}</D:owner>` : '') +
     `<D:timeout>Second-${remaining}</D:timeout>` +
     `<D:locktoken><D:href>opaquelocktoken:${lock.token}</D:href></D:locktoken>` +
-    `<D:lockroot><D:href>${escapeXml(pathHref(lock.path, lock.isDir))}</D:href></D:lockroot>` +
+    // lock.path 在库里存绝对路径（与锁覆盖判定同一坐标系）；href 必须相对
+    // 账号根（见 accountBasePath），否则账号带子路径时 lockroot 对不上。
+    `<D:lockroot><D:href>${escapeXml(pathHref(davRelPath(lock.path, basePath), lock.isDir))}</D:href></D:lockroot>` +
     '</D:activelock>'
   );
 }
 
-function lockDiscoveryXml(locks: DavLock[]): string {
+function lockDiscoveryXml(locks: DavLock[], basePath = '/'): string {
   if (locks.length === 0) return '<D:lockdiscovery/>';
-  return `<D:lockdiscovery>${locks.map(activelockXml).join('')}</D:lockdiscovery>`;
+  return `<D:lockdiscovery>${locks.map((l) => activelockXml(l, basePath)).join('')}</D:lockdiscovery>`;
 }
 
 function lockResponse(c: AppRequest, lock: DavLock, status: 200 | 201): Response {
   const xml =
     '<?xml version="1.0" encoding="utf-8"?><D:prop xmlns:D="DAV:">' +
-    lockDiscoveryXml([lock]) +
+    lockDiscoveryXml([lock], accountBasePath(c)) +
     '</D:prop>';
   const remaining = Math.max(0, Math.round((lock.expiresAt - Date.now()) / 1000));
   return c.body(xml, status, {

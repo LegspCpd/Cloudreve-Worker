@@ -26,6 +26,28 @@ import type { DavAccountRow } from '../db/repo';
 
 export const devicesRoutes = new Hono<AppBindings>();
 
+/**
+ * DavAccount scope 校验（S25）。
+ *
+ * 上游 `routers/router.go:1298-1322`：devices 分组挂 `DavAccount.Read`，写端点
+ * 再加 `DavAccount.Write`。本仓库的 scope 目录里两个 scope 都存在，却从未在
+ * 这里校验 —— 一个只申请了 `openid profile` 的 OAuth token 能读出该用户全部
+ * WebDAV 账号的**明文密码**（列表回显可用的密码给连接弹窗），等于越出授权
+ * 范围拿到全盘读写。内置登录 token 没有 scopes，不受影响。
+ */
+devicesRoutes.use('*', async (c, next) => {
+  const ctx = ctxOf(c);
+  if (!ctx.hasScopes(['DavAccount.Read'])) {
+    return fail(c, Err.scopeInsufficient('DavAccount.Read'));
+  }
+  const method = c.req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD') return next();
+  if (!ctx.hasScopes(['DavAccount.Write'])) {
+    return fail(c, Err.scopeInsufficient('DavAccount.Write'));
+  }
+  await next();
+});
+
 /** 位号与上游 `types.DavAccountReadOnly/Proxy/DisableSysFiles`（iota 顺序）一致。 */
 const DAV_OPT_READONLY = 0;
 const DAV_OPT_PROXY = 1;

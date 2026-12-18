@@ -48,16 +48,36 @@ check('写侧用 SETTINGS_SECRET_KEYS 过滤', /SETTINGS_SECRET_KEYS\.has\(key\)
     .filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l))
     .join('\n');
   const literalSets = [...codeOnly.matchAll(/new Set\(\[[\s\S]*?\]\)/g)].map((m) => m[0]);
+  // 用带引号的键名精确匹配：SECRET_SETTING_KEYS 里有 captcha_cap_secret_key
+  // 这种「包含 secret_key 子串」的普通键名，不能用 includes('secret_key')。
   const secretSets = literalSets.filter(
-    (s) => s.includes('secret_key') || s.includes('hash_id_salt'),
+    (s) => s.includes("'secret_key'") || s.includes("'hash_id_salt'"),
   );
   check('密钥键集合只有一份', secretSets.length === 1, 'found ' + secretSets.length);
   // 其余 new Set 都不该含密钥键（上一条已保证只有一份，这里再兜一次语义）
   const unrelated = literalSets.filter(
-    (s) => !secretSets.includes(s) && (s.includes('secret_key') || s.includes('hash_id_salt')),
+    (s) => !secretSets.includes(s) && (s.includes("'secret_key'") || s.includes("'hash_id_salt'")),
   );
   check('无关集合里没有密钥键', unrelated.length === 0, unrelated.join(' | '));
 }
+
+// 5b) 仅 Admin.Read 的 OAuth token 不能读出支付密钥 / SMTP 密码等（S24）
+check('定义了 SECRET_SETTING_KEYS（仅读侧脱敏，不并入写过滤）',
+  /const SECRET_SETTING_KEYS\b/.test(src));
+{
+  const i = src.indexOf('const SECRET_SETTING_KEYS');
+  const block = src.slice(i, i + 500);
+  for (const k of ['payment', 'smtpPass', 'oidc_client_secret', 'qq_app_secret']) {
+    check('SECRET_SETTING_KEYS 含 ' + k, block.includes("'" + k + "'"));
+  }
+  const writeFilter = src.slice(src.indexOf("if (SETTINGS_SECRET_KEYS.has(key)) continue;") - 120, src.indexOf("if (SETTINGS_SECRET_KEYS.has(key)) continue;") + 40);
+  check('SECRET_SETTING_KEYS 不在写过滤里（否则管理员存不了支付/SMTP 配置）',
+    !/SECRET_SETTING_KEYS/.test(writeFilter));
+}
+check('读侧按请求身份决定是否脱敏（scopedReadOnly + hidden()）',
+  /const scopedReadOnly = ctx\.scopes !== undefined && !ctx\.hasScopes\(\['Admin\.Write'\]\)/.test(src) &&
+  /const hidden = \(key: string\): boolean =>/.test(src) &&
+  /SETTINGS_SECRET_KEYS\.has\(key\) \|\| \(scopedReadOnly && SECRET_SETTING_KEYS\.has\(key\)\)/.test(src));
 
 // 6) 默认值文件里确实存在这三个键（否则集合是空的没意义）
 {

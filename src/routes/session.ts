@@ -24,6 +24,7 @@ import { AppError, CodeNotFullySuccess, CodeNotFound, CodeRateLimited, Err } fro
 import { verifyCaptcha } from './site';
 import { RATE_LIMITS, clearRateLimit, clientIp, clientIpTrusted, hitRateLimit } from '../lib/rateLimit';
 import { readFormLimited, readJsonLimited } from '../lib/bodyLimit';
+import { kvFor } from '../lib/kvRouter';
 
 export const sessionRoutes = new Hono<AppBindings>();
 
@@ -85,6 +86,17 @@ const handleLogin = async (c: AppRequest) => {
     return fail(c, e);
   }
 };
+
+/**
+ * 登录后跳转路径校验（S35）：必须是同源相对路径。
+ * 以前只拒 `//host`，但 `/\evil.com` 被 WHATWG URL 解析成 `https://evil.com/`
+ * （反斜杠在特殊协议里等同斜杠）—— 一个字符就绕过开放重定向检查。
+ */
+function safeReturnTo(raw: string | null | undefined): string {
+  if (!raw || !raw.startsWith('/')) return '/home';
+  if (raw.startsWith('//') || raw.includes('\\')) return '/home';
+  return raw;
+}
 
 sessionRoutes.post('/token', handleLogin);
 // 官方桌面端（cloudreve/desktop）登录走 `/session/login`；加别名保证桌面客户端能登录，
@@ -151,8 +163,7 @@ sessionRoutes.get('/oidc/login', async (c) => {
   const ctx = ctxOf(c);
   // return_to 会被存进登录态并最终决定登录后跳去哪：必须是同源相对路径。
   // 拒绝 `//host`（协议相对）、绝对 URL 与 `javascript:` 等，防开放重定向。
-  const rawRedirect = c.req.query('redirect') ?? '/home';
-  const returnTo = rawRedirect.startsWith('/') && !rawRedirect.startsWith('//') ? rawRedirect : '/home';
+  const returnTo = safeReturnTo(c.req.query('redirect'));
   try {
     const url = await buildAuthorizeUrl(ctx, returnTo);
     return c.redirect(url, 302);
@@ -195,6 +206,11 @@ sessionRoutes.post('/oidc/callback', async (c) => {
     const { user, returnTo } = await handleCallback(ctx, body.code, body.state);
     // 与密码登录一致的返回形状：{ user, token }。审计已在 oidc.ts 写过，这里不重复。
     const result = await new UserService(ctx).completeLogin(user, false);
+    // 账号开了 2FA：不发 token，回 203 + 一次性 2FA 会话 ID，前端转去输 TOTP
+    // （与密码登录同一形状 —— 否则 OIDC 一个因素就能绕过 2FA）。
+    if ('two_fa_session_id' in result) {
+      return okWithCode(c, CodeNotFullySuccess, result.two_fa_session_id);
+    }
     // return_to 是发起登录时的 ?redirect=（已校验为站内相对路径）
     return ok(c, { ...result, return_to: returnTo });
   } catch (e) {
@@ -235,8 +251,7 @@ sessionRoutes.get('/oidc/info', (c) => {
 /** QQ 登录：生成 state 后 302 跳转到 QQ 授权页。 */
 sessionRoutes.get('/qq/login', async (c) => {
   const ctx = ctxOf(c);
-  const rawRedirect = c.req.query('redirect') ?? '/home';
-  const returnTo = rawRedirect.startsWith('/') && !rawRedirect.startsWith('//') ? rawRedirect : '/home';
+  const returnTo = safeReturnTo(c.req.query('redirect'));
   try {
     const url = await buildQqAuthorizeUrl(ctx, returnTo);
     return c.redirect(url, 302);
@@ -274,6 +289,9 @@ sessionRoutes.post('/qq/callback', async (c) => {
   try {
     const { user, returnTo } = await handleQqCallback(ctx, body.code, body.state);
     const result = await new UserService(ctx).completeLogin(user, false);
+    if ('two_fa_session_id' in result) {
+      return okWithCode(c, CodeNotFullySuccess, result.two_fa_session_id);
+    }
     // return_to 是发起登录时带的 ?redirect=，回调页据此跳回原位置
     // （后端已校验为站内相对路径）。
     return ok(c, { ...result, return_to: returnTo });
@@ -295,7 +313,15 @@ const handleLogin2FA = async (c: AppRequest) => {
   if (!body.otp || !body.session_id) {
     return fail(c, Err.param('otp and session_id are required'));
   }
-  const gate = await hitRateLimit(c.env, { ...RATE_LIMITS.twoFactor, id: body.session_id });
+  // 2FA 限速按 **用户 id** 分桶，而不是 session_id（S30）：session_id 每次
+  // 密码校验成功都新铸一个，拿它当键等于攻击者可无限开新桶（10 会话/min ×
+  // 6 码 = 60 次/min，6 位 TOTP 约 4 天可穷举）。会话 → uid 就存 KV 里，
+  // 读不到就归到同一个 'invalid' 桶（login2FA 后续会报会话不存在）。
+  const rawUid = await kvFor(c.env, 'session')
+    .get(`user_2fa_${body.session_id}`)
+    .catch(() => null);
+  const gateId = rawUid && Number.isFinite(Number(rawUid)) ? `uid:${rawUid}` : 'invalid';
+  const gate = await hitRateLimit(c.env, { ...RATE_LIMITS.twoFactor, id: gateId });
   if (!gate.ok) {
     c.header('Retry-After', String(gate.retryAfter));
     return fail(c, new AppError(CodeRateLimited, `Too many attempts, retry in ${gate.retryAfter}s`));
@@ -338,12 +364,13 @@ sessionRoutes.post('/authn', async (c) => {
       response: body.response,
       sessionID: body.session_id,
     });
-    // 上游链路 FinishLoginAuthn → UserIssueToken，返回与密码登录相同的结构
-    const result = await new UserService(ctx).issueToken(user);
-    return ok(c, {
-        user: await new UserService(ctx).buildUserResponse(user, true),
-        token: result,
-      });
+    // 与密码登录一致地过完整登录流程（2FA 判定在 completeLogin 里 ——
+    // 原来直接 issueToken 会把两步验证整个绕过）。
+    const result = await new UserService(ctx).completeLogin(user, true);
+    if ('two_fa_session_id' in result) {
+      return okWithCode(c, CodeNotFullySuccess, result.two_fa_session_id);
+    }
+    return ok(c, result);
   } catch (e) {
     return fail(c, e);
   }

@@ -34,7 +34,7 @@ import {
   Err,
   describeError,
 } from '../lib/errors';
-import { checkPassword, digestPassword, sha256Hex } from '../lib/crypto';
+import { checkPassword, digestPassword, sha256Hex, timingSafeEqual } from '../lib/crypto';
 import { md5 } from '../lib/md5';
 import { hashUserState, RevokeTokenPrefix, UsedRefreshPrefix, type Claims } from '../lib/jwt';
 import { randomString } from '../lib/crypto';
@@ -398,11 +398,7 @@ export class UserService {
     // 两步验证：密码对了还不算登录成功，先发一个一次性会话，等 TOTP 验证码。
     // 对应上游 `service/user/login.go:146-150`：KV `user_2fa_{uuid}` -> 用户 ID。
     if (user.two_factor_secret) {
-      const sessionId = crypto.randomUUID();
-      await kvFor(this.ctx.env, 'session').put(`user_2fa_${sessionId}`, String(user.id), {
-        expirationTtl: TWO_FA_SESSION_TTL,
-      });
-      return { two_fa_session_id: sessionId };
+      return this.startTwoFactorSession(user.id);
     }
 
     // 确保根目录存在；登录成功即预热 KV 用户缓存 —— 手里已有完整
@@ -478,7 +474,16 @@ export class UserService {
 
     await kvFor(this.ctx.env, 'session').delete(`user_2fa_${sessionId}`);
 
-    return this.completeLogin(user);
+    return (await this.completeLogin(user, true, undefined, { twoFactorVerified: true })) as LoginResult;
+  }
+
+  /** 两步验证已通过（or 未开）：发一次性 2FA 会话，等 TOTP 验证码。 */
+  private async startTwoFactorSession(userId: number): Promise<{ two_fa_session_id: string }> {
+    const sessionId = crypto.randomUUID();
+    await kvFor(this.ctx.env, 'session').put(`user_2fa_${sessionId}`, String(userId), {
+      expirationTtl: TWO_FA_SESSION_TTL,
+    });
+    return { two_fa_session_id: sessionId };
   }
 
   /**
@@ -487,13 +492,24 @@ export class UserService {
    * 供 2FA 与 OIDC 登录复用。注意：OIDC 路径已在 `services/oidc.ts` 里写过
    * 一次 user_login 审计，这里的重复写入会造成两条记录，因此由调用方按需
    * 传 `logAudit: false`（OIDC 路径如此处理）。
+   *
+   * ⚠️ 2FA 判定必须在**这里**，不能只在密码登录里：OIDC / QQ / Passkey 三条
+   * 入口都走这个方法，以前它们直接发 token → 绑了 IdP 的 2FA 账号只要 IdP
+   * 一个因素就拿到完整 token（2FA 被绕过）。开了 2FA 且还没验证时返回
+   * `{ two_fa_session_id }`，调用方应回 203 让客户端走 TOTP 输入。
+   * `login2FA` 自己再调 `completeLogin` 时传 `twoFactorVerified: true`，
+   * 否则会再次生成 2FA 会话死循环。
    */
   async completeLogin(
     user: UserRow,
     logAuditEvent = true,
     /** 调用方手里已有的组行（如 login 走 byEmailWithGroup）——传入可省一次查询。 */
     preloadedGroup?: GroupRow | null,
-  ): Promise<LoginResult> {
+    opts: { twoFactorVerified?: boolean } = {},
+  ): Promise<LoginOutcome> {
+    if (user.two_factor_secret && !opts.twoFactorVerified) {
+      return this.startTwoFactorSession(user.id);
+    }
     // 组查询与 ensureRoot 互不依赖 —— 一次并行拿完（省 1 次串行往返）；
     // 拿到组行顺手预热 KV 用户缓存（登录后首屏直接命中，见 login 内注释）。
     const [group] = await Promise.all([
@@ -996,7 +1012,7 @@ export class UserService {
     if (uid === null) throw new AppError(CodeTempLinkExpired, 'Link is expired');
 
     const stored = await kvFor(this.ctx.env, 'session').get(`${UserResetPrefix}${uid}`);
-    if (!stored || stored !== secret) {
+    if (!stored || !timingSafeEqual(stored, secret)) {
       throw new AppError(CodeTempLinkExpired, 'Link is expired');
     }
 
@@ -1129,6 +1145,11 @@ export class UserService {
       }
       const digest = await digestPassword(patch.new_password);
       await this.ctx.users.updatePassword(user.id, digest);
+      // 改密码后旧的重置链接立即失效（S36）：原实现只在「成功使用」时删令牌，
+      // 攻击者先发的重置链接在剩余 1h 有效期内还能再改一次密码。
+      await kvFor(this.ctx.env, 'session')
+        .delete(`${UserResetPrefix}${user.id}`)
+        .catch(() => undefined);
       logAudit(this.ctx, 'change_password', user.id);
     }
 
@@ -1728,6 +1749,8 @@ export class UserService {
     if (uid === null) throw Err.userNotFound();
     const digest = await digestPassword(newPassword);
     await this.ctx.users.updatePassword(uid, digest);
+    // 管理员重置密码同样让未用的重置链接失效（S36）。
+    await kvFor(this.ctx.env, 'session').delete(`${UserResetPrefix}${uid}`).catch(() => undefined);
   }
 
   async deleteUser(userHashId: string): Promise<void> {

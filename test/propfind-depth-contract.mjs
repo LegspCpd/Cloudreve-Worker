@@ -50,7 +50,10 @@ check(
 );
 
 // --- 4. 原有 Depth:1 超限行为保持不变（507）---
-check('Depth:1 超限仍是 507', /totalItems > PROPFIND_MAX[\s\S]{0,200}c\.body\(null, 507/.test(code));
+// 枚举统一走 listDirForPropfind（翻页拉满到 PROPFIND_MAX），超限返回 null → 507。
+check('Depth:1 超限仍是 507', /if \(!listed\)[\s\S]{0,200}c\.body\(null, 507/.test(code));
+check('目录枚举经翻页助手（不被 max_page_size 截断）', /listDirForPropfind\(fs, uri, PROPFIND_MAX\)/.test(code));
+check('infinity 子目录同样翻页拉满', /listDirForPropfind\(fs, dir\.uri, PROPFIND_MAX\)/.test(code));
 
 // --- 5. 根条目仍然总是被返回（三种 Depth 都要）---
 check(
@@ -58,10 +61,11 @@ check(
   code.indexOf('responses.push(') < code.indexOf("if (isDir && depth !== 0)"),
 );
 
-// --- 6. href 不能双重编码（历史坑）---
+// --- 6. href 不能双重编码，且必须相对账号根（P0-1/P0-2）---
 check(
-  '子项 href 用未编码的父路径拼接',
-  /davChildHref\(decodedPath\(uri\)/.test(code) && /davChildHref\(dir\.decoded/.test(code),
+  '子项 href 用未编码的父路径拼接（并转成账号根相对路径）',
+  /davChildHref\(davRelPath\(decodedPath\(uri\), basePath\)/.test(code) &&
+    /davChildHref\(dir\.decoded/.test(code),
 );
 
 // --- 7. 单个子目录读失败不应让整次请求失败 ---
