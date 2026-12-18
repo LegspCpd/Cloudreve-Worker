@@ -766,7 +766,17 @@ export class S3CompatibleDriver implements StorageDriver {
       if (bits > 838860800) bits = 838860800;
       extraParams[speedParam] = String(bits);
     }
-    return this.presign('GET', this.objectUrl(source), expires, new Date(), extraParams);
+    const direct = await this.presign('GET', this.objectUrl(source), expires, new Date(), extraParams);
+
+    // 自定义反代（审计 v5 #6：`custom_proxy` + `proxy_server` 接线，对齐上游
+    // `CustomProxyPath`）。之前只存不用 —— 现在配了就经反代回源：把完整签名
+    // URL 作为 `path` 参数转发给代理服务器，代理侧按自己的规则转发请求。
+    // 下载限速参数随签名一起带过去，代理转发时保留 query 即可生效。
+    const proxyServer = String(this.settings.proxy_server ?? '').trim();
+    if (this.settings.custom_proxy === true && proxyServer) {
+      return `${proxyServer}?path=${encodeURIComponent(direct)}`;
+    }
+    return direct;
   }
 
   /**

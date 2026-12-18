@@ -155,7 +155,18 @@ export function parseExif(head: Uint8Array): ExifResult | null {
     }
     p += 2 + len;
   }
-  if (tiffOff < 0 || tiffOff + 8 > v.byteLength) return null;
+  if (tiffOff < 0) return null;
+  return parseExifAt(head, tiffOff);
+}
+
+/**
+ * 直接从 buf 的 tiffOff 处解析 TIFF IFD（EXIF 本体）。
+ * JPEG APP1 之外的容器（WebP 的 EXIF chunk、PNG 的 eXIf chunk、HEIF 的
+ * Exif item）定位到 TIFF 头后也走这里 —— 主体解析逻辑只有这一份。
+ */
+export function parseExifAt(buf: Uint8Array, tiffOff: number): ExifResult | null {
+  if (tiffOff < 0 || tiffOff + 8 > buf.byteLength) return null;
+  const v = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
 
   try {
     const r = new TiffReader(v, tiffOff);

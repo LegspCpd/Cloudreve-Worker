@@ -6,11 +6,13 @@
  *   - 内存 128MB 上限 → 绝不整包加载，通过调用方提供的 Range 读取器
  *     分段拉取 EOCD / 中央目录 / 条目数据；
  *   - 解压用运行时原生 `DecompressionStream('deflate-raw')`（store/deflate
- *     两种方法覆盖绝大多数 ZIP；加密条目直接报错，不支持传统 ZipCrypto）；
- *   - 不支持 ZIP64（>4GB / >65535 条目），遇到时抛明确错误。
+ *     两种方法覆盖绝大多数 ZIP）；
+ *   - 支持 ZIP64（>4GB / >65535 条目，审计 v5 #7）与传统 ZipCrypto 加密
+ *     （调用方传 password）；AES 加密条目仍不支持。
  *
  * 结构与 PKWARE APPNOTE 6.3.x 对应：
  *   - EOCD      0x06054b50
+ *   - ZIP64 EOCD 0x06064b50（+ locator 0x07064b50）
  *   - 中央目录  0x02014b50
  *   - 本地头    0x04034b50
  */
@@ -35,8 +37,11 @@ export interface ZipEntry extends ArchiveEntry {
   method: number;
   crc32: number;
   localHeaderOffset: number;
-  /** 通用标志位（bit0 加密，bit11 UTF-8 名） */
+  /** 通用标志位（bit0 加密，bit3 数据描述符，bit11 UTF-8 名） */
   flags: number;
+  /** 原始 DOS 时间/日期字段（ZipCrypto 校验字节用） */
+  dosTime: number;
+  dosDate: number;
 }
 
 /**
@@ -90,6 +95,10 @@ const EOCD_MAX_TAIL = EOCD_MIN + 65535;
 /**
  * 定位并解析中央目录。`fileSize` 为整个 ZIP 的大小。
  * `decodeName` 可选：条目名未标 UTF-8 时用它解码（如 gbk）。
+ *
+ * ZIP64 支持（审计 v5 #7）：EOCD 字段为 0xffff/0xffffffff 时按 APPNOTE §4.3.9
+ * 走 Zip64 EOCD（由其前的 20 字节 locator 指路）；条目里 0xffffffff 的
+ * 大小/偏移从 ZIP64 extra field (0x0001) 补齐。
  */
 export async function readCentralDirectory(
   read: RangeReader,
@@ -108,6 +117,7 @@ export async function readCentralDirectory(
   let entryCount = 0;
   let cdSize = 0;
   let cdOffset = 0;
+  let needZip64 = false;
   for (let i = tail.length - EOCD_MIN; i >= 0; i--) {
     if (u32(tail, i) !== 0x06054b50) continue;
     const commentLen = u16(tail, i + 20);
@@ -115,12 +125,47 @@ export async function readCentralDirectory(
     entryCount = u16(tail, i + 10);
     cdSize = u32(tail, i + 12);
     cdOffset = u32(tail, i + 16);
-    if (entryCount === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) continue;
+    if (entryCount === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+      // ZIP64：这些哨兵值不是错误，去 locator 找真值
+      needZip64 = true;
+      eocd = i;
+      break;
+    }
     if (cdOffset + cdSize !== tailStart + i) continue;
     eocd = i;
     break;
   }
   if (eocd < 0) throw new ZipError('End of central directory not found (not a zip file?)');
+
+  if (needZip64) {
+    // ZIP64 EOCD locator 固定在普通 EOCD 前 20 字节（无 disk 差异场景）
+    const locAt = eocd - 20;
+    if (locAt < 0 || u32(tail, locAt) !== 0x07064b50) {
+      throw new ZipError('ZIP64 archive but locator is missing');
+    }
+    // locator 布局：sig(4) + zip64 EOCD 所在 disk(4) + zip64 EOCD 偏移(8, LE)
+    // + 总 disk 数(4)
+    let z64EocdOffset = 0;
+    for (let k = 0; k < 8; k++) z64EocdOffset += tail[locAt + 8 + k]! * 0x100 ** k;
+    // ZIP64 EOCD 固定 56 字节（不含扩展）
+    const z64 = await read(z64EocdOffset, z64EocdOffset + 55);
+    if (u32(z64, 0) !== 0x06064b50) throw new ZipError('Bad ZIP64 end of central directory');
+    // ZIP64 EOCD：56 字节固定段，8 字节字段**小端**（ZIP 全部整数字段都是 LE）
+    const le64 = (b: Uint8Array, off: number): number => {
+      let v = 0;
+      for (let i = 7; i >= 0; i--) v = v * 0x100 + b[off + i]!;
+      return v;
+    };
+    const z64Total = le64(z64, 32); // 总条目数
+    const z64CdSize = le64(z64, 40);
+    const z64CdOffset = le64(z64, 48);
+    if (z64CdOffset + z64CdSize !== z64EocdOffset) {
+      throw new ZipError('ZIP64 central directory offset mismatch');
+    }
+    entryCount = Number(z64Total);
+    cdSize = Number(z64CdSize);
+    cdOffset = Number(z64CdOffset);
+  }
 
   const cd = await read(cdOffset, cdOffset + cdSize - 1);
   const entries: ZipEntry[] = [];
@@ -131,15 +176,49 @@ export async function readCentralDirectory(
     }
     const flags = u16(cd, off + 8);
     const method = u16(cd, off + 10);
-    const mtime = dosDate(u16(cd, off + 12), u16(cd, off + 14));
+    const dosTimeRaw = u16(cd, off + 12);
+    const dosDateRaw = u16(cd, off + 14);
+    const mtime = dosDate(dosTimeRaw, dosDateRaw);
     const crc32 = u32(cd, off + 16);
-    const compressedSize = u32(cd, off + 20);
-    const size = u32(cd, off + 24);
+    let compressedSize = u32(cd, off + 20);
+    let size = u32(cd, off + 24);
     const nameLen = u16(cd, off + 28);
     const extraLen = u16(cd, off + 30);
     const commentLen = u16(cd, off + 32);
-    const localHeaderOffset = u32(cd, off + 42);
+    let localHeaderOffset = u32(cd, off + 42);
     const nameBytes = cd.slice(off + 46, off + 46 + nameLen);
+
+    // ZIP64 extra field（0x0001）：只为「被 0xffffffff 哨兵顶掉」的字段补值，
+    // 且按固定顺序出现：size → compressedSize → localHeaderOffset → diskStart。
+    if (extraLen > 0) {
+      let p = off + 46 + nameLen;
+      const extraEnd = p + extraLen;
+      while (p + 4 <= extraEnd && p + 4 <= cd.length) {
+        const extId = u16(cd, p);
+        const extSize = u16(cd, p + 2);
+        if (p + 4 + extSize > extraEnd) break;
+        if (extId === 0x0001) {
+          let q = p + 4;
+          // ZIP64 extra 的 8 字节值也是小端
+          const take64 = (): number => {
+            let v = 0;
+            for (let k = 7; k >= 0; k--) v = v * 0x100 + cd[q + k]!;
+            q += 8;
+            return v;
+          };
+          if (size === 0xffffffff && q + 8 <= p + 4 + extSize) size = Number(take64());
+          if (compressedSize === 0xffffffff && q + 8 <= p + 4 + extSize) {
+            compressedSize = Number(take64());
+          }
+          if (localHeaderOffset === 0xffffffff && q + 8 <= p + 4 + extSize) {
+            localHeaderOffset = Number(take64());
+          }
+          break;
+        }
+        p += 4 + extSize;
+      }
+    }
+
     const utf8 = (flags & 0x800) !== 0;
     const name = utf8 || !decodeName
       ? new TextDecoder('utf-8').decode(nameBytes)
@@ -149,13 +228,15 @@ export async function readCentralDirectory(
       name,
       nameBytes,
       isDir,
-      size,
-      compressedSize,
+      size: Number(size),
+      compressedSize: Number(compressedSize),
       method,
       crc32,
-      localHeaderOffset,
+      localHeaderOffset: Number(localHeaderOffset),
       mtime,
       flags,
+      dosTime: dosTimeRaw,
+      dosDate: dosDateRaw,
     });
     off += 46 + nameLen + extraLen + commentLen;
   }
@@ -164,13 +245,18 @@ export async function readCentralDirectory(
 
 /**
  * 读取并解压一个条目。调用方负责限制条目大小（防 zip bomb）。
+ *
+ * `password`：ZipCrypto（传统 PKWARE 加密，APPNOTE §6.1）条目的密码。
+ * 之前直接抛「不支持」，现在支持 —— 密码错抛 ZipError（校验字节不符）。
  */
 export async function readEntry(
   read: RangeReader,
   entry: ZipEntry,
+  opts: { password?: string } = {},
 ): Promise<Uint8Array> {
-  if (entry.flags & 0x1) {
-    throw new ZipError(`Encrypted entry "${entry.name}" is not supported`);
+  const encrypted = (entry.flags & 0x1) !== 0;
+  if (encrypted && !opts.password) {
+    throw new ZipError(`Encrypted entry "${entry.name}" requires a password`);
   }
 
   // 本地文件头：30 字节固定 + 名字 + 额外字段。中央目录里的偏移指向它。
@@ -180,15 +266,29 @@ export async function readEntry(
   const lfhExtraLen = u16(lfh, 28);
   const dataStart = entry.localHeaderOffset + 30 + lfhNameLen + lfhExtraLen;
 
-  const raw = await read(dataStart, dataStart + entry.compressedSize - 1);
+  // ZipCrypto 在压缩数据前还有 12 字节加密头
+  const cipherOverhead = encrypted ? 12 : 0;
+  const raw = await read(dataStart, dataStart + entry.compressedSize + cipherOverhead - 1);
+
+  // ZipCrypto（审计 v5 #7）：解密得到的才是 store/deflate 载荷。
+  // 校验字节：bit3（数据描述符）置位时用 DOS time 高字节，否则用 CRC 高字节。
+  let data = raw;
+  if (encrypted) {
+    const { decryptZipCrypto } = await import('./zipCrypto');
+    const checkByte =
+      (entry.flags & 0x08) !== 0
+        ? (entry.dosTime >> 8) & 0xff
+        : (entry.crc32 >>> 24) & 0xff;
+    data = decryptZipCrypto(raw, opts.password!, checkByte);
+  }
 
   if (entry.method === 0) {
-    if (raw.length < entry.size) throw new ZipError('Stored entry truncated');
-    return raw.length === entry.size ? raw : raw.slice(0, entry.size);
+    if (data.length < entry.size) throw new ZipError('Stored entry truncated');
+    return data.length === entry.size ? data : data.slice(0, entry.size);
   }
   if (entry.method === 8) {
     const ds = new DecompressionStream('deflate-raw');
-    const stream = new Blob([raw as BlobPart]).stream().pipeThrough(ds);
+    const stream = new Blob([data as BlobPart]).stream().pipeThrough(ds);
     // ⚠️ `entry.size` 来自中央目录，是**声明值**，最大可到 4 GiB（zip 格式上限）。
     // 直接 `new Uint8Array(entry.size)` 会让一个伪造/损坏的条目在解压前就把
     // 这么多内存占掉 —— Workers 上限 128 MiB，分配即失败，且失败发生在任何

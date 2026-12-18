@@ -206,7 +206,7 @@ node agent/cloudreve-node-agent.mjs --root /data/cloudreve --port 8666 --secret 
 
 - 分派信息写在任务的私有状态里，cron 每分钟拉一次从节点的任务状态写回任务表；前端本来就在轮询任务列表，所以感知延迟最多一分钟。
 - 产物是**节点回头调主站**的 `/api/v4/slave/statelessUpload/*` 落库的（文件行、实体、容量记账都在主站做），所以网盘里能正常看到、也能正常下载。
-- 「打包」「解压」两个能力位同样认，但目前只对官方 Cloudreve 从机有效 —— 自带的 agent 还没实现这两个。
+- 「打包」「解压」两个能力位同样认（任务类型名对齐官方命名空间 `slave_create_archive` / `slave_extract_archive`）。自带的 agent 已实现这两个任务：节点侧 zip 打包 / 解压（store + deflate + 传统 ZipCrypto 密码），并解除主站边缘的 200MB 请求内闸门。注意：**官方 Cloudreve 从机暂不兼容**这两个任务 —— 官方从机要求上游完整的 `SlaveTaskProps`（节点按属主身份回源遍历文件树），这里下发的是简化 state（签名直链清单），官方从机会报 type 不认识；离线下载与转码同理只支持自带 agent。
 - 一台节点都没有时，一切照旧走请求内执行，行为与之前完全一致。
 
 ### 邮件
@@ -376,9 +376,9 @@ Workers Builds 会在仓库有新提交时自动重新部署。你是 fork 的�
 |---|---|
 | 下载限速 | 代理下载**会限速**：组的 `speed_limit` 编进 `:speed` 段，由 `lib/throttle.ts` 按「每片读完睡一片的时间」压平均速率。直链（公共域名 / OneDrive 直链）不经过 Worker，绕不过去也管不到 |
 | 磁力 / BT | 不支持。Workers 没有 TCP/UDP socket，BT 协议跑不了；离线下载只认 HTTP(S) 直链 |
-| 离线下载体积 | 没配从节点时单请求上限 200MB（`MAX_WORKFLOW_BYTES`），超过报「太大」而不是排队 |
-| 解压 | zip / 7z / tar / tar.gz / gz / xz / tar.xz / bz2 / tar.bz2 都能解。7z 与 xz 共用一套 LZMA/LZMA2 解码器，bz2 是自带的 bzip2 解码器；bz2 / xz 必须整包进内存（上限 64 MiB）。带 BCJ / Delta / PPMd 滤镜链的归档会明确报错；**只有 rar 不能解压**，只能浏览目录 |
-| 媒体信息 | EXIF 只读 JPEG；音频标签 mp3 / m4a / aac / alac / **flac**；视频探测 mp4 / mov / 3gp；mkv / webm / avi 不探测 |
+| 离线下载体积 | 没配从节点时单请求上限 200MB（`MAX_WORKFLOW_BYTES`），超过报「太大」而不是排队；配了从节点的远程下载走节点执行，不受此限 |
+| 解压 | zip / 7z / tar / tar.gz / gz / xz / tar.xz / bz2 / tar.bz2 都能解。7z 与 xz 共用一套 LZMA/LZMA2 解码器，bz2 是自带的 bzip2 解码器；bz2 / xz 必须整包进内存（上限 64 MiB）。ZIP 支持 ZIP64 与传统 ZipCrypto 密码；7z 支持 Delta / BCJ（x86/PPC/ARM/Thumb/SPARC）滤镜链，BCJ2 / PPMd / 7z AES 加密仍明确报错；**rar 不能解压**，只能浏览目录 |
+| 媒体信息 | EXIF：JPEG + PNG / WebP / HEIC / AVIF 尺寸与容器内 EXIF；音频标签 mp3 / m4a / aac / alac / flac / ogg / opus（Ogg 容器含尾页时长）；视频探测 mp4 / mov / 3gp / **mkv / webm / avi**（时长 / 分辨率 / 编码）|
 | 视频封面 | 靠浏览器在上传时截帧回传，服务端没有 ffprobe |
 | 全文检索 | 配了 Tika + Meilisearch 才有正文搜索；没配就按文件名匹配。`GET /api/v4/admin/tool/ftsStatus` 看索引健康（配置是否完整 / 文档数 / 库里可索引文件数 / `empty_index` 告警） |
 | 人机验证 | Turnstile / reCAPTCHA / hCaptcha / Cap 是真实调用；`tcaptcha` 与上游一致走内置 SVG（上游也是 `base64Captcha.VerifyCaptcha`，没接腾讯天御） |

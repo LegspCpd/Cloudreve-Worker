@@ -466,6 +466,37 @@ try {
   }
 
   // -------------------------------------------------------------------------
+  console.log('\n[8b] 中文账号根（R3：fixture 按 elements 解码键，此路径此前测不到）');
+  resetStore();
+  resetKv();
+  resetDavLocks();
+  {
+    const cnRoot = new Hono();
+    cnRoot.use('*', async (c, next) => {
+      c.set('ctx', new FakeAppContext({}, {}, {}, {}, null, {}));
+      c.get('ctx').davAccounts.byEmailAndPassword = async () => ({
+        account: { name: 'davcn', password: 'davpass', uri: 'cloudreve://my/中文 目录', owner_id: 1, options: new Uint8Array(8) },
+      });
+      await next();
+    });
+    cnRoot.route('/dav', davRoutes);
+    seedFolder('/中文 目录');
+    seedFile('/中文 目录/a.txt', 'nihao');
+    const p = await cnRoot.request('https://dav.test/dav/', {
+      method: 'PROPFIND',
+      headers: { Authorization: AUTH, Depth: '1' },
+    });
+    check('中文账号根 PROPFIND → 207', p.status === 207, `实际 ${p.status}`);
+    check('根 href 列出子项 a.txt', (await p.text()).includes('a.txt'));
+    const g = await cnRoot.request('https://dav.test/dav/a.txt', {
+      method: 'GET',
+      headers: { Authorization: AUTH },
+    });
+    check('中文账号根 GET 子文件 → 200', g.status === 200, `实际 ${g.status}`);
+    check('内容正确', (await g.text()) === 'nihao');
+  }
+
+  // -------------------------------------------------------------------------
   // 真实客户端的完整请求序列。逐个按它们的实际行为打一遍：任一步返回意料之外
   // 的状态码，客户端就会在山一步报「连接失败」。
   console.log('\n[9] 客户端完整序列');

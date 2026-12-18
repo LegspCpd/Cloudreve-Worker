@@ -312,8 +312,13 @@ export class OAuthService {
   ): Promise<{ scopes: string[]; refreshTTLSeconds: number | null } | null> {
     const app = await this.clientByGUID(clientGuid);
     if (!app || !app.is_enabled) return null;
-    const scopes = await this.grantScopes(userId, app.id);
-    if (scopes === null) return null;
+    const granted = await this.grantScopes(userId, app.id);
+    if (granted === null) return null;
+    // 存量 grant 可能带着客户端后来被剥掉的 scope（S28：自动注册客户端曾有
+    // Admin.*，grant 行是用户当时同意的快照）。刷新以「grant ∩ 客户端当前
+    // 登记集」为准，收窄即时生效；交集为空 → 空 scopes（token 无任何权限）。
+    const allowed = new Set(app.scopes);
+    const scopes = granted.filter((s) => allowed.has(s));
     const override = Number(app.props.refresh_token_ttl ?? 0);
     return {
       scopes,

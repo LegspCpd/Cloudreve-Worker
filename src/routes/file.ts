@@ -186,14 +186,19 @@ fileRoutes.get('/info', async (c) => {
     // capability。不传的话 buildFileResponse 会回落到属主视角
     // （`cloudreve://my/<path>` + my 的能力位），前端拿这个 path 导航会跳到
     // 「我的文件」（匿名访客进不去），表现就是分享链接「点开就失效」。
-    return ok(
-      c,
-      await service.buildFileResponse(file, {
-        extended,
-        folderSummary: wantSummary,
-        uri: rawUri ? URI.parse(rawUri) : undefined,
-      }),
-    );
+    const info = await service.buildFileResponse(file, {
+      extended,
+      folderSummary: wantSummary,
+      uri: rawUri ? URI.parse(rawUri) : undefined,
+    });
+    // metadata 必须回填（上游 service/explorer/response.go:428 的
+    // BuildFileResponse 对 info 路径也总是填）：列表路径自己批量填了，info
+    // 这里原来恒为 {}，前端详情页/视频封面（thumb:cover 等存在 metadata 里）
+    // 全部拿不到。含私密键（第二个参数 true），与列表行为一致。
+    for (const m of await ctx.metadata.listByFile(file.id, true)) {
+      info.metadata[m.name] = m.value;
+    }
+    return ok(c, info);
   } catch (e) {
     return fail(c, e);
   }
@@ -793,13 +798,15 @@ const serveContent = async (c: AppRequest) => {
     if (c.req.method === 'HEAD') {
       // HEAD 必须和同条件下的 GET 返回相同状态码：带 Range 时是 206，
       // 否则 Content-Range + 部分 Content-Length 配 200 是自相矛盾的响应。
-      return new Response(null, { status: content.contentRange ? 206 : 200, headers });
+      // 多区间 Range（multipart/byteranges）没有单一 Content-Range，也算 206。
+      const partial = Boolean(content.contentRange) || content.multipart === true;
+      return new Response(null, { status: partial ? 206 : 200, headers });
     }
     // 限速：代理 URL 的 :speed 段（铸造时编入属主组限速，字节/秒），0 = 不限
     const speed = Number(c.req.param('speed')) || 0;
     const body = speed > 0 ? throttleStream(content.body, speed) : content.body;
     return new Response(body, {
-      status: content.contentRange ? 206 : 200,
+      status: Boolean(content.contentRange) || content.multipart === true ? 206 : 200,
       headers,
     });
   } catch (e) {

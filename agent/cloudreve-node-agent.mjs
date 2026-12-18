@@ -29,6 +29,7 @@ import http from 'node:http';
 import { Readable, Transform } from 'node:stream';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
+import zlib from 'node:zlib';
 
 // ---------------------------------------------------------------------------
 // 配置
@@ -619,6 +620,10 @@ function startTask(type, stateRaw) {
         console.log(`[node-agent] 远程下载完成 ${st.url} → ${savePath}（${size} B）`);
       } else if (type === 'transcode') {
         await runTranscodeTask(JSON.parse(stateRaw), id);
+      } else if (type === 'slave_create_archive') {
+        await runCreateArchiveTask(JSON.parse(stateRaw), id);
+      } else if (type === 'slave_extract_archive') {
+        await runExtractArchiveTask(JSON.parse(stateRaw), id);
       } else {
         throw new Error(`unsupported task type: ${type}`);
       }
@@ -799,6 +804,326 @@ async function runTranscodeTask(st, taskId) {
       st.node_id,
     );
     console.log(`[node-agent] 转码任务 #${taskId} 完成：${savePath}（${outSize} B）`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 打包 / 解压任务（slave_create_archive / slave_extract_archive，审计 v5 #3）
+// ---------------------------------------------------------------------------
+
+const MAX_CREATE_TOTAL = 20 * 2 ** 30; // 打包来源总大小上限（节点有磁盘，远宽于边缘 200MB）
+const MAX_EXTRACT_ARCHIVE = 4 * 2 ** 30; // 压缩包本体上限
+const MAX_EXTRACT_TOTAL = 16 * 2 ** 30; // 解压展开总大小上限
+const MAX_ZIP_ENTRIES = 10000;
+
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+/**
+ * 把文件列表打成 zip（store / deflate，UTF-8 文件名）。
+ * entries: [{ name: 'zip 内路径', abs: '磁盘路径' }]，目录以 '/' 结尾跳过。
+ */
+async function buildZip(entries, outAbs, { deflate = true, onProgress } = {}) {
+  const parts = [];
+  const central = [];
+  let offset = 0;
+  for (const entry of entries) {
+    if (entry.name.endsWith('/')) continue;
+    const data = await fsp.readFile(entry.abs);
+    const nameBytes = Buffer.from(entry.name, 'utf8');
+    const crc = crc32(data);
+    let method = 0;
+    let payload = data;
+    if (deflate && data.length > 64) {
+      try {
+        payload = zlib.deflateRawSync(data, { level: 6 });
+        if (payload.length < data.length) method = 8;
+        else payload = data;
+      } catch {
+        payload = data;
+      }
+    }
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4); // version needed
+    local.writeUInt16LE(0x0800, 6); // UTF-8 名
+    local.writeUInt16LE(method, 8);
+    local.writeUInt16LE(0, 10); // time
+    local.writeUInt16LE(0x21, 12); // date（合法占位 1980-01-01）
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(payload.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(nameBytes.length, 26);
+    local.writeUInt16LE(0, 28);
+    parts.push(local, nameBytes, payload);
+    central.push({ nameBytes, crc, csize: payload.length, size: data.length, method, offset });
+    offset += 30 + nameBytes.length + payload.length;
+  }
+  const cdStart = offset;
+  for (const e of central) {
+    const cd = Buffer.alloc(46);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(0x0800, 8);
+    cd.writeUInt16LE(e.method, 10);
+    cd.writeUInt16LE(0, 12);
+    cd.writeUInt16LE(0x21, 14);
+    cd.writeUInt32LE(e.crc, 16);
+    cd.writeUInt32LE(e.csize, 20);
+    cd.writeUInt32LE(e.size, 24);
+    cd.writeUInt16LE(e.nameBytes.length, 28);
+    cd.writeUInt32LE(e.offset, 42);
+    parts.push(cd, e.nameBytes);
+    offset += 46 + e.nameBytes.length;
+  }
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(central.length, 8);
+  eocd.writeUInt16LE(central.length, 10);
+  eocd.writeUInt32LE(offset - cdStart, 12);
+  eocd.writeUInt32LE(cdStart, 16);
+  parts.push(eocd);
+  onProgress?.();
+  await fsp.writeFile(outAbs, Buffer.concat(parts));
+}
+
+/** 读 zip 中央目录（只支持传统 zip：无 ZIP64；加密条目在读取时解密）。 */
+function readZipCentral(buf) {
+  const eocdSig = 0x06054b50;
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= 0 && i >= buf.length - 22 - 65535; i--) {
+    if (buf.readUInt32LE(i) === eocdSig) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error('End of central directory not found (not a zip file?)');
+  const count = buf.readUInt16LE(eocd + 10);
+  const cdSize = buf.readUInt32LE(eocd + 12);
+  const cdOffset = buf.readUInt32LE(eocd + 16);
+  if (count === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    throw new Error('ZIP64 archives are not supported on this node yet');
+  }
+  if (cdOffset + cdSize > buf.length) throw new Error('Corrupt zip central directory');
+  const entries = [];
+  let off = cdOffset;
+  for (let i = 0; i < count; i++) {
+    if (off + 46 > buf.length || buf.readUInt32LE(off) !== 0x02014b50) {
+      throw new Error(`Corrupt zip central directory entry #${i}`);
+    }
+    const flags = buf.readUInt16LE(off + 8);
+    const method = buf.readUInt16LE(off + 10);
+    const crc = buf.readUInt32LE(off + 16);
+    const csize = buf.readUInt32LE(off + 20);
+    const size = buf.readUInt32LE(off + 24);
+    const nameLen = buf.readUInt16LE(off + 28);
+    const extraLen = buf.readUInt16LE(off + 30);
+    const commentLen = buf.readUInt16LE(off + 32);
+    const localOff = buf.readUInt32LE(off + 42);
+    const name = buf.subarray(off + 46, off + 46 + nameLen).toString('utf8');
+    entries.push({ name, flags, method, crc, csize, size, localOff });
+    off += 46 + nameLen + extraLen + commentLen;
+  }
+  return entries;
+}
+
+/** ZipCrypto 解密（与主站 src/lib/zipCrypto.ts 同算法，密钥流用明文推进）。 */
+function decryptZipCrypto(raw, password, checkByte) {
+  if (raw.length <= 12) throw new Error('ZipCrypto header truncated');
+  let key0 = 0x12345678, key1 = 0x23456789, key2 = 0x34567890;
+  const upd = (b) => {
+    key0 = (CRC_TABLE[(key0 ^ b) & 0xff] ^ (key0 >>> 8)) >>> 0;
+    key1 = (key1 + (key0 & 0xff)) >>> 0;
+    key1 = ((Math.imul(key1, 134775816) >>> 0) + 1) >>> 0;
+    key2 = (CRC_TABLE[(key2 ^ (key1 >>> 24)) & 0xff] ^ (key2 >>> 8)) >>> 0;
+  };
+  const stream = () => {
+    const temp = (key2 | 2) >>> 0;
+    return (Math.imul(temp, temp ^ 1) >>> 8) & 0xff;
+  };
+  for (const ch of Buffer.from(password, 'utf8')) upd(ch);
+  let verify = 0;
+  for (let i = 0; i < 12; i++) verify = (raw[i] ^ stream()) & 0xff, upd(verify);
+  if (verify !== checkByte) throw new Error('Wrong password for encrypted zip entry');
+  const out = Buffer.alloc(raw.length - 12);
+  for (let i = 0; i < out.length; i++) out[i] = (raw[12 + i] ^ stream()) & 0xff, upd(out[i]);
+  return out;
+}
+
+/** 解一个 zip 条目（store / deflate；加密条目给 password）。 */
+function readZipEntry(buf, entry, password) {
+  const lfh = buf.readUInt32LE(entry.localOff);
+  if (lfh !== 0x04034b50) throw new Error('Bad local file header');
+  const nameLen = buf.readUInt16LE(entry.localOff + 26);
+  const extraLen = buf.readUInt16LE(entry.localOff + 28);
+  const dataStart = entry.localOff + 30 + nameLen + extraLen;
+  let data = buf.subarray(dataStart, dataStart + entry.csize);
+  if (entry.flags & 0x1) {
+    if (!password) throw new Error(`Encrypted entry "${entry.name}" requires a password`);
+    const checkByte =
+      (entry.flags & 0x08) !== 0
+        ? // 数据描述符模式：用 DOS time 高字节（本地头里拿）
+          buf.readUInt16LE(entry.localOff + 10) >> 8 & 0xff
+        : (entry.crc >>> 24) & 0xff;
+    data = decryptZipCrypto(buf.subarray(dataStart, dataStart + entry.csize + 12), password, checkByte);
+  }
+  if (entry.method === 0) return data.length >= entry.size ? data.subarray(0, entry.size) : data;
+  if (entry.method === 8) {
+    const out = zlib.inflateRawSync(data, { maxOutputLength: entry.size });
+    if (out.length !== entry.size) throw new Error(`Inflated size mismatch for "${entry.name}"`);
+    return out;
+  }
+  throw new Error(`Unsupported zip method ${entry.method}`);
+}
+
+/** 与主站 safeEntryPath 同款：拒绝穿越/绝对路径，非法字符换 _。 */
+function safeEntryPath(name) {
+  if (name.includes('\0') || name.startsWith('/') || /^[a-zA-Z]:/.test(name)) return null;
+  const segs = [];
+  for (const raw of name.split(/[\\/]/)) {
+    if (raw === '' || raw === '.') continue;
+    if (raw === '..') return null;
+    segs.push(raw.replace(/[:*?"<>|]/g, '_'));
+  }
+  return segs.length ? segs : null;
+}
+
+/** 带大小上限的分段下载（安全 fetch + 超限中止）。 */
+async function downloadToFile(url, abs, maxBytes, onProgress) {
+  assertSafeRemoteUrl(url);
+  const res = await safeFetch(url);
+  if (!res.ok || !res.body) throw new Error(`failed to fetch ${url}: HTTP ${res.status}`);
+  let seen = 0;
+  const counter = new Transform({
+    transform(chunk, _enc, cb) {
+      seen += chunk.length;
+      onProgress?.(seen);
+      if (seen > maxBytes) {
+        cb(new Error(`download exceeded ${maxBytes} bytes`));
+        return;
+      }
+      cb(null, chunk);
+    },
+  });
+  await new Promise((resolve, reject) => {
+    const out = fs.createWriteStream(abs);
+    Readable.fromWeb(res.body).pipe(counter).pipe(out);
+    out.on('finish', resolve);
+    out.on('error', reject);
+  });
+  return seen;
+}
+
+/** 走 statelessUpload 通道把一个本地文件落库到 dst URI。 */
+async function uploadToMaster(st, dstUri, abs, size) {
+  const session = await masterRpc(st.master_site_url, 'PUT', 'statelessUpload/prepare', {
+    upload_request: { props: { uri: dstUri, size } },
+    user_id: st.user_id,
+  }, st.node_id);
+  const sessionId = session?.Props?.UploadSessionID ?? null;
+  const savePath = session?.Props?.SavePath;
+  if (!savePath || !sessionId) throw new Error('master did not return a usable upload session');
+  const target = resolveInRoot(savePath);
+  await fsp.mkdir(path.dirname(target), { recursive: true });
+  if (path.resolve(target) !== path.resolve(abs)) {
+    await fsp.copyFile(abs, target);
+    await fsp.rm(abs, { force: true });
+  }
+  await masterRpc(st.master_site_url, 'POST', 'statelessUpload/complete', {
+    upload_session: { Props: { UploadSessionID: sessionId } },
+    user_id: st.user_id,
+  }, st.node_id);
+}
+
+async function runCreateArchiveTask(st, taskId) {
+  const total = st.sources.reduce((a, s) => a + Number(s.size || 0), 0);
+  if (total > MAX_CREATE_TOTAL) {
+    throw new Error(`Sources total ${total} bytes exceeds the ${MAX_CREATE_TOTAL} byte node limit`);
+  }
+  const tmpFiles = [];
+  const zipAbs = tmpPathFor(`archive_out_${taskId}_${Date.now()}.zip`);
+  let done = 0;
+  try {
+    let idx = 0;
+    for (const src of st.sources) {
+      idx += 1;
+      const abs = tmpPathFor(`archive_src_${taskId}_${idx}`);
+      await downloadToFile(src.url, abs, MAX_CREATE_TOTAL, (n) => {
+        tasks.get(taskId).progress = { loaded: done + n, total };
+      });
+      tmpFiles.push({ name: src.name, abs });
+      done += Number(src.size || 0);
+      tasks.get(taskId).progress = { loaded: done, total };
+    }
+    await buildZip(tmpFiles, zipAbs);
+    const size = (await fsp.stat(zipAbs)).size;
+    tasks.get(taskId).progress = { loaded: total, total, phase: 'uploading' };
+    await uploadToMaster(st, st.dst, zipAbs, size);
+    console.log(`[node-agent] 打包任务 #${taskId} 完成：${tmpFiles.length} 项 → ${st.dst}（${size} B）`);
+  } finally {
+    for (const f of tmpFiles) await fsp.rm(f.abs, { force: true }).catch(() => {});
+    await fsp.rm(zipAbs, { force: true }).catch(() => {});
+  }
+}
+
+async function runExtractArchiveTask(st, taskId) {
+  if (!st.sources.length) throw new Error('extract task has no source');
+  const src = st.sources[0];
+  if (Number(src.size || 0) > MAX_EXTRACT_ARCHIVE) {
+    throw new Error(`Archive ${src.size} bytes exceeds the ${MAX_EXTRACT_ARCHIVE} byte node limit`);
+  }
+  const archiveAbs = tmpPathFor(`archive_in_${taskId}_${Date.now()}`);
+  try {
+    await downloadToFile(src.url, archiveAbs, MAX_EXTRACT_ARCHIVE, (n) => {
+      tasks.get(taskId).progress = { loaded: n, total: Number(src.size || 0), phase: 'download' };
+    });
+    const buf = await fsp.readFile(archiveAbs);
+    const entries = readZipCentral(buf);
+    if (entries.length > MAX_ZIP_ENTRIES) {
+      throw new Error(`Archive has ${entries.length} entries, exceeding the ${MAX_ZIP_ENTRIES} limit`);
+    }
+    const totalBytes = entries.reduce((a, e) => a + (e.size || 0), 0);
+    if (totalBytes > MAX_EXTRACT_TOTAL) {
+      throw new Error(`Archive expands to ${totalBytes} bytes, exceeding the ${MAX_EXTRACT_TOTAL} byte limit`);
+    }
+    let extracted = 0;
+    for (const entry of entries) {
+      if (entry.name.endsWith('/')) continue;
+      const segs = safeEntryPath(entry.name);
+      if (!segs) {
+        console.warn(`[node-agent] 跳过非法路径条目：${entry.name}`);
+        continue;
+      }
+      const data = readZipEntry(buf, entry, st.password);
+      // 目标 URI：dst 已带尾斜杠（主站归一化过）
+      const uri = `${st.dst}${segs.join('/')}`;
+      const tmpAbs = tmpPathFor(`archive_entry_${taskId}_${extracted}`);
+      await fsp.writeFile(tmpAbs, data);
+      try {
+        await uploadToMaster(st, uri, tmpAbs, data.length);
+      } finally {
+        await fsp.rm(tmpAbs, { force: true }).catch(() => {});
+      }
+      extracted += 1;
+      tasks.get(taskId).progress = { total: entries.length, loaded: extracted, phase: 'extract' };
+    }
+    console.log(`[node-agent] 解压任务 #${taskId} 完成：${extracted}/${entries.length} 项 → ${st.dst}`);
+  } finally {
+    await fsp.rm(archiveAbs, { force: true }).catch(() => {});
   }
 }
 
@@ -1116,6 +1441,7 @@ async function handle(req, res) {
     sendEnvelope(res, 0, '', {
       status: t.status,
       error: t.error ?? '',
+      ...(t.progress ? { progress: t.progress } : {}),
       private_state: t.state,
     });
     return;

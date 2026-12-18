@@ -60,7 +60,7 @@ import { openSevenZip } from '../lib/sevenzip';
 import { extractXz } from '../lib/xz';
 import { extractBzip2 } from '../lib/bzip2';
 import { joinUnder, URI, validateName } from './uri';
-import { dispatchRemoteDownload, dispatchTranscode, markDispatched } from './nodeTasks';
+import { dispatchRemoteDownload, dispatchTranscode, dispatchArchiveTask, markDispatched } from './nodeTasks';
 import { assertSafeRemoteUrl, safeFetch, UnsafeRemoteUrlError, type SsrfOptions } from '../lib/ssrf';
 
 /**
@@ -70,6 +70,27 @@ import { assertSafeRemoteUrl, safeFetch, UnsafeRemoteUrlError, type SsrfOptions 
  * （内存里最多同时存在一个分片），200MB 是 CPU 时间比内存先见底的量级。
  */
 export const MAX_WORKFLOW_BYTES = 200 * 1024 * 1024;
+
+/**
+ * 请求者的打包/解压组配额上限（审计 v5 #6：组设置「只存不用」接线）。
+ *
+ * 上游 `CompressSize` / `DecompressSize`（字节，0 = 不限）就是干这个的，
+ * 之前固定 200MB、组的配额表单是摆设。 Workers 边缘执行路径是硬上限，
+ * 组配额只能在它之下**收紧**：
+ *   - `compress_size` 管打包（zip 产出大小）；
+ *   - `decompress_size` 管解压（展开后的总字节数）；
+ *   - 0 / 未配置 → 维持 MAX_WORKFLOW_BYTES。
+ */
+export function workflowByteLimitFor(
+  groupSettings: { compress_size?: number; decompress_size?: number } | null | undefined,
+  kind: 'compress' | 'decompress',
+): number {
+  const configured = kind === 'compress' ? groupSettings?.compress_size : groupSettings?.decompress_size;
+  if (typeof configured === 'number' && configured > 0) {
+    return Math.min(configured, MAX_WORKFLOW_BYTES);
+  }
+  return MAX_WORKFLOW_BYTES;
+}
 
 /**
  * 解压任务的 ZIP 本体大小上限。解压需要把条目按段读入内存，
@@ -229,11 +250,35 @@ export class WorkflowService {
         zipSize += 30 + nameLen + (item.isDir ? 0 : item.file.size) + 16; // local + data + descriptor
         zipSize += 46 + nameLen; // central directory entry
       }
-      if (zipSize > MAX_WORKFLOW_BYTES) {
+      if (zipSize > workflowByteLimitFor(user.group?.settings, 'compress')) {
         throw new AppError(
           CodeFeatureNotEnabled,
-          `Archive would be ${zipSize} bytes, which exceeds the ${MAX_WORKFLOW_BYTES} byte limit of a single edge request`,
+          `Archive would be ${zipSize} bytes, which exceeds the size limit configured for your group`,
         );
+      }
+
+      // 打包下派（审计 v5 #3）：有 CreateArchive 能力位的节点时交给节点跑，
+      // 解掉 200MB 请求内闸门；没有节点则回落到下面的请求内同步执行。
+      const download = new DownloadService(this.ctx, this.fs);
+      const sources: Array<{ name: string; url: string; size: number }> = [];
+      for (const item of items) {
+        if (item.isDir) continue;
+        sources.push({
+          name: item.name,
+          url: await download.mintContentUrl(item.file),
+          size: Number(item.file.size),
+        });
+      }
+      const dispatched = await dispatchArchiveTask(this.ctx.env, {
+        taskId: task.id,
+        userId: user.id,
+        kind: 'create',
+        sources,
+        dst: args.dst,
+      });
+      if (dispatched) {
+        await markDispatched(this.ctx, task.id, dispatched);
+        return (await this.ctx.tasks.byId(task.id))!;
       }
 
       const entries: ZipEntry[] = items.map((item) => ({
@@ -565,12 +610,7 @@ export class WorkflowService {
     this.ctx.requireGroupPermission(GroupPermission.ArchiveTask, 'Archive task is not allowed for your group');
     if (!args.src?.length) throw Err.param('src is required');
     if (!args.dst) throw Err.param('dst is required');
-    if (args.password) {
-      throw new AppError(
-        CodeFeatureNotEnabled,
-        'Password-protected archives are not supported',
-      );
-    }
+    // ZipCrypto（传统加密 ZIP）现在支持密码（审计 v5 #7）；7z AES 仍不支持。
 
     const task = await this.ctx.tasks.create({
       type: 'extract_archive',
@@ -596,6 +636,31 @@ export class WorkflowService {
       if (!entity) throw new AppError(CodeFeatureNotEnabled, 'Entity is missing');
       const policy = await this.ctx.policies.byId(entity.storage_policy_entities);
       if (!policy) throw Err.policyNotAllowed();
+
+      // 解压下派（审计 v5 #3）：有 ExtractArchive 能力位的节点时交给节点跑，
+      // 解掉边缘请求内的压缩包大小闸门；没有节点则回落到请求内同步执行。
+      // ZIP/7z 的 zip 部分与 ZipCrypto 密码 agent 侧都支持；加密实体
+      // （站点侧加密）不能给节点直链 —— 那种回落到请求内执行。
+      if (!entity.enc_meta) {
+        const dispatched = await dispatchArchiveTask(this.ctx.env, {
+          taskId: task.id,
+          userId: user.id,
+          kind: 'extract',
+          sources: [
+            {
+              name: file.name,
+              url: await new DownloadService(this.ctx, this.fs).mintContentUrl(file),
+              size: Number(entity.size),
+            },
+          ],
+          dst: args.dst.endsWith('/') ? args.dst : `${args.dst}/`,
+          ...(args.password ? { password: args.password } : {}),
+        });
+        if (dispatched) {
+          await markDispatched(this.ctx, task.id, dispatched);
+          return (await this.ctx.tasks.byId(task.id))!;
+        }
+      }
 
       // 加密压缩包要先把整段密文解成明文才能随机读 central directory，
       // 内存峰值是「密文 + 明文」两份，所以上限比明文包低一档。
@@ -678,10 +743,10 @@ export class WorkflowService {
           );
         }
         const totalBytes = entries.reduce((n, e) => n + (e.isDir ? 0 : e.size), 0);
-        if (totalBytes > MAX_WORKFLOW_BYTES) {
+        if (totalBytes > workflowByteLimitFor(this.ctx.user?.group?.settings, 'decompress')) {
           throw new AppError(
             CodeFeatureNotEnabled,
-            `Archive expands to ${totalBytes} bytes, which exceeds the ${MAX_WORKFLOW_BYTES} byte limit`,
+            `Archive expands to ${totalBytes} bytes, which exceeds the size limit configured for your group`,
           );
         }
 
@@ -720,7 +785,7 @@ export class WorkflowService {
 
       if (fmt === 'zip') {
         const entries = await readCentralDirectory(read, entity.size, nameDecoder(args.encoding));
-        await extractEntries(entries, (e) => readEntry(read, e as ZipReadEntry));
+        await extractEntries(entries, (e) => readEntry(read, e as ZipReadEntry, { password: args.password }));
       } else if (fmt === '7z') {
         // 7z 的数据按 folder 组织：一个 folder 是一段压缩流，里面可能装多个
         // 文件。openSevenZip 内部缓存最近解压的那个 folder，按文件表顺序取
@@ -776,10 +841,10 @@ export class WorkflowService {
           );
         }
         const totalBytes = entries.reduce((n, e) => n + (e.isDir ? 0 : e.size), 0);
-        if (totalBytes > MAX_WORKFLOW_BYTES) {
+        if (totalBytes > workflowByteLimitFor(this.ctx.user?.group?.settings, 'decompress')) {
           throw new AppError(
             CodeFeatureNotEnabled,
-            `Archive expands to ${totalBytes} bytes, which exceeds the ${MAX_WORKFLOW_BYTES} byte limit`,
+            `Archive expands to ${totalBytes} bytes, which exceeds the size limit configured for your group`,
           );
         }
 

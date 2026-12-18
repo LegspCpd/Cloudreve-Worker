@@ -77,8 +77,7 @@ function parseVorbisComment(v: DataView, start: number, end: number): Record<str
 }
 
 /** 解析 PICTURE 块（大端）。type 3 = front cover，优先；其次是任意一张。 */
-function parsePicture(
-  v: DataView,
+function parsePicture(  v: DataView,
   start: number,
   end: number,
 ): { bytes: Uint8Array; ext: string } | null {
@@ -106,6 +105,16 @@ function parsePicture(
   const bytes = new Uint8Array(v.buffer, v.byteOffset + p, dataLen).slice();
   // pictureType 只用于排序，返回值统一带 bytes；调用方决定要不要这张。
   return { bytes, ext: pictureType === 3 ? ext : ext };
+}
+
+/**
+ * 独立的 FLAC PICTURE 块解析（Ogg 的 METADATA_BLOCK_PICTURE 是同一格式
+ * base64 编码后内嵌在 comment 里，ogg.ts 复用这里的逻辑）。
+ */
+export function parseFlacPicture(buf: Uint8Array): { bytes: Uint8Array; ext: string } | null {
+  if (buf.byteLength < 32) return null;
+  const v = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  return parsePicture(v, 0, buf.byteLength);
 }
 
 /**

@@ -54,6 +54,7 @@ import { AEAD_CHUNK_SIZE, aeadCipherLength, encryptAeadStream } from '../lib/enc
 import { extOf } from './savepath';
 import { isRelayEnabled, type UploadedPart, type UploadSession } from '../storage/types';
 import { publish } from './events';
+import { ensureAuditTables } from '../db/auditTables';
 import { kvFor } from '../lib/kvRouter';
 import { bumpAuthEpoch } from '../lib/edgeCacheAuth';
 
@@ -637,6 +638,9 @@ export class UploadService {
     index: number,
     part: UploadedPart | null,
   ): Promise<void> {
+    // R2：缺表部署的运行时兜底（幂等、按 isolate 记忆），保证并发分片进度
+    // 落库不会因跳过迁移而整体失败。
+    await ensureAuditTables(this.ctx.sql).catch(() => undefined);
     await this.ctx.sql`
       INSERT INTO upload_session_chunks (session_id, chunk_index, part)
       VALUES (${sessionId}, ${index}, ${part ? JSON.stringify(part) : null}::jsonb)

@@ -41,6 +41,7 @@ import { randomString } from '../lib/crypto';
 import { generateTotpSecret, validateTotp } from '../lib/totp';
 import { MailService } from './mail';
 import { kvFor } from '../lib/kvRouter';
+import { ensureAuditTables, isUndefinedTableError } from '../db/auditTables';
 
 /** 解析「指向本站」的绝对地址；同源才返回 URL，其余一律 null。 */function parseSameOriginUrl(value: string, siteUrl: string): URL | null {
   if (!siteUrl) return null;
@@ -600,6 +601,10 @@ export class UserService {
         .catch(() => null);
       let inserted: Array<{ jti: string }> = [];
       try {
+        // R2：跳过 0026 迁移的部署形态（SKIP_BOOTSTRAP / 手工建库 / 备库切换）
+        // 在这里 100% 报「表不存在」。建表幂等且按 isolate 记忆，成功后零开销；
+        // 真·DB 不可用仍走下面的 fail-closed。
+        await ensureAuditTables(this.ctx.sql);
         inserted = (await this.ctx.sql`
           INSERT INTO used_refresh_tokens (jti, expires_at)
           VALUES (${claims.jti}, ${new Date((nowSec + ttl) * 1000).toISOString()}::timestamptz)
@@ -607,8 +612,12 @@ export class UserService {
           RETURNING jti
         `) as Array<{ jti: string }>;
       } catch (e) {
-        // 判定不可用不能放行：刷新 token 重放等于把它变成长期有效凭证
-        throw new AppError(50005, 'Could not validate refresh token replay state', e);
+        // 判定不可用不能放行：刷新 token 重放等于把它变成长期有效凭证。
+        // 表缺失（兜底建表也失败）与 DB 不可用分开报，便于排查。
+        const detail = isUndefinedTableError(e)
+          ? 'replay table missing and runtime fallback failed'
+          : 'replay table unavailable';
+        throw new AppError(50005, `Could not validate refresh token replay state (${detail})`, e);
       }
       if (legacyReuse || inserted.length === 0) {
         await sessionKv.put(`${RevokeTokenPrefix}${claims.root_token_id}`, '1', {

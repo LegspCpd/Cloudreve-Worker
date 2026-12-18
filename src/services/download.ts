@@ -44,6 +44,8 @@ import {
 } from '../lib/errors';
 import { GroupPermission } from '../lib/boolset';
 import type { ObjectContent } from '../storage/types';
+import { mimeByExt } from '../lib/mime';
+import { uuidv4 } from '../lib/crypto';
 import { kvFor } from '../lib/kvRouter';
 import {
   EDGE_CACHE_TTL_S,
@@ -160,6 +162,86 @@ function rangeIsUnsupported(range: string): boolean {
   const m = /^bytes=(\d*)-(\d*)$/i.exec(range.trim());
   if (!m) return true; // 多区间、其它单位、乱码
   return !m[1] && !m[2]; // `bytes=-` 空区间
+}
+
+/** 多区间 Range 单请求封顶：超过按「不支持」整体忽略（回 200 全量）。 */
+const MAX_RANGES_PER_REQUEST = 16;
+
+/**
+ * 解析多区间 Range（`bytes=0-99,200-299`）。任一子区间语法非法 → null（整个
+ * 头按「不支持」处理）；全部合法才返回闭区间列表。越界（start ≥ total）的
+ * 子区间剔除 —— RFC 7233 §4.4：只有**全部**不可满足才 416，部分可满足时
+ * 只回可满足的。剔除后为空 → 返回空数组，调用方据此抛 416。
+ */
+export function parseRangeList(range: string, totalSize: number): Array<{ start: number; end: number }> | null {
+  const head = /^bytes=/i.exec(range.trim());
+  if (!head) return null;
+  const body = range.trim().slice(head[0].length);
+  if (body.includes('-') === false) return null;
+  const parts = body.split(',').map((p) => p.trim()).filter(Boolean);
+  if (parts.length === 0 || parts.length > MAX_RANGES_PER_REQUEST) return null;
+  const out: Array<{ start: number; end: number }> = [];
+  for (const part of parts) {
+    // 子区间语法校验先独立做：语法错 → 整个头不支持（null）；
+    // 语法对但不可满足（start ≥ total 等）→ 剔除该子区间。
+    const m = /^(\d*)-(\d*)$/.exec(part);
+    if (!m || (!m[1] && !m[2])) return null;
+    const win = parseRangeStartEnd(`bytes=${part}`, totalSize);
+    if (win) out.push(win);
+  }
+  return out;
+}
+
+/**
+ * 把 N 个「文本前导 + 流」片段拼成一个顺序流（multipart/byteranges 响应体）。
+ *
+ * ⚠️ 实现约束：每次 pull 必须入队至少一个块或关闭流 —— Node 的
+ * ReadableStream 对「async pull 只改内部状态、直接 return、不入队」不会
+ * 再次调度 pull（消费者 read() 永远挂起）。所以这里把「先记状态再返回」
+ * 的写法改成「同一轮 pull 里入队前导后继续读 body」。
+ */
+export function multipartStream(
+  parts: Array<{ header: string; body: ReadableStream<Uint8Array> }>,
+  finalText: string,
+): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  let partIndex = 0;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  let done = false;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (done) {
+        controller.close();
+        return;
+      }
+      if (!reader) {
+        // 新 part：先入队前导（保证本轮必有产出），再接着读 body。
+        const part = parts[partIndex];
+        controller.enqueue(encoder.encode(part.header));
+        reader = part.body.getReader();
+      }
+      const { value, done: bodyDone } = await reader.read();
+      if (!bodyDone && value) {
+        controller.enqueue(value);
+        return;
+      }
+      // 当前 part 读完：补 CRLF，推进；全部读完入队收尾并关闭。
+      reader.releaseLock();
+      reader = null;
+      controller.enqueue(encoder.encode('\r\n'));
+      partIndex++;
+      if (partIndex >= parts.length) {
+        controller.enqueue(encoder.encode(finalText));
+        done = true;
+      }
+    },
+    cancel() {
+      reader?.cancel().catch(() => undefined);
+      for (let i = partIndex; i < parts.length; i++) {
+        parts[i].body.cancel().catch(() => undefined);
+      }
+    },
+  });
 }
 
 export class DownloadService {
@@ -346,18 +428,45 @@ export class DownloadService {
   }
 
   /**
+   * 给从节点 agent 铸一个**签名直链**（打包/解压任务下派用，审计 v5 #3）。
+   * agent 直接 GET 这条 URL 拿文件内容，不经 Worker 中转。TTL 由调用方定
+   * （任务可能排队 + 下载大文件，默认 2 小时）。
+   */
+  async mintContentUrl(file: FileRow, ttlSeconds = 7200): Promise<string> {
+    if (!file.primary_entity) {
+      throw new AppError(CodeEntityNotExist, 'File has no content entity');
+    }
+    const expiresAt = Math.floor(Date.now() / 1000) + Math.max(60, Math.trunc(ttlSeconds));
+    return this.buildProxyUrl(file.primary_entity, file.name, expiresAt, true, 0);
+  }
+
+  /**
    * 文件属主的组下载限速（字节/秒，0 = 不限）。
    * 编进代理 URL 的 `:speed` 段，由内容分发端点执行 —— 代理地址是
    * 签名给匿名用的，执行时拿不到用户上下文，所以限速必须在铸造时带上。
+   *
+   * 策略级 `tps_limit`（字节/秒，0 = 不限）在这里取交集（审计 v5 #6）：
+   * 之前只存不用。二者都配时取较小值 —— 策略限速是对整个桶的保护上限，
+   * 不能被更大的组限速绕过。
    */
   private async speedLimitFor(file: FileRow): Promise<number> {
     const user = this.ctx.user;
-    if (user && user.id === file.owner_id) return user.group?.speed_limit ?? 0;
-    if (!file.owner_id) return 0;
-    const owner = await this.ctx.users.byId(file.owner_id);
-    if (!owner) return 0;
-    const group = await this.ctx.groups.byId(owner.group_users);
-    return group?.speed_limit ?? 0;
+    let speed = 0;
+    if (user && user.id === file.owner_id) speed = user.group?.speed_limit ?? 0;
+    else if (file.owner_id) {
+      const owner = await this.ctx.users.byId(file.owner_id);
+      speed = (await this.ctx.groups.byId(owner!.group_users))?.speed_limit ?? 0;
+    }
+    // 策略 tps_limit：主实体所在的存储策略。查不到时忽略（不收紧）。
+    if (file.primary_entity) {
+      const entity = await this.ctx.entities.byId(file.primary_entity).catch(() => null);
+      if (entity) {
+        const policy = await this.ctx.policies.byId(entity.storage_policy_entities).catch(() => null);
+        const tps = Number(policy?.settings?.tps_limit ?? 0);
+        if (tps > 0) speed = speed > 0 ? Math.min(speed, tps) : tps;
+      }
+    }
+    return speed;
   }
 
   /**
@@ -409,6 +518,20 @@ export class DownloadService {
       if (!meta) throw new AppError(CodeFileNotFound, 'Object not found in storage backend');
       // 空 body：调用方（serveContent）遇到 HEAD 本来就不回响应体。
       return { body: new Response(null).body as ReadableStream, size: meta.size };
+    }
+
+    // 多区间 Range（`bytes=0-99,200-299`，多线程下载器的分段探测）：RFC 7233
+    // §4.1 multipart/byteranges。每个子区间独立走一次单区间取流（加密实体
+    // 各自带解密窗口），拼成一个 multipart 流；总长精确可算，Content-Length
+    // 照常下发。全部子区间越界 → 416；语法错 / 超上限 → parseRangeList 返回
+    // null，落回下面 rangeIsUnsupported 的「忽略 → 200 全量」语义。
+    const plainSize = Number(entity.size ?? 0);
+    if (range && plainSize > 0) {
+      const ranges = parseRangeList(range, plainSize);
+      if (ranges && ranges.length > 1) {
+        return this.serveEntityMultipart(entity, name, ranges);
+      }
+      if (ranges && ranges.length === 0) throw new RangeNotSatisfiable(plainSize);
     }
 
     // 客户端加密实体：存储里是密文，这里还原成明文再返回（下载/预览无感）。
@@ -540,6 +663,43 @@ export class DownloadService {
   }
 
   /**
+   * 多区间 Range 响应（multipart/byteranges）。每个子区间递归走一次单区间
+   * `serveEntity`（加密实体复用同一套解密窗口逻辑，Driver Range 也各取各的），
+   * 代价是每区间多一次实体/策略读取 —— 区间数有 MAX_RANGES_PER_REQUEST 封顶，
+   * 可接受。Content-Length 是「全部前导 + 各段字节 + 收尾」的精确值。
+   */
+  private async serveEntityMultipart(
+    entity: EntityRow,
+    name: string,
+    ranges: Array<{ start: number; end: number }>,
+  ): Promise<ObjectContent> {
+    const total = Number(entity.size ?? 0);
+    const entityHash = this.ctx.codec.encodeEntityID(entity.id);
+    const fallbackType = mimeByExt(name) ?? 'application/octet-stream';
+    const boundary = `cmb${uuidv4().replace(/-/g, '')}`;
+    const parts: Array<{ header: string; body: ReadableStream<Uint8Array>; length: number }> = [];
+    for (const { start, end } of ranges) {
+      const single = await this.serveEntity(entityHash, name, `bytes=${start}-${end}`);
+      const header =
+        `--${boundary}\r\n` +
+        `Content-Type: ${single.contentType ?? fallbackType}\r\n` +
+        `Content-Range: bytes ${start}-${end}/${total}\r\n\r\n`;
+      // 前导只有 ASCII（boundary/字段名/数字），字符串长度即字节长度。
+      parts.push({ header, body: single.body as ReadableStream<Uint8Array>, length: end - start + 1 });
+    }
+    const finalText = `--${boundary}--\r\n`;
+    const totalLength =
+      parts.reduce((acc, p) => acc + p.header.length + p.length + 2, 0) + finalText.length;
+    return {
+      body: multipartStream(parts, finalText),
+      size: totalLength,
+      contentType: `multipart/byteranges; boundary=${boundary}`,
+      contentRange: null,
+      multipart: true,
+    };
+  }
+
+  /**
    * 缩略图地址。
    *
    * 优先用驱动自带的原生缩略图（OneDrive 等）；R2/S3 等无原生缩略图的驱动，
@@ -559,15 +719,38 @@ export class DownloadService {
       return { url: '', expires: null };
     }
 
+    // 用户主动禁用缩略图（前端「重置/禁用缩略图」写 `thumb:disabled` 元数据，
+    // 上游 thumbnail.go:97 同款语义）：禁用后一律回空 —— 前端据 metadata
+    // 直接走图标，`GET /file/thumb` 返回空 url 等于「该文件没有缩略图」。
+    // 顺带把 video-cover 的读取合并成一次，别查两遍。
+    const fileMeta = await this.ctx.metadata.listByFile(file.id, true).catch(() => []);
+    if (fileMeta.some((m) => m.name === 'thumb:disabled')) {
+      return { url: '', expires: null };
+    }
+
     const policy = await this.ctx.policies.byId(entity.storage_policy_entities);
     if (!policy) return { url: '', expires: null };
     const driver = this.ctx.driverFor(policy);
+    const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+
+    // 策略缩略图能力位（thumb_exts / thumb_support_all_exts / thumb_max_size）：
+    // 上游按这些位决定「这个文件有没有缩略图」（policy.go + thumbnail.go）。
+    // 后台表单一直能配，这里却不检查、直接铸 URL —— 现在补上。只在策略真的
+    // 声明了配置时启用，避免把「没配过」的存量部署一夜之间全变成无缩略图。
+    const thumbExts = policy.settings?.thumb_exts ?? [];
+    const supportAll = policy.settings?.thumb_support_all_exts === true;
+    const maxSizeLimit = policy.settings?.thumb_max_size ?? 0;
+    if (supportAll || thumbExts.length > 0 || maxSizeLimit > 0) {
+      const inExtList = supportAll || thumbExts.includes(ext);
+      const withinSize =
+        maxSizeLimit <= 0 || Number(entity.size ?? 0) <= Number(maxSizeLimit);
+      if (!inExtList || !withinSize) return { url: '', expires: null };
+    }
 
     // 驱动自带的原生缩略图（OneDrive 等）优先
     const native = await driver.thumb(entity.source, 'large').catch(() => null);
     if (native) return { url: native, expires: null };
 
-    const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
     const clampDim = (n: number): number =>
       Number.isFinite(n) ? Math.max(1, Math.min(2048, Math.trunc(n))) : 512;
     const w = clampDim(this.ctx.settings.getInt('thumb_width', 512));
@@ -598,7 +781,7 @@ export class DownloadService {
     // 取过封面就直接用，没取过就退回到默认图标（不影响列表渲染）。
     const isVideo = ['mp4', 'm4v', 'mov', '3gp', '3g2'].includes(ext);
     if (isVideo && this.ctx.settings.getBool('thumb_video_cover_enabled', true)) {
-      const meta = await this.ctx.metadata.listByFile(file.id, false).catch(() => []);
+      const meta = fileMeta;
       if (meta.some((m) => m.name === 'thumb:cover')) {
         const entityHash = this.ctx.codec.encodeEntityID(entity.id);
         const path = `/api/v4/file/videocover/${entityHash}/${encodeURIComponent(file.name)}`;

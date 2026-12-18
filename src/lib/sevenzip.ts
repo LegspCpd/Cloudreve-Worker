@@ -18,6 +18,7 @@
  */
 
 import { ZipError, type ArchiveEntry, type RangeReader } from './zipread';
+import { applyFilterDecode, isFilterId } from './bra';
 
 // ---------------------------------------------------------------------------
 // 7z 常量（7zFormat.txt）
@@ -925,6 +926,72 @@ function decodeWithCoder(
   throw new ZipError(`Unsupported 7z codec ${coder.id}`);
 }
 
+/** BCJ/Delta 滤镜（单输入单输出）。id 是十六进制字符串（'03'..'09'）。 */
+function decodeFilterCoder(coder: Coder, input: Uint8Array): Uint8Array {
+  const idNum = Number.parseInt(coder.id, 16);
+  if (!isFilterId(idNum)) throw new ZipError(`Unsupported 7z filter ${coder.id}`);
+  return applyFilterDecode(idNum, input.slice(), coder.props);
+}
+
+/** 每个 coder 的全局输入/输出流起始下标（按声明顺序累加）。 */
+function coderStreamBases(f: Folder): { inBase: number[]; outBase: number[] } {
+  const inBase: number[] = [];
+  const outBase: number[] = [];
+  let ti = 0;
+  let to = 0;
+  for (const c of f.coders) {
+    inBase.push(ti);
+    outBase.push(to);
+    ti += c.numIn;
+    to += c.numOut;
+  }
+  return { inBase, outBase };
+}
+
+/**
+ * 解码一个 folder（支持滤镜链，审计 v5 #7）。
+ *
+ * 7z 的 bindPair 语义是**解码方向**的连线：某个 coder 的输出流喂给另一个
+ * coder 的输入流。folder 最终输出 = 没被任何输入绑定的输出流；packed 流
+ * 喂给输入没被绑定的那个 coder。解码沿 bindPair 从 packed 端走向输出端 ——
+ * 对「BCJ + LZMA」链，实际顺序是 LZMA 先解、BCJ 后解（与压缩时相反）。
+ */
+function decodeFolderStream(folder: Folder, packed: Uint8Array, maxBytes: number): Uint8Array {
+  const { inBase, outBase } = coderStreamBases(folder);
+  const boundIn = new Set(folder.bindPairs.map((p) => p.inIndex));
+  const boundOut = new Set(folder.bindPairs.map((p) => p.outIndex));
+
+  let cur = folder.coders.findIndex((c, i) => c.numIn === 1 && !boundIn.has(inBase[i]!));
+  const mainIdx = folder.coders.findIndex((c, i) => c.numOut === 1 && !boundOut.has(outBase[i]!));
+  if (cur < 0 || mainIdx < 0) {
+    throw new ZipError(
+      'This 7z archive uses a coder graph (BCJ2 / multi-input), which the edge runtime cannot decode',
+    );
+  }
+
+  let data = packed;
+  for (let steps = 0; steps < folder.coders.length; steps += 1) {
+    const coder = folder.coders[cur]!;
+    const outGlobal = outBase[cur]!;
+    const isMain = cur === mainIdx;
+    // 中间流的大小：主输出用 folderMainSize，滤镜输出与输入等长
+    const outSize = isMain
+      ? folder.unpackSizes[outGlobal] ?? folderMainSize(folder)
+      : data.length;
+    data = isFilterId(Number.parseInt(coder.id, 16))
+      ? decodeFilterCoder(coder, data)
+      : decodeWithCoder(coder, data, outSize, maxBytes);
+    if (isMain) return data;
+    const pair = folder.bindPairs.find((p) => p.outIndex === outGlobal);
+    if (!pair) throw new ZipError('Corrupt 7z folder (broken filter chain)');
+    cur = folder.coders.findIndex(
+      (c, i) => inBase[i]! <= pair.inIndex && pair.inIndex < inBase[i]! + c.numIn,
+    );
+    if (cur < 0) throw new ZipError('Corrupt 7z folder (dangling filter chain)');
+  }
+  throw new ZipError('Corrupt 7z folder (filter chain loop)');
+}
+
 /**
  * 给 xz 容器用的 LZMA2 入口（`src/lib/xz.ts`）。
  *
@@ -1087,8 +1154,9 @@ export async function readSevenZipDirectory(
  * 这里只缓存**最近一个** folder 的解压结果：按文件表顺序提取时同一 folder 的
  * 条目通常连续，缓存一个就够，多了纯属吃内存。
  *
- * 支持 Copy / LZMA / LZMA2；带 BCJ / Delta / PPMd 滤镜链的归档会抛明确错误
- * （那种链在压缩可执行文件时才出现，普通归档极少见）。
+ * 支持 Copy / LZMA / LZMA2，以及 Delta / BCJ（x86 / PPC / ARM / ARMT / SPARC）
+ * 滤镜链（审计 v5 #7）；BCJ2（多输入流）、PPMd（完整压缩算法）、AES 加密
+ * folder 仍不支持，遇到时抛明确错误。
  */
 export async function openSevenZip(
   read: RangeReader,
@@ -1124,9 +1192,9 @@ export async function openSevenZip(
     if (!streams) throw new ZipError('Corrupt 7z archive (no streams)');
     const folder = streams.folders[folderIdx];
     if (!folder) throw new ZipError('Corrupt 7z archive (folder index)');
-    if (folder.coders.length !== 1 || folder.packedStreams.length !== 1) {
+    if (folder.packedStreams.length !== 1) {
       throw new ZipError(
-        'This 7z archive uses a filter chain (BCJ / Delta / PPMd), which the edge runtime cannot decode',
+        'This 7z archive uses a coder graph (BCJ2 / multi-input), which the edge runtime cannot decode',
       );
     }
     const outSize = folderMainSize(folder);
@@ -1148,7 +1216,7 @@ export async function openSevenZip(
     if (base + packSize > fileSize) throw new ZipError('Corrupt 7z archive (pack offset)');
 
     const packed = await read(base, base + packSize - 1);
-    const decoded = decodeWithCoder(folder.coders[0]!, packed, outSize, maxBytes);
+    const decoded = decodeFolderStream(folder, packed, maxBytes);
     cachedFolder = folderIdx;
     cachedData = decoded;
     return decoded;

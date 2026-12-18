@@ -1,17 +1,18 @@
 /**
  * Cloudflare R2 驱动。
  *
- * 走 Worker 的 R2 绑定，**不需要** S3 的 AK/SK。上传采用中转模式：
+ * 走 Worker 的 R2 绑定，**不需要** S3 的 AK/SK。上传默认中转模式：
  * 客户端把分片打到 `/api/v4/file/upload/:sessionId/:index`，Worker 用绑定的
  * multipart API 写入 R2。这样避免了在 KV 里存二进制，也不需要把 R2 的
  * 长期密钥下发到客户端。
  *
  * 已知取舍（见 README「已知差异」）：
- *   - 没有实现直传到 R2 的预签名 URL。中转模式下单次请求体上限取决于
- *     Workers 套餐（免费 100MB / 付费 500MB），因此**超大文件需要配置
- *     R2_PUBLIC_BASE 之外的直传方案**，或改用 OneDrive 策略。
+ *   - 预签名直传（审计 v5 #6）：配置 R2_S3_ACCESS_KEY/R2_S3_SECRET_KEY +
+ *     R2_S3_API_BASE（或策略 server/bucket_name）后，上传凭据改发 upload_urls
+ *     直传 R2 的 S3 API，解掉 Workers 请求体上限；未配置则维持中转。
  *   - 未配置 R2_PUBLIC_BASE 时，下载经 Worker 代理（`proxyRequired = true`）。
  */
+import { S3CompatibleDriver } from './s3';
 import type { Env } from '../env';
 import type { StoragePolicyRow } from '../db/types';
 import {
@@ -92,10 +93,60 @@ export class R2Driver implements StorageDriver {
     };
   }
 
+  /**
+   * 预签名直传的委托（审计 v5 #6）。
+   *
+   * R2 的 Workers 绑定**没有** `createPresignedUrl`（社区已证实是讹传），
+   * SigV4 预签名必须有 R2 API token 的 AK/SK。所以这里的做法是：当
+   * 「AK/SK + S3 端点 + 桶名」齐全时，直接构造一个 S3CompatibleDriver
+   * （复用它的 SigV4 presign / multipart 全套）下发 upload_urls + completeURL；
+   * 缺任何一项 → null，调用方退回 Worker 中转（现状行为，不破坏存量部署）。
+   *
+   * 凭据来源（优先级从高到低）：
+   *   - 环境变量 `R2_S3_ACCESS_KEY` / `R2_S3_SECRET_KEY`（R2 API token）；
+   *   - 策略里直接填 access_key/secret_key（那样根本不会路由到本驱动）。
+   * 端点来源：策略 `server` / `settings.server_side_endpoint` →
+   * `R2_S3_API_BASE`（形如 `https://<accountid>.r2.cloudflarestorage.com`）。
+   * 桶名：策略 `bucket_name`（wrangler.toml 绑定里的同一个桶）。
+   */
+  private presignDelegate(): S3CompatibleDriver | null {
+    const accessKey = String(this.env.R2_S3_ACCESS_KEY ?? this.policy.access_key ?? '').trim();
+    const secretKey = String(this.env.R2_S3_SECRET_KEY ?? this.policy.secret_key ?? '').trim();
+    const endpoint = String(
+      this.settings.server_side_endpoint || this.policy.server || this.env.R2_S3_API_BASE || '',
+    ).trim();
+    const bucket = String(this.policy.bucket_name ?? '').trim();
+    if (!accessKey || !secretKey || !endpoint || !bucket) return null;
+    let u: URL;
+    try {
+      u = new URL(endpoint.includes('://') ? endpoint : `https://${endpoint}`);
+    } catch {
+      return null;
+    }
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+    return new S3CompatibleDriver({
+      ...this.policy,
+      server: u.toString().replace(/\/+$/, ''),
+      bucket_name: bucket,
+      access_key: accessKey,
+      secret_key: secretKey,
+    });
+  }
+
   async token(session: UploadSession, file: UploadRequest): Promise<UploadCredential> {
     const expires = Math.floor(session.expireAt / 1000);
 
-    // 小文件单次写入，不必开 multipart。
+    // 直传模式（审计 v5 #6）：委托 S3CompatibleDriver 走标准 S3 直传流程
+    // （一律 multipart → upload_urls 逐片 PUT → completeURL 合并 →
+    // /callback/s3/:session/:key 转正）。解掉 Workers 中转的请求体上限
+    // （免费 100MB / 付费 200-500MB）。会话的 uploadId 与绑定共用同一个桶，
+    // cancelToken / meta 走绑定照样生效。
+    const delegate = this.presignDelegate();
+    if (delegate) {
+      return delegate.token(session, file);
+    }
+
+    // 中转模式（无凭据配置时的现状）：小文件单次写入，不必开 multipart。
     if (file.size <= this.chunkSize) {
       return {
         session_id: session.id,

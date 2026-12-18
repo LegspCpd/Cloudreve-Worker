@@ -133,6 +133,56 @@ export async function dispatchTranscode(
 }
 
 /**
+ * 打包 / 解压任务下派（审计 v5 #3/#4）。
+ *
+ * 任务类型名对齐上游官方从机协议（`service/node/task.go`）：
+ * `slave_create_archive` / `slave_extract_archive`。state 里带上**签名直链**
+ * （agent 直接 GET 源文件 / 压缩包，不经 Worker 中转），产物经
+ * `/api/v4/slave/statelessUpload/*` 落库 —— 与远程下载同一套回流通道。
+ *
+ * 兼容性说明：官方 Cloudreve 从机的 `slave_*_archive` 实现要求主站提供上游
+ * 完整的 `SlaveTaskProps`（节点按属主身份回源遍历）；这里下发的是 edge 版
+ * 简化 state（签名直链清单），因此**目前只有自带 agent 能跑**，官方从机
+ * 会报 type 不认识。能力位（CreateArchive / ExtractArchive）与上游一致。
+ */
+export async function dispatchArchiveTask(
+  env: Env,
+  args: {
+    taskId: number;
+    userId: number;
+    kind: 'create' | 'extract';
+    /** 打包：全部条目（按 zip 内路径命名）；解压：只有一个压缩包本体 */
+    sources: Array<{ name: string; url: string; size: number }>;
+    /** 产物落点 URI（打包）/ 解压目标目录 URI（须带尾斜杠） */
+    dst: string;
+    password?: string;
+  },
+): Promise<DispatchResult | null> {
+  const node = await pickNode(
+    env,
+    args.kind === 'create' ? NodeCapability.CreateArchive : NodeCapability.ExtractArchive,
+  );
+  if (!node) return null;
+
+  const meta = await siteMeta(env);
+  const state = JSON.stringify({
+    node_id: node.id,
+    user_id: args.userId,
+    kind: args.kind,
+    sources: args.sources,
+    dst: args.dst,
+    ...(args.password ? { password: args.password } : {}),
+    master_site_url: meta.siteUrl,
+    master_site_id: meta.siteId,
+    master_site_version: meta.version,
+  });
+
+  const type = args.kind === 'create' ? 'slave_create_archive' : 'slave_extract_archive';
+  const nodeTaskId = await createNodeTask(node, meta, { type, state });
+  return { nodeTaskId, nodeId: node.id };
+}
+
+/**
  * 同步已分派任务的状态（cron 调用）。
  *
  * 从节点回报的进度（`private_state` / `progress`）原样并进任务的

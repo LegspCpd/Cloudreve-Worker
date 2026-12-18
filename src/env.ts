@@ -171,6 +171,15 @@ export interface Env {
    */
   R2?: R2Bucket;
   /**
+   * R2 账户级 S3 API 端点（如 `https://<accountid>.r2.cloudflarestorage.com`）。
+   * 配置后 R2 绑定策略可生成预签名直传 URL（解掉 Workers 请求体 100/200MB 上限）；
+   * 不配则维持 Worker 中转模式。也可以直接在策略的 `server` 设置里填。
+   */
+  R2_S3_API_BASE?: string;
+  /** R2 API token 的访问密钥：与 R2_S3_API_BASE 一起启用绑定策略的预签名直传。 */
+  R2_S3_ACCESS_KEY?: string;
+  R2_S3_SECRET_KEY?: string;
+  /**
    * 备份快照专用 R2 桶（**可选**，S16）。
    *
    * 快照里有 users 密码摘要、storage_policies 的密钥、settings 的 SMTP/支付

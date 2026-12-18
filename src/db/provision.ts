@@ -234,6 +234,27 @@ async function patchStripAutoAdminScopes(db: DbHandle): Promise<void> {
       WHERE id = ${Number(row.id)}
     `;
   }
+  // 存量 grant 行同样要剥（R1）：grant.scopes 是用户当初同意的快照，刷新
+  // 时它才决定新 token 的权限。客户端行剥了、grant 行没剥的话，管理员账号
+  // 刷新一次仍会拿到带 Admin.* 的 token。只动自动注册客户端名下的 grant，
+  // 手动创建的客户端不受影响；activeRefreshGrant 另有交集收窄兜底。
+  const stripped = (await sql`
+    UPDATE oauth_grants g
+       SET scopes = (
+             SELECT coalesce(jsonb_agg(s), '[]'::jsonb)
+               FROM jsonb_array_elements_text(g.scopes) s
+              WHERE s NOT IN ('Admin.Read', 'Admin.Write')
+           ),
+           updated_at = now()
+      FROM oauth_clients c
+     WHERE g.client_id = c.id
+       AND c.deleted_at IS NULL
+       AND c.props->>'auto_provisioned' = 'true'
+       AND g.deleted_at IS NULL
+       AND g.scopes ?| array['Admin.Read', 'Admin.Write']
+    RETURNING g.id
+  `) as Array<{ id: number }>;
+  if (stripped.length > 0) console.log(`[provision] stripped admin scopes from ${stripped.length} oauth_grants`);
 }
 
 /**

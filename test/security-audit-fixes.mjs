@@ -39,7 +39,7 @@ check('H1 grant 无效 / scopes 空时 fail-closed',
   userSvc.includes('if (scopes.length === 0) throw new AppError(40020'));
 check('H1 activeRefreshGrant 只认未撤销的 grant',
   oauthSvc.includes('if (!app || !app.is_enabled) return null;') &&
-  oauthSvc.includes('if (scopes === null) return null;'));
+  oauthSvc.includes('if (granted === null) return null;'));
 check('H1 新 token 一定带 scopes claim（checkScope 对 undefined 全量放行）',
   userSvc.includes('scopes = grant.scopes.length ? grant.scopes : (claims.scopes ?? [])'));
 

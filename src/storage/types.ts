@@ -115,6 +115,11 @@ export interface ObjectContent {
   contentType?: string;
   /** 服务端返回的 Content-Range（若请求带 Range） */
   contentRange?: string | null;
+  /**
+   * 多区间 Range（`bytes=0-9,50-59`）：响应体是 multipart/byteranges，
+   * 没有单一 Content-Range 头，但状态码按 206 处理（HTTP 层据此判定）。
+   */
+  multipart?: boolean;
 }
 
 export interface DriverCapabilities {

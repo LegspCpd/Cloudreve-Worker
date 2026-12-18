@@ -15,9 +15,9 @@ const TAIL_BYTES = 2 * 1024 * 1024;
 /** 单次提取的硬上限：文件大小超过它直接跳过，避免大视频反复拉取。 */
 const MAX_PROBE_SIZE = 512 * 1024 * 1024;
 
-const EXIF_EXTS = new Set(['jpg', 'jpeg']);
-const MUSIC_EXTS = new Set(['mp3', 'm4a', 'aac', 'alac']);
-const PROBE_EXTS = new Set(['mp4', 'm4v', 'mov', '3gp', '3g2']);
+const EXIF_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp', 'heic', 'heif', 'avif', 'hif']);
+const MUSIC_EXTS = new Set(['mp3', 'm4a', 'aac', 'alac', 'flac', 'ogg', 'oga', 'opus']);
+const PROBE_EXTS = new Set(['mp4', 'm4v', 'mov', '3gp', '3g2', 'mkv', 'webm', 'avi']);
 
 function extOf(name: string): string {
   return name.split('.').pop()?.toLowerCase() ?? '';
@@ -83,15 +83,27 @@ export async function probeAndStore(
   if (!entity || entity.enc_meta) return 0; // 密文解析不了
   const policy = await ctx.policies.byId(entity.storage_policy_entities);
   if (!policy) return 0;
+
+  // 策略级 `media_meta_exts`（审计 v5 #6 接线，上游 `Policy.MediaMetaExts`）：
+  // 之前只存不用。策略配了白名单时，不在名单里的扩展名直接跳过（省回源）；
+  // 没配 / 空列表 = 按全局开关与内置扩展集处理。
+  const exts = policy.settings?.media_meta_exts;
+  if (Array.isArray(exts) && exts.length > 0 && !exts.includes(ext)) {
+    return 0;
+  }
+
   const driver = ctx.driverFor(policy);
 
   const head = await readBytes(
     (await driver.get(entity.source, `bytes=0-${HEAD_BYTES - 1}`).catch(() => null))?.body ?? null,
   );
   if (!head || head.byteLength === 0) return 0;
-  // 只有 ID3v1 / 非 faststart MP4 才需要尾部；图片、faststart 视频省下一次回源。
+  // 只有 ID3v1 / 非 faststart MP4 / Ogg 尾页 / 非 header-start 的 MKV 才需要
+  // 尾部；图片、faststart 视频省下一次回源。
   let tail: Uint8Array | null = null;
-  const needTail = (wantsMusic && ext === 'mp3') || (wantsProbe && PROBE_EXTS.has(ext));
+  const needTail =
+    (wantsMusic && (ext === 'mp3' || ext === 'ogg' || ext === 'oga' || ext === 'opus')) ||
+    (wantsProbe && (PROBE_EXTS.has(ext) && ext !== 'avi'));
   if (needTail && file.size > HEAD_BYTES) {
     tail = await readBytes(
       (

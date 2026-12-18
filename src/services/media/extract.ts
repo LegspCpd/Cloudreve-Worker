@@ -11,6 +11,9 @@ import { parseMp4, mp4Metadata } from './mp4';
 import { parseId3 } from './id3';
 import { parseExif } from './exif';
 import { parseFlac } from './flac';
+import { parseImageMeta } from './imageMeta';
+import { parseOgg } from './ogg';
+import { parseMatroska, matroskaMetadata } from './matroska';
 
 export interface ExtractInput {
   name: string;
@@ -34,6 +37,12 @@ const M4A_EXT = new Set(['m4a', 'mp4', 'aac', 'alac']);
 const MP3_EXT = new Set(['mp3']);
 const FLAC_EXT = new Set(['flac']);
 const EXIF_EXT = new Set(['jpg', 'jpeg']);
+// 新增覆盖（审计 v5 #9）：图片尺寸/EXIF 扩展、Ogg 音频、MKV/WebM/AVI 视频
+const IMAGE_EXT = new Set(['png', 'webp', 'heic', 'heif', 'avif', 'hif']);
+const OGG_EXT = new Set(['ogg', 'oga', 'opus', 'ogv']);
+const MKV_EXT = new Set(['mkv', 'webm']);
+/** AVI（RIFF）：只有 avih 头的宽高/帧数，单独处理 */
+const AVI_EXT = new Set(['avi']);
 
 function extOf(name: string): string {
   return name.split('.').pop()?.toLowerCase() ?? '';
@@ -95,5 +104,73 @@ export function extractMediaMeta(input: ExtractInput): ExtractOutput | null {
     if (parsed) Object.assign(metadata, parsed.tags);
   }
 
+  // PNG / WebP / HEIF / AVIF：尺寸 + 容器内 EXIF（exif 开关，与 jpg 同路）
+  if (input.enabled.exif && IMAGE_EXT.has(ext)) {
+    const parsed = parseImageMeta(ext, input.head);
+    if (parsed) Object.assign(metadata, parsed);
+  }
+
+  // Ogg（vorbis / opus / flac-in-ogg）：流参数 + 注释头 + 尾页时长（music 开关）
+  if (input.enabled.music && OGG_EXT.has(ext)) {
+    const parsed = parseOgg(input.head, input.tail, input.totalSize);
+    if (parsed) {
+      Object.assign(metadata, parsed.metadata, parsed.tags);
+      if (parsed.cover) cover = parsed.cover;
+    }
+  }
+
+  // MKV / WebM：EBML Info/Tracks（ffprobe 开关）
+  if (input.enabled.ffprobe && MKV_EXT.has(ext)) {
+    const parsed = parseMatroska(concat(input.head, input.tail), input.totalSize);
+    if (parsed) Object.assign(metadata, matroskaMetadata(parsed, input.totalSize));
+  }
+
+  // AVI：RIFF 'avih' 主头（宽高 + 微秒/帧）；帧数不可靠时只给尺寸
+  if (input.enabled.ffprobe && AVI_EXT.has(ext)) {
+    const parsed = parseAvi(input.head);
+    if (parsed) Object.assign(metadata, parsed);
+  }
+
   return Object.keys(metadata).length || cover ? { metadata, cover } : null;
+}
+
+/** RIFF AVI：avih 主头（dwMicroSecPerFrame / dwWidth / dwHeight / dwTotalFrames）。 */
+function parseAvi(head: Uint8Array): Record<string, string> | null {
+  const v = new DataView(head.buffer, head.byteOffset, head.byteLength);
+  if (head.byteLength < 64) return null;
+  if (v.getUint32(0) !== 0x52494646 || v.getUint32(8) !== 0x41564920) return null; // RIFF/AVI
+  // 在 LIST hdrl 里找 avih
+  let p = 12;
+  while (p + 8 <= head.byteLength) {
+    const id = v.getUint32(p);
+    const size = v.getUint32(p + 4);
+    if (p + 8 + size > head.byteLength) break;
+    if (id === 0x4c495354 && v.getUint32(p + 8) === 0x6864726c) {
+      // 'LIST'/'hdrl'
+      const q = p + 12;
+      if (q + 8 <= head.byteLength && v.getUint32(q) === 0x61766968) {
+        const out: Record<string, string> = {
+          'stream:format': 'avi',
+          'stream:formatLong': 'Audio Video Interleave',
+        };
+        const usecPerFrame = v.getUint32(q + 4 + 0, true);
+        const width = v.getUint32(q + 4 + 32, true);
+        const height = v.getUint32(q + 4 + 36, true);
+        const totalFrames = v.getUint32(q + 4 + 24, true);
+        if (width > 0) out['stream:stream_0_video_width'] = String(width);
+        if (height > 0) out['stream:stream_0_video_height'] = String(height);
+        if (usecPerFrame > 0 && totalFrames > 0) {
+          const seconds = (usecPerFrame * totalFrames) / 1e6;
+          if (seconds > 0 && seconds < 86400 * 7) {
+            out['stream:duration'] = seconds.toFixed(6);
+            out['stream:bitrate'] = String(Math.round((head.byteLength * 8) / seconds));
+          }
+        }
+        return out;
+      }
+    }
+    p += 8 + size + (size % 2);
+    if (id === 0x4d4f5649) break; // 'movi' 数据块开始，元数据不会再出现
+  }
+  return null;
 }

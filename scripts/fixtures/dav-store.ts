@@ -118,6 +118,22 @@ function removeTree(path: string): void {
   }
 }
 
+/**
+ * R3：真实 `fs.resolve` 走已解码的 `uri.elements` 逐级 walk；fixture 此前按
+ * `uri.path`（**百分号编码后**的）做键，而 Map 的键是解码路径 —— 账号根含
+ * 中文/空格时永远 404，`windows-dav-contract` / `test-dav-protocol` 因此
+ * 测不到 P0-2 的核心场景。统一改用 elements；纯 `{path}` 桩走解码兜底。
+ */
+export function keyOf(uri: { path?: string; elements?: string[] }): string {
+  if (Array.isArray(uri.elements)) return `/${uri.elements.join('/')}`;
+  const raw = uri.path ?? '/';
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 export class FileSystemService {
   constructor(public readonly ctx: unknown) {}
 
@@ -125,66 +141,71 @@ export class FileSystemService {
     return file.file_children === null && file.name === '';
   }
 
-  async resolve(uri: { path: string }): Promise<FakeNode | null> {
-    return byPath(uri.path);
+  async resolve(uri: { path?: string; elements?: string[] }): Promise<FakeNode | null> {
+    return byPath(keyOf(uri));
   }
 
-  async mustResolve(uri: { path: string }): Promise<FakeNode> {
-    const hit = byPath(uri.path);
+  async mustResolve(uri: { path?: string; elements?: string[] }): Promise<FakeNode> {
+    const hit = byPath(keyOf(uri));
     if (!hit) throw new AppError(CodeFileNotFound, 'File not found');
     return hit;
   }
 
-  async list(uri: { path: string }): Promise<{ files: FakeNode[] }> {
-    return { files: childrenOf(uri.path).map(([, n]) => n) };
+  async list(uri: { path?: string; elements?: string[] }): Promise<{ files: FakeNode[] }> {
+    return { files: childrenOf(keyOf(uri)).map(([, n]) => n) };
   }
 
   async create(
-    uri: { path: string },
+    uri: { path?: string; elements?: string[] },
     kind: 'file' | 'folder',
     opts: { errOnConflict?: boolean } = {},
   ): Promise<FakeNode> {
-    if (byPath(uri.path)) {
+    const path = keyOf(uri);
+    if (byPath(path)) {
       if (opts.errOnConflict) throw new AppError(CodeObjectExist, 'Object existed');
-      return byPath(uri.path)!;
+      return byPath(path)!;
     }
-    const parent = byPath(parentOf(uri.path));
+    const parent = byPath(parentOf(path));
     if (!parent || parent.type !== FileType.Folder) {
       throw new AppError(CodeParentNotExist, 'Parent folder not found');
     }
-    return insert(uri.path, kind);
+    return insert(path, kind);
   }
 
-  async delete(uris: Array<{ path: string }>): Promise<void> {
+  async delete(uris: Array<{ path?: string; elements?: string[] }>): Promise<void> {
     for (const uri of uris) {
-      if (!byPath(uri.path)) throw new AppError(CodeFileNotFound, 'File not found');
-      removeTree(uri.path);
+      const path = keyOf(uri);
+      if (!byPath(path)) throw new AppError(CodeFileNotFound, 'File not found');
+      removeTree(path);
     }
   }
 
-  async rename(uri: { path: string }, newName: string): Promise<void> {
-    const node = byPath(uri.path);
+  async rename(uri: { path?: string; elements?: string[] }, newName: string): Promise<void> {
+    const path = keyOf(uri);
+    const node = byPath(path);
     if (!node) throw new AppError(CodeFileNotFound, 'File not found');
-    const dst = joinPath(parentOf(uri.path), newName);
-    if (dst !== uri.path && byPath(dst)) throw new AppError(CodeObjectExist, 'Object existed');
-    removeTree(uri.path);
+    const dst = joinPath(parentOf(path), newName);
+    if (dst !== path && byPath(dst)) throw new AppError(CodeObjectExist, 'Object existed');
+    removeTree(path);
     insert(dst, node.type === FileType.Folder ? 'folder' : 'file', node.size, node.content);
     nodes.get(dst)!.updated_at = node.updated_at;
   }
 
   async moveOrCopy(
-    uris: Array<{ path: string }>,
-    targetParent: { path: string },
+    uris: Array<{ path?: string; elements?: string[] }>,
+    targetParent: { path?: string; elements?: string[] },
     copy: boolean,
     destName?: string,
   ): Promise<void> {
+    const parentPath = keyOf(targetParent);
     for (const uri of uris) {
-      const node = byPath(uri.path);
+      const path = keyOf(uri);
+      const node = byPath(path);
       if (!node) throw new AppError(CodeFileNotFound, 'File not found');
-      const dst = joinPath(targetParent.path, destName ?? node.name);
+      const dst = joinPath(parentPath, destName ?? node.name);
       if (byPath(dst)) throw new AppError(CodeObjectExist, 'Object existed');
       insert(dst, node.type === FileType.Folder ? 'folder' : 'file', node.size, node.content);
-      if (!copy) removeTree(uri.path);
+      if (!copy) removeTree(path);
     }
   }
 }
@@ -196,7 +217,7 @@ export class UploadService {
   ) {}
 
   async overwriteContent(
-    uri: { path: string },
+    uri: { path?: string; elements?: string[] },
     body: ReadableStream,
     length: number,
     _contentType: string,
@@ -205,11 +226,12 @@ export class UploadService {
     if (bytes.length !== length) {
       throw new AppError(CodeFileNotFound, `stream length ${bytes.length} != declared ${length}`);
     }
-    let node = byPath(uri.path);
+    const path = keyOf(uri);
+    let node = byPath(path);
     if (!node) {
-      const parent = byPath(parentOf(uri.path));
+      const parent = byPath(parentOf(path));
       if (!parent) throw new AppError(CodeParentNotExist, 'Parent folder not found');
-      node = insert(uri.path, 'file');
+      node = insert(path, 'file');
     }
     node.content = bytes;
     node.size = bytes.length;
