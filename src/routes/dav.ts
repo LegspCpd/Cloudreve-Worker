@@ -44,6 +44,7 @@ import { sha256Hex } from '../lib/crypto';
 import { RATE_LIMITS, clientIp, clientIpTrusted, hitRateLimit } from '../lib/rateLimit';
 import {
   CodeFileNotFound,
+  CodeConflict,
   CodeInsufficientCapacity,
   CodeLockConflict,
   CodeNoPermissionErr,
@@ -51,6 +52,7 @@ import {
   CodeOwnerOnly,
   CodeParentNotExist,
   CodePolicyNotAllowed,
+  CodeRootProtected,
 } from '../lib/errors';
 import { DAV_PREFIX, davChildHref, davHref, davRelPath, resolveDavTarget, safeDecode } from '../lib/davPath';
 import { readBytesLimited } from '../lib/bodyLimit';
@@ -139,8 +141,12 @@ const SUPPORTED_LOCK_XML =
   '<D:lockentry><D:lockscope><D:shared/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry>' +
   '</D:supportedlock>';
 
-/** 只读账号禁用的位号（DavAccountReadOnly）。 */
+/** 账号选项位号（与上游 `types.DavAccountOption` iota 顺序一致，见 devices.ts）。 */
 const DAV_OPT_READONLY = 0;
+/** 已弃用：本实现的 DAV 本来就全程由 Worker 代理（不会 302 到存储直链）。 */
+const DAV_OPT_PROXY = 1;
+/** 阻止通过 DAV 上传系统文件（`.` 开头的文件，如 `._foo` / `.DS_Store`）。 */
+const DAV_OPT_DISABLE_SYS_FILES = 2;
 
 // ---------------------------------------------------------------------------
 // 鉴权
@@ -165,12 +171,16 @@ const DAV_CHALLENGE = 'Basic realm="cloudreve", charset="UTF-8"';
  */
 const READ_METHODS = new Set(['GET', 'HEAD', 'POST', 'OPTIONS', 'PROPFIND']);
 
-/** 已注册实现的方法集合（其余方法在鉴权前直接 405）。 */
+/**
+ * 已注册实现的方法集合（其余方法在鉴权前直接 405）。
+ *
+ * 不列 POST：路由没有 POST handler，列进来会穿透到 SPA 兜底返回 200 HTML
+ * （第五节 #4）。REPORT/SEARCH/POST 一律走下面的 405 + Allow。
+ */
 const KNOWN_METHODS = new Set([
   'OPTIONS',
   'GET',
   'HEAD',
-  'POST',
   'PUT',
   'MKCOL',
   'DELETE',
@@ -407,6 +417,12 @@ const DAV_DEFAULT_PROPS = [
   'creationdate',
   'supportedlock',
   'lockdiscovery',
+  // MS 扩展（进程/属性）：`allprop` 客户端也应拿到（第五节 #6）。RFC 允许
+  // allprop 返回额外属性，显式点名时同样可查。
+  'win32fileattributes',
+  'win32creationtime',
+  'win32lastaccesstime',
+  'win32lastmodifiedtime',
 ] as const;
 
 /** 小写名 → 规范大小写（`propname` 请求要原样回元素名，XML 是大小写敏感的）。 */
@@ -462,10 +478,15 @@ function davPropFragments(args: {
   contentType?: string;
   /** 已序列化的 <D:lockdiscovery>（RFC 4918 §15.8），没有活动锁时给空元素。 */
   lockDiscovery?: string;
+  /** 主实体 id（哈希形式）：内容版本标识，进 ETag 防止同尺寸同秒覆盖不换 ETag。 */
+  etagSeed?: string;
 }): Record<string, string> {
   // getetag：Windows 的 WebClient(MRxDAV) 依赖它做资源身份/缓存判定，缺失会导致
   // 文件打不开、列表显示陈旧内容，甚至挂载后无法进入目录。
-  const etag = `"${args.size}-${Math.floor(args.modifiedAt.getTime() / 1000)}"`;
+  // 原写法只用 size + mtime 秒级，同尺寸同秒内覆盖会得到同一个 ETag（第五节 #7）；
+  // 加上主实体版本号后每次覆盖写都变。
+  const baseEtag = `${args.size}-${Math.floor(args.modifiedAt.getTime() / 1000)}`;
+  const etag = `"${baseEtag}${args.etagSeed ? `-${args.etagSeed}` : ''}"`;
   const modified = httpDate(args.modifiedAt);
   let attributes = args.isCollection ? WIN32_ATTR_DIRECTORY : WIN32_ATTR_ARCHIVE;
   if (args.displayName.startsWith('.')) attributes |= WIN32_ATTR_HIDDEN;
@@ -512,6 +533,7 @@ function davResponseXml(args: {
   modifiedAt: Date;
   contentType?: string;
   lockDiscovery?: string;
+  etagSeed?: string;
   query: DavPropQuery;
 }): string {
   const frags = davPropFragments(args);
@@ -753,6 +775,7 @@ davRoutes.on('PROPFIND', '*', async (c) => {
       isCollection: isDir,
       size: Number(file.size ?? 0),
       modifiedAt: file.updated_at ?? new Date(),
+      ...(file.primary_entity ? { etagSeed: String(file.primary_entity) } : {}),
       lockDiscovery: lockDiscoveryFor(decodedPath(uri)),
       query,
     }),
@@ -784,6 +807,7 @@ davRoutes.on('PROPFIND', '*', async (c) => {
           isCollection: childIsDir,
           size: Number(item.size ?? 0),
           modifiedAt: new Date(item.updated_at ?? Date.now()),
+          ...(item.primary_entity ? { etagSeed: String(item.primary_entity) } : {}),
           lockDiscovery: lockDiscoveryFor(decodedPath(childUri)),
           query,
         }),
@@ -830,6 +854,7 @@ davRoutes.on('PROPFIND', '*', async (c) => {
               isCollection: itemIsDir,
               size: Number(item.size ?? 0),
               modifiedAt: new Date(item.updated_at ?? Date.now()),
+              ...(item.primary_entity ? { etagSeed: String(item.primary_entity) } : {}),
               lockDiscovery: lockDiscoveryFor(joinDecoded(dir.decoded, item.name)),
               query,
             }),
@@ -957,6 +982,14 @@ davRoutes.on('PUT', '*', async (c) => {
   const uri = targetUri(c);
   if (!uri) return c.body(null, 404);
   if (!uri.elements.length) return c.body(null, 405); // 不能写根目录
+  // 账号开了「阻止上传系统文件」时拒绝 `.` 开头的名称（如 `._foo` / `.DS_Store`，
+  // 对应上游 pkg/webdav handlePut 的 DavAccountDisableSysFiles 检查）。
+  if (
+    new BooleanSet(davAccountOf(c).options).enabled(DAV_OPT_DISABLE_SYS_FILES) &&
+    uri.name.startsWith('.')
+  ) {
+    return c.body(null, 405);
+  }
 
   const fs = new FileSystemService(ctx);
   const upload = new UploadService(ctx, fs);
@@ -1018,6 +1051,12 @@ davRoutes.on('MKCOL', '*', async (c) => {
   const uri = targetUri(c);
   if (!uri) return c.body(null, 404);
   if (!uri.elements.length) return c.body(null, 405);
+  if (
+    new BooleanSet(davAccountOf(c).options).enabled(DAV_OPT_DISABLE_SYS_FILES) &&
+    uri.name.startsWith('.')
+  ) {
+    return c.body(null, 405);
+  }
 
   const fs = new FileSystemService(ctx);
   const blocked = await lockedWriteResponse(c, [uri]);
@@ -1046,9 +1085,16 @@ davRoutes.on('DELETE', '*', async (c) => {
     await fs.delete([uri], { skipSoftDelete: true });
     return c.body(null, 204);
   } catch (e) {
-    // 只读分享：fs.delete 抛 CodeNoPermissionErr，回 403 而不是 404
-    if ((e as { code?: number }).code === CodeNoPermissionErr) return c.body(null, 403);
-    return c.body(null, 404);
+    // 只映射确定的错误码（P2-9）：原来除权限外的**所有**错误都回 404，
+    // 配额不足（507）、冲突（409）被掩盖成「不存在」，客户端不会重试。
+    const code = (e as { code?: number }).code;
+    if (code === CodeNoPermissionErr) return c.body(null, 403);
+    if (code === CodeInsufficientCapacity) return c.body(null, 507);
+    if (code === CodeObjectExist || code === CodeConflict) return c.body(null, 409);
+    if (code === CodeRootProtected) return c.body(null, 403);
+    if (code === CodeFileNotFound) return c.body(null, 404);
+    console.error('webdav delete failed', e instanceof Error ? e.name : typeof e);
+    return c.body(null, 500);
   }
 });
 
@@ -1108,6 +1154,9 @@ davRoutes.on(['COPY', 'MOVE'], '*', async (c) => {
     // 目标是否已存在：决定成功时的状态码（已存在 → 204 No Content，新建 → 201
     // Created），与上游 performCopyMove 一致。
     const dstExists = dst !== null;
+    // RFC 4918 §9.8.4：Overwrite: F 且目标已存在（文件**或目录**）必须 412。
+    // 原来只拦了「目标是文件」，目标是目录时被当成「放进该目录」继续执行（P2-10）。
+    if (dstExists && !overwrite) return c.body(null, 412);
 
     // 目标语义（RFC 4918 + 上游 handleCopyMove）：
     //   dst 是目录  → 目标落在 dst/<src.name>

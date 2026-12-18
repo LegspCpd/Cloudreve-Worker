@@ -158,8 +158,9 @@ const AUTO_SCOPES = [
   'DavAccount.Write',
   'Finance.Read',
   'Finance.Write',
-  'Admin.Read',
-  'Admin.Write',
+  // 不含 Admin.Read/Write：匿名的「未知 UUID 自动建客户端」不该带管理端 scope
+  // （S24 之后 Admin.Read 也已脱敏密钥设置，但自动注册的任意客户端本就不该
+  // 持有管理接口的访问权——S28）。
 ];
 
 /**

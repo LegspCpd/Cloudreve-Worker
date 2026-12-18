@@ -56,6 +56,10 @@ export interface UploadSession {
    * `session.uid === 当前用户` 校验对它不成立，改成认会话 ID + 回调密钥。
    */
   viaShare?: boolean;
+  /** 分享上传会话发起的分享 URI（含访客当时带的密码）；S15 每个分片都重验分享状态。 */
+  shareUri?: string;
+  /** 分享上传会话的访客用户 id：分片/取消只能由发起者操作。 */
+  visitorId?: number;
   /**
    * 由哪个从节点发起（`/slave/statelessUpload/prepare` 写入）。
    *

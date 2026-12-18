@@ -1975,6 +1975,10 @@ adminContentRoutes.get('/system/prodCheck', async (c) => {
   push('backup_encryption_key', backupKey !== '', 'warn',
     '备份快照加密密钥已配置，每日快照正常加密落 R2。',
     'BACKUP_ENCRYPTION_KEY 未配置：每日数据库快照被禁用（拒绝明文落 R2）。配置后备份自动恢复。');
+  const backupPublicExposed = Boolean(ctx.env.R2_PUBLIC_BASE?.trim()) && !ctx.env.BACKUP_R2;
+  push('backup_destination', !backupPublicExposed, 'warn',
+    '备份快照写入私有存储桶（未暴露公开直读）。',
+    'R2_PUBLIC_BASE 已配置（主 R2 桶可被公开直读）且未绑定独立 BACKUP_R2：快照会写进同一个桶，按日期猜路径即可下载密文快照；每日备份已暂停，请绑定独立 BACKUP_R2。');
 
   // 存储策略与管理员存在性。
   try {

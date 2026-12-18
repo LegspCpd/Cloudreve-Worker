@@ -154,7 +154,9 @@ html_handling = "none"
 # ⚠️ `/dav` 必须单独列一条**精确路径**：只写 `/dav/*` 的话裸 `/dav`（不带尾斜杠）
 # 匹配不上，会落到静态资源处理器 —— 而它只支持 GET/HEAD，OPTIONS/PROPFIND 一律
 # 405。MT管理器 / Alist / OpenList / 官方桌面端都会先探不带斜杠的地址，于是
-# 「连接失败」。列了精确路径后由 Worker 自己处理（内部再 301 到 /dav/）。
+# 「连接失败」。列了精确路径后由 Worker 自己处理 —— 注意**不做** 301 到 /dav/：
+# 多数客户端会把 301 后的非 GET 方法降级成 GET（PROPFIND 被打成 GET 首页），
+# 代码直接把 /dav 与 /dav/ 都当根目录处理（见 src/routes/dav.ts 鉴权中间件）。
 # `/` 与 `/index.html` 也交给 Worker：静态层会把 HTML 缓存成 HIT，部署后
 # 浏览器仍拿到旧 index.html（引用已下线的 chunk）。Worker 接管后统一给
 # HTML 返回短缓存 + 强 ETag（见 src/index.ts 的 HTML_CACHE_CONTROL）。

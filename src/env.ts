@@ -171,6 +171,15 @@ export interface Env {
    */
   R2?: R2Bucket;
   /**
+   * 备份快照专用 R2 桶（**可选**，S16）。
+   *
+   * 快照里有 users 密码摘要、storage_policies 的密钥、settings 的 SMTP/支付
+   * 密钥。R2 绑定了 `R2_PUBLIC_BASE`（公开直读域名）时，写进同一个 R2 的
+   * `backups/` 对象按日期猜路径就能下载。配了这个独立绑定后快照只写独立桶；
+   * 没配且主 R2 是公开桶时每日备份直接跳过（fail closed）并在后台诊断里告警。
+   */
+  BACKUP_R2?: R2Bucket;
+  /**
    * 官方前端的静态资源绑定。仅当 wrangler.toml 里配置了 `[assets]` 时存在，
    * 此时静态文件与 SPA 回落由平台的资源层直接处理，Worker 只在兜底路径上用它。
    */

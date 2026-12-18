@@ -814,6 +814,7 @@ export function sendUploadChunk(
   index: number,
   cancel?: CancelToken,
   onProgress?: (progressEvent: AxiosProgressEvent) => void,
+  callbackSecret?: string,
 ): ThunkResponse<UploadCredential> {
   return async (dispatch, _getState) => {
     const streaming = chunk instanceof EncryptedBlob;
@@ -829,6 +830,7 @@ export function sendUploadChunk(
           headers: {
             "Content-Type": "application/octet-stream",
             ...(streaming && { "X-Expected-Entity-Length": chunk.size?.toString() ?? "0" }),
+            ...(callbackSecret && { "X-Upload-Callback-Secret": callbackSecret }),
           },
         },
         {

@@ -20,6 +20,7 @@ import type { Context, MiddlewareHandler } from 'hono';
 import type { Env } from '../env';
 import { edgeCacheMatch, edgeCachePutAwait, withHeaders } from '../lib/edgeCache';
 import { getShareEpoch } from '../lib/edgeCacheAuth';
+import { sha256Hex } from '../lib/crypto';
 
 type Bindings = { Bindings: Env };
 
@@ -75,11 +76,15 @@ const FOOTER_PATH = '/api/v4/site/footer';
  * 不同来源各存一份，避免 A 来源的 ACAO 被 B 来源命中（桌面客户端、
  * 第三方页面都是跨源的）。
  */
-function cacheKeyOf(c: Context<Bindings>, shareEpoch: string): string {
+async function cacheKeyOf(c: Context<Bindings>, shareEpoch: string): Promise<string> {
   const origin = c.req.header('Origin');
-  // 带上 query：分享目录列表靠 uri/page/order 区分，不带就串号了
+  // 带上 query：分享目录列表靠 uri/page/order 区分，不带就串号了。
+  // 但分享密码就明文在 uri 的 userinfo 里（`cloudreve://<id>:<pwd>@share/...`），
+  // 直接进缓存键等于把密码明文存进 Cache API 的 key（第五节 #3）—— 对 query
+  // 取 SHA-256 再进键：区分能力不变，键里不再有明文密码。
   const query = new URL(c.req.url).search;
-  return `${c.req.path}${query}${origin ? `|o=${origin}` : ''}${shareEpoch !== '0' ? `|s=${shareEpoch}` : ''}`;
+  const queryKey = query ? await sha256Hex(query) : '';
+  return `${c.req.path}?${queryKey}${origin ? `|o=${origin}` : ''}${shareEpoch !== '0' ? `|s=${shareEpoch}` : ''}`;
 }
 
 /**
@@ -97,7 +102,7 @@ export function cachePublicAnon(): MiddlewareHandler<Bindings> {
   return async (c, next) => {
     if (!isCacheable(c)) return next();
     const origin = new URL(c.req.url).origin;
-    const hit = await edgeCacheMatch(origin, cacheKeyOf(c, await shareEpochFor(c)));
+    const hit = await edgeCacheMatch(origin, await cacheKeyOf(c, await shareEpochFor(c)));
     if (hit) {
       const correlationId = c.req.header('X-Correlation-ID') ?? crypto.randomUUID();
       // 只读头，必须复制后才改
@@ -138,7 +143,7 @@ export function cachePublicAnonStore(): MiddlewareHandler<Bindings> {
     // 结果写进响应头，线上可以直接看出「存了没有、失败在哪一步」。
     const result = await edgeCachePutAwait(
       origin,
-      cacheKeyOf(c, await shareEpochFor(c)),
+      await cacheKeyOf(c, await shareEpochFor(c)),
       out.clone(),
       ttlOf(c),
     );

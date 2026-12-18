@@ -253,4 +253,10 @@ export const RATE_LIMITS = {
    * 重试叠加下 20 偏紧，放宽到 60。
    */
   socialCallbackByIp: { bucket: 'social:cb:ip', limit: 60, windowSec: 60 },
+  /**
+   * 匿名 OAuth 应用信息查询（GET /session/oauth/app/:app_id）：120 次 / 分钟。
+   * 该端点对未知的 UUID 形态 client_id 会自动插入 oauth_clients 行（S28），
+   * 无限速时是无认证可放大的写库入口。
+   */
+  oauthAppByIp: { bucket: 'oauth:app:ip', limit: 120, windowSec: 60 },
 } as const;

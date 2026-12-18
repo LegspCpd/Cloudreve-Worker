@@ -57,9 +57,9 @@ function keyOf(secretKey: string): Promise<CryptoKey> {
   return p;
 }
 
-/** 加密。密钥缺失（站点还没播种）时退化为明文 —— 功能优先，与上游一致。 */
+/** 加密。密钥缺失（站点还没播种）时拒绝落库 —— 不再静默退化为明文（第五节 #1）。 */
 export async function sealDavPassword(secretKey: string, plain: string): Promise<string> {
-  if (!secretKey) return plain;
+  if (!secretKey) throw new Error('Site secret_key is required to seal DAV account passwords');
   try {
     const key = await keyOf(secretKey);
     const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
@@ -72,8 +72,10 @@ export async function sealDavPassword(secretKey: string, plain: string): Promise
     packed.set(iv, 0);
     packed.set(new Uint8Array(ct), iv.length);
     return PREFIX + toB64(packed);
-  } catch {
-    return plain;
+  } catch (e) {
+    throw new Error(
+      'Failed to encrypt DAV account password: ' + (e instanceof Error ? e.message : String(e)),
+    );
   }
 }
 

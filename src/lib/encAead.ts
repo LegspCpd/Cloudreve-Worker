@@ -160,6 +160,14 @@ export function decryptAeadStream(
   key: CryptoKey,
   meta: EncryptMetadata,
   window?: AeadReadWindow,
+  /**
+   * 整文件解密时已知的明文总长度（S17）。
+   *
+   * 帧格式本身没有「最后一帧」标记：密文恰好在帧边界被截断时，读完最后一帧
+   * 就是 EOF，与正常结尾无法区分。传入期望长度后，EOF 时校验实际解出的明文
+   * 字节数必须相等，少一段立即抛 IntegrityError，不能当完整文件返回。
+   */
+  expectedSize?: number,
 ): ReadableStream<Uint8Array> {
   const iv = base64ToBytes(meta.iv) as Uint8Array<ArrayBuffer>;
   const fileId = meta.file_id ?? '';
@@ -187,10 +195,17 @@ export function decryptAeadStream(
         while (buf.byteLength < HEADER_LEN) {
           const { done, value } = await reader.read();
           if (done) {
-            // 整文件读取：正常 EOF；带 take 的窗口：帧头都没凑齐 = 截断
+            // 整文件读取：正常 EOF（但帧边界截断与正常结尾同形，下面按
+            // expectedSize 校验）；带 take 的窗口：帧头都没凑齐 = 截断
             if (buf.byteLength > 0) throw new IntegrityError('Truncated encrypted frame header');
-            if (want === Infinity) controller.close();
-            else throw new IntegrityError('Encrypted stream ended before the requested range');
+            if (want === Infinity) {
+              if (expectedSize !== undefined && emitted !== expectedSize) {
+                throw new IntegrityError(
+                  `Encrypted stream ended early: expected ${expectedSize} bytes, got ${emitted}`,
+                );
+              }
+              controller.close();
+            } else throw new IntegrityError('Encrypted stream ended before the requested range');
             return;
           }
           buf = join(buf, value instanceof Uint8Array ? value : new Uint8Array(value));

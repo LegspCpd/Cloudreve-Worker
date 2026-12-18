@@ -228,15 +228,21 @@ export class DownloadService {
         // 预占失败说明这次是超额的，按「已用完」拒绝，不发内容。
         if (uri.fsType === FileSystemType.Share && uri.id) {
           const shareId = this.ctx.codec.decodeShareID(uri.id);
-          if (shareId !== null && shouldCountShareDownload(shareId, String(entity.id))) {
-            const reserved = await this.ctx.shares.reserveShareDownload(shareId);
-            if (!reserved) {
-              throw new AppError(
-                CodeRateLimited,
-                'Download limit for this share has been reached',
-              );
+          if (shareId !== null) {
+            // 属主访问自己的分享不扣限次（S6；与密码/购买闸门对属主的豁免一致，
+            // 预览也计入原来会把属主自己分享的 remain_downloads 耗光）。
+            const share = await this.ctx.shares.byId(shareId);
+            const isShareOwner = !!share && this.ctx.user?.id === share.user_shares;
+            if (!isShareOwner && shouldCountShareDownload(shareId, String(entity.id))) {
+              const reserved = await this.ctx.shares.reserveShareDownload(shareId);
+              if (!reserved) {
+                throw new AppError(
+                  CodeRateLimited,
+                  'Download limit for this share has been reached',
+                );
+              }
+              reservedShares.push(shareId);
             }
-            reservedShares.push(shareId);
           }
         }
 
@@ -439,7 +445,7 @@ export class DownloadService {
         return {
           ...content,
           body: fileKey.kind === 'aead'
-            ? decryptAeadStream(content.body as ReadableStream<Uint8Array>, fileKey.key, fileKey.meta)
+            ? decryptAeadStream(content.body as ReadableStream<Uint8Array>, fileKey.key, fileKey.meta, undefined, totalSize)
             : decryptStream(content.body as ReadableStream<Uint8Array>, fileKey.key, fileKey.iv),
           size: totalSize,
         };
@@ -459,7 +465,7 @@ export class DownloadService {
           return {
             ...content,
             body: fileKey.kind === 'aead'
-              ? decryptAeadStream(content.body as ReadableStream<Uint8Array>, fileKey.key, fileKey.meta)
+              ? decryptAeadStream(content.body as ReadableStream<Uint8Array>, fileKey.key, fileKey.meta, undefined, totalSize)
               : decryptStream(content.body as ReadableStream<Uint8Array>, fileKey.key, fileKey.iv),
             size: totalSize,
           };
@@ -562,8 +568,10 @@ export class DownloadService {
     if (native) return { url: native, expires: null };
 
     const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
-    const w = this.ctx.settings.getInt('thumb_width', 512);
-    const h = this.ctx.settings.getInt('thumb_height', 512);
+    const clampDim = (n: number): number =>
+      Number.isFinite(n) ? Math.max(1, Math.min(2048, Math.trunc(n))) : 512;
+    const w = clampDim(this.ctx.settings.getInt('thumb_width', 512));
+    const h = clampDim(this.ctx.settings.getInt('thumb_height', 512));
     const base = this.ctx.settings.siteUrl.replace(/\/+$/, '');
     const expires = Math.floor(Date.now() / 1000) + 3600;
 
@@ -620,7 +628,9 @@ export class DownloadService {
     if (!src) return { url: '', expires: null };
 
     // 缩略图 URL 原来漏传 expires，sign() 默认 0 = 永久可重放。
-    const sign = await this.ctx.signer.sign(src, expires);
+    // S18：签名必须覆盖 src + w + h —— 原来只签 src，而缓存键含 w/h，
+    // 一张签名图可派生任意多缓存条目（每条都要回源 + resize）。
+    const sign = await this.ctx.signer.sign(`${src}|${w}|${h}`, expires);
     const url = `${base}/api/v4/file/thumbimg?src=${encodeURIComponent(src)}&w=${w}&h=${h}&sign=${encodeURIComponent(sign)}`;
     return { url, expires: null };
   }

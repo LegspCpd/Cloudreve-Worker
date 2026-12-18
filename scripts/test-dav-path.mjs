@@ -126,10 +126,10 @@ try {
   check('子目录仍然可以', resolveDavTarget('cloudreve://my/davroot', '/dav/sub/../sub2')?.path, '/davroot/sub2');
 
   console.log('\n[4] davHref —— 目录必须带尾斜杠');
+  // 单文件分享的账号根是**文件**（P2-6）：集合带尾斜杠，文件不带；
+  // `/dav/` 只在 isDir=true（普通账号根）时返回。
   check('根目录', davHref('/', true), '/dav/');
-  // 根永远按集合处理（不存在「根是文件」），即便 isDir 传 false 也补尾斜杠：
-  // 根目录回 `/dav` 会让 Windows 判「找不到网络路径」。
-  check('根即使当文件也补尾斜杠', davHref('/', false), '/dav/');
+  check('根是文件时不带尾斜杠（单文件分享）', davHref('/', false), '/dav');
   check('子目录', davHref('/docs', true), '/dav/docs/');
   check('已经带斜杠不重复加', davHref('/docs/', true), '/dav/docs/');
   check('文件不加斜杠', davHref('/docs/a.txt', false), '/dav/docs/a.txt');

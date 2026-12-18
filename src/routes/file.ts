@@ -429,11 +429,17 @@ fileRoutes.get('/thumbimg', async (c) => {
   const ctx = ctxOf(c);
   const src = c.req.query('src');
   const sign = c.req.query('sign');
-  const w = Number.parseInt(c.req.query('w') ?? '0', 10);
-  const h = Number.parseInt(c.req.query('h') ?? '0', 10);
+  // 尺寸只接受 1..2048 的整数（签名覆盖它，非法值直接对不上签名）
+  const dim = (raw: string | undefined): number => {
+    const n = Number.parseInt(raw ?? '0', 10);
+    return Number.isFinite(n) && n > 0 && n <= 2048 ? n : 0;
+  };
+  const w = dim(c.req.query('w'));
+  const h = dim(c.req.query('h'));
   if (!src || !sign) return fail(c, Err.param('missing src or sign'));
   try {
-    await ctx.signer.check(src, sign);
+    // 签名覆盖 src|w|h：缓存键里的 w/h 必须受签名保护（S18）
+    await ctx.signer.check(`${src}|${w}|${h}`, sign);
     // src 受 HMAC 保护，但可能指向外部存储的自定义域名；补一道初始 URL
     // 校验，避免平台把畸形/内网地址签进 URL 后被直接 fetch。
     assertSafeRemoteUrl(src);
@@ -1080,7 +1086,13 @@ fileRoutes.post('/upload/:sessionId/:index', async (c) => {
     const service = new FileSystemService(ctx);
     const upload = new UploadService(ctx, service);
     upload.onUploadFinished = (file) => hookAfterUpload(c, ctx, file);
-    await upload.uploadChunk(sessionId, index, body, contentLength);
+    await upload.uploadChunk(
+      sessionId,
+      index,
+      body,
+      contentLength,
+      c.req.header('X-Upload-Callback-Secret') ?? undefined,
+    );
     return ok(c);
   } catch (e) {
     return fail(c, e);

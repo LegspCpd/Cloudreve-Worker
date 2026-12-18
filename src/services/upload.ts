@@ -191,7 +191,12 @@ export class UploadService {
     } else {
       policy = await actor.preferredPolicy();
     }
-    return service.startSession(policy, uri, name, params, owner, { parent, viaShare: true });
+    return service.startSession(policy, uri, name, params, owner, {
+      parent,
+      viaShare: true,
+      shareUri: uri.toString(),
+      visitorId: visitor.id,
+    });
   }
 
   private fileNameOf(uri: URI): string {
@@ -209,7 +214,13 @@ export class UploadService {
     name: string,
     params: CreateUploadSessionParams,
     user: UserWithGroup,
-    opts: { parent?: FileRow | null; viaShare?: boolean; nodeId?: number } = {},
+    opts: {
+      parent?: FileRow | null;
+      viaShare?: boolean;
+      shareUri?: string;
+      visitorId?: number;
+      nodeId?: number;
+    } = {},
   ): Promise<UploadSessionResponse> {
 
     this.assertPolicyConstraints(policy, name, params.size);
@@ -340,6 +351,8 @@ export class UploadService {
       newFileCreated,
       mimeType: params.mimeType ?? '',
       viaShare: opts.viaShare === true,
+      ...(opts.shareUri ? { shareUri: opts.shareUri } : {}),
+      ...(opts.visitorId !== undefined ? { visitorId: opts.visitorId } : {}),
       ...(opts.nodeId ? { nodeId: opts.nodeId } : {}),
     };
 
@@ -443,17 +456,59 @@ export class UploadService {
   // 分片上传
   // -------------------------------------------------------------------------
 
+  /**
+   * 分享上传会话的状态复验（S15）。
+   *
+   * 「会话 ID + 回调密钥」只证明会话是这条链路发出的，不证明分享此刻仍然
+   * 可写：会话有效期（默认 24h）内分享可能被撤销、改成只读、改密码、加白名单。
+   * 重新走一遍 `resolveShare`（存在性 / 属主组权限位 / 白名单 / 密码）再查
+   * writable 位，任何一项不满足就拒绝继续写。
+   */
+  private async assertShareSessionWritable(session: UploadSession): Promise<void> {
+    if (!session.shareUri) {
+      throw new AppError(CodeUploadSessionExpired, 'Upload session does not carry a share reference');
+    }
+    let shareUri: URI;
+    try {
+      shareUri = URI.parse(session.shareUri);
+    } catch {
+      throw new AppError(CodeUploadSessionExpired, 'Upload session reference is invalid');
+    }
+    await this.fs.resolve(shareUri.parent());
+    const ownerId = await this.fs.shareWriteOwner(shareUri, true);
+    if (ownerId === null || ownerId !== session.uid) {
+      throw new AppError(CodeNoPermissionErr, 'This share is no longer writable');
+    }
+  }
+
   async uploadChunk(
     sessionId: string,
     index: number,
     body: ReadableStream,
     contentLength: number,
+    callbackSecret?: string,
   ): Promise<void> {
     const session = await this.loadSession(sessionId);
     if (!session) throw new AppError(CodeUploadSessionExpired, 'Upload session expired');
     // 分享上传的会话 uid 是属主，上传者是访客 —— 这种会话只能靠「会话 ID +
     // 回调密钥」这对随机值来认，别再比对 uid（否则访客传第一片就 403）。
-    if (!session.viaShare && session.uid !== this.ctx.requireUser().id) throw Err.noPermission();
+    //
+    // S15：原来 viaShare 分支**什么也没校验**，会话 ID 就是能往属主存储写字节
+    // 的 bearer 票据；分享被撤销/改成只读后也照写不误。现在每个分片都重验：
+    //   1. 回调密钥（创建会话时下发给前端，经 X-Upload-Callback-Secret 传回）；
+    //   2. 发起访客与当前登录用户一致；
+    //   3. 分享仍有效、仍可写、访客仍能通过访问校验（白名单/密码）。
+    if (session.viaShare) {
+      if (!callbackSecret || !timingSafeEqual(session.callbackSecret, callbackSecret)) {
+        throw new AppError(CodeCredentialInvalid, 'Invalid upload session credential');
+      }
+      if (!this.ctx.user || session.visitorId !== this.ctx.user.id) {
+        throw Err.noPermission();
+      }
+      await this.assertShareSessionWritable(session);
+    } else if (session.uid !== this.ctx.requireUser().id) {
+      throw Err.noPermission();
+    }
 
     if (!Number.isInteger(index) || index < 0) {
       throw new AppError(CodeInvalidChunkIndex, 'Invalid chunk index');
@@ -505,6 +560,8 @@ export class UploadService {
     if (!key || !timingSafeEqual(session.callbackSecret, key)) {
       throw new AppError(CodeCredentialInvalid, 'Invalid callback secret');
     }
+    // 分享上传会话：收尾同样重验分享仍可写（S15），撤销/只读后不再转正实体。
+    if (session.viaShare) await this.assertShareSessionWritable(session);
     // 原版 `middleware/auth.go:216-218`：策略类型不符报 CodePolicyNotAllowed。
     // S3 系直传（s3/oss/cos/obs/qiniu/ks3）与 OneDrive 一样需要客户端回调转正：
     // 字节不经过 Worker，CompleteMultipartUpload 由前端用预签名 completeURL 完成。
@@ -955,8 +1012,13 @@ export class UploadService {
     if (session) {
       // 会话属主校验：与 uploadChunk 同款（原版 UseUploadSession 中间件
       // 对会话 UID 与请求者做一致性检查，防登录用户互删上传会话）。
-      // 分享上传例外：属主是分享主、请求者是访客，只能靠会话 ID 认。
-      if (!session.viaShare && session.uid !== this.ctx.requireUser().id) throw Err.noPermission();
+      // 分享上传例外：属主是分享主、请求者是访客，取消会话只允许发起访客本人
+      // （S15：会话 ID 泄漏不该让另一个账号删掉别人的上传会话）。
+      if (session.viaShare) {
+        if (!this.ctx.user || session.visitorId !== this.ctx.user.id) throw Err.noPermission();
+      } else if (session.uid !== this.ctx.requireUser().id) {
+        throw Err.noPermission();
+      }
       await this.discardSession(session);
       return;
     }

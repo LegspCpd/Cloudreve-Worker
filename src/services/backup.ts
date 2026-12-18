@@ -75,8 +75,18 @@ export async function runDailyBackup(env: Env): Promise<void> {
     console.error('backup: skipped - BACKUP_ENCRYPTION_KEY is not configured (refusing plaintext snapshot)');
     return;
   }
-  if (!env.R2) {
+  // 目标桶：优先独立 BACKUP_R2；只能落到主 R2 时，若主桶配了公开直读域名
+  // （R2_PUBLIC_BASE）就拒绝写 —— 快照会按日期路径被直接下载（S16）。
+  const bucket = env.BACKUP_R2 ?? env.R2;
+  if (!bucket) {
     // 没绑 R2 就没有可写的目标。不是错误 —— R2 本来就是可选绑定。
+    return;
+  }
+  if (!env.BACKUP_R2 && env.R2_PUBLIC_BASE?.trim()) {
+    console.error(
+      'backup: skipped - R2_PUBLIC_BASE is set and no dedicated BACKUP_R2 bucket is bound ' +
+        '(snapshots must not land in a publicly readable bucket)',
+    );
     return;
   }
   if (new Date().getUTCHours() !== backupHour(env)) return;
@@ -125,7 +135,7 @@ export async function runDailyBackup(env: Env): Promise<void> {
     const gzipped = await gzipJson(snapshot);
     const body = await encryptBackup(gzipped, backupSecret, day);
     const key = `backups/${day}/snapshot.cbe1`;
-    await env.R2.put(key, body, {
+    await bucket.put(key, body, {
       httpMetadata: { contentType: 'application/octet-stream' },
       customMetadata: {
         takenAt: snapshot.takenAt,
@@ -157,7 +167,7 @@ export async function runDailyBackup(env: Env): Promise<void> {
 
   // 只保留最近 KEEP_DAYS 份。列不出/删不掉都不影响已完成的这次备份。
   try {
-    const listed = await env.R2.list({ prefix: 'backups/' });
+    const listed = await bucket.list({ prefix: 'backups/' });
     const days = new Set(
       (listed.objects ?? [])
         .map((o) => /^backups\/(\d{4}-\d{2}-\d{2})\//.exec(o.key)?.[1])
@@ -166,8 +176,8 @@ export async function runDailyBackup(env: Env): Promise<void> {
     const stale = [...days].sort().slice(0, Math.max(0, days.size - KEEP_DAYS));
     for (const old of stale) {
       const prefix = `backups/${old}/`;
-      const oldList = await env.R2.list({ prefix });
-      for (const o of oldList.objects ?? []) await env.R2.delete(o.key);
+      const oldList = await bucket.list({ prefix });
+      for (const o of oldList.objects ?? []) await bucket.delete(o.key);
     }
     if (stale.length) console.log(`backup: pruned ${stale.length} snapshot(s) older than ${KEEP_DAYS} days`);
   } catch (e) {

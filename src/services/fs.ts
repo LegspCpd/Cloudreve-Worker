@@ -1682,7 +1682,19 @@ export class FileSystemService {
       if (this.isRootFolder(src)) throw new AppError(CodeRootProtected, 'Cannot move root folder');
       this.assertOwner(src, shareOwnerId ?? user.id);
 
-      const finalName = destName ?? src.name;
+      // 回收站 → 我的网盘（S5）：回收站里的 `files.name` 是随机 UUID，真实名字
+      // 存在 `sys:restore_uri` 元数据里。原来这条移动路径直接拿 UUID 当文件名
+      // 把文件放到目标目录，还残留 sys 元数据 —— 必须还原原名并清掉标记。
+      const fromTrash = this.isInTrash(src);
+      let restoredFromTrash = false;
+      let finalName = destName ?? src.name;
+      if (!copy && fromTrash && dstFs !== FileSystemType.Trash && destName === undefined) {
+        const marks = await this.ctx.metadata.listByFile(src.id, false).catch(() => []);
+        const mark = marks.find((m) => m.name === MetadataRestoreUri);
+        const original = mark ? URI.tryParse(mark.value) : null;
+        if (original?.name) finalName = original.name;
+        restoredFromTrash = true;
+      }
       const nameError = validateName(finalName);
       if (nameError) throw new AppError(CodeIllegalObjectName, nameError);
 
@@ -1713,6 +1725,16 @@ export class FileSystemService {
         // 改名要单独走一次（`updateParent` 只换父目录）；跨目录 MOVE 同时改名
         // 在 WebDAV 里很常见（Destination 最后一段不同）。
         if (finalName !== src.name) await this.ctx.files.rename(src.id, finalName);
+        if (restoredFromTrash) {
+          // 清掉回收站标记（否则残留的 expected_collect_time 会让定时任务把
+          // 已移回网盘的文件当过期垃圾二次销毁）并重建全文索引。
+          await this.ctx.metadata.remove(src.id, MetadataRestoreUri).catch(() => undefined);
+          await this.ctx.metadata.remove(src.id, MetadataExpectedCollectTime).catch(() => undefined);
+          const restored = await this.ctx.files.byId(src.id);
+          if (restored) {
+            await new SearchService(this.ctx).indexFile(restored).catch(() => undefined);
+          }
+        }
         logAudit(this.ctx, 'move_to', user.id, { name: finalName, dst: dstFolder!.name });
         // 目标目录列表要立刻反映这次移动/复制
         this.invalidateDirList(user.id, dstFolder?.id ?? null);

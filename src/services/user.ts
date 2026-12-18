@@ -1112,6 +1112,15 @@ export class UserService {
     if (patch.two_fa_enabled !== undefined) {
       const code = patch.two_fa_code ?? '';
       if (patch.two_fa_enabled) {
+        // 开启 2FA 必须证明是账号本人（S34）：只凭现有会话就能拿到待确认密钥并
+        // 用它生成验证码完成开启 —— 令牌被盗的一方可以绑一个自己知道密钥的 TOTP，
+        // 随后把真属主锁在外面。验证码证明的是「发起者能解出这个密钥」，对刚由
+        // GET /setting/2fa 拿到的密钥没有意义，所以这里要求当前密码。
+        const pwCheck = await checkPassword(user.password, patch.current_password ?? '');
+        if (!pwCheck.ok) throw new AppError(CodeIncorrectPassword, 'Incorrect password');
+        if (pwCheck.upgradeToV4) {
+          await this.ctx.users.updatePassword(user.id, pwCheck.upgradeToV4);
+        }
         const pending = await kvFor(this.ctx.env, 'session').get(`2fa_init_${user.id}`);
         if (!pending) {
           throw new AppError(CodeInternalSetting, 'You have not initiated 2FA session');

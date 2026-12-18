@@ -234,7 +234,7 @@ try {
     check('列出 readme.txt', text.includes('/dav/readme.txt'), '');
     check('列目录 docs 带尾斜杠', text.includes('<D:href>/dav/docs/</D:href>'));
     check('文件带 getcontentlength', text.includes('<D:getcontentlength>5</D:getcontentlength>'));
-    check('文件带 getetag', /<D:getetag>"5-\d+"<\/D:getetag>/.test(text));
+    check('文件带 getetag', /<D:getetag>"5-\d+(?:-[^"]+)?"<\/D:getetag>/.test(text));
     check('文件带 getcontenttype', text.includes('<D:getcontenttype>'));
   }
   {
@@ -630,7 +630,7 @@ try {
       });
       eq('allprop → 207', status, 207);
       check('allprop 含核心属性', text.includes('<D:getcontentlength>13</D:getcontentlength>'));
-      check('allprop 不夹带 MS 扩展', !text.includes('Win32'));
+      check('allprop 含 MS 扩展（Win32*）', text.includes('Win32'));
     }
     {
       // propname

@@ -209,7 +209,11 @@ export async function getShareEpoch(env: Env): Promise<string> {
     if (!kv) return '0';
     return (await kv.get(SHARE_EPOCH_KEY)) ?? '0';
   } catch {
-    return '0';
+    // KV 读失败必须 fail-closed（S19）：原来返回 '0'，而 cacheKeyOf 在值为
+    // '0' 时**不拼** `|s=` 后缀 —— 失败反而把缓存键退回「无版本号」的旧键，
+    // 命中撤销前的缓存。返回每请求唯一的哨兵值，这次请求既不命中旧键，
+    // 后续写入的条目也不会被后续正常请求命中（TTL 自然过期）。
+    return `err-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`;
   }
 }
 
@@ -218,7 +222,9 @@ export async function bumpShareEpoch(env: Env): Promise<void> {
   try {
     const kv = kvFor(env, 'session');
     if (!kv) return;
-    await kv.put(SHARE_EPOCH_KEY, String(Date.now()));
+    // 随机后缀：同毫秒内的两次撤销（如批量删分享）若写入相同的 Date.now()
+    // 就等于只 bump 了一次（S19）。
+    await kv.put(SHARE_EPOCH_KEY, `${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`);
   } catch {
     /* 尽力而为 */
   }

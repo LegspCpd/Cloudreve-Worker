@@ -384,6 +384,16 @@ sessionRoutes.post('/authn', async (c) => {
 /** 应用信息：授权同意页展示用。匿名可查（上游未挂 LoginRequired）。 */
 sessionRoutes.get('/oauth/app/:app_id', async (c) => {
   const ctx = ctxOf(c);
+  // 匿名 + 会为未知 UUID 自动插入 oauth_clients 行（S28）：按 IP 限速。
+  const gate = await hitRateLimit(c.env, {
+    ...RATE_LIMITS.oauthAppByIp,
+    id: clientIp(c, c.env),
+    ipTrusted: clientIpTrusted(c, c.env),
+  });
+  if (!gate.ok) {
+    c.header('Retry-After', String(gate.retryAfter));
+    return fail(c, new AppError(CodeRateLimited, 'Too many requests, please try again later'));
+  }
   const service = new OAuthService(ctx, c.env);
   try {
     return ok(c, await service.getAppRegistration(c.req.param('app_id'), ctx.user?.id ?? null));

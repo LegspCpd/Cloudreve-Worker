@@ -116,9 +116,12 @@ export function davChildHref(parentPath: string, name: string, isDir: boolean): 
 
 export function davHref(path: string, isDir: boolean): string {
   const encoded = encodeDavPath(path);
+  // 根目录的特殊形状（P2-6）：目录 → `/dav/`；单文件分享的根**是文件**，
+  // 不能带尾斜杠（资源类型与 URI 形状矛盾）。
+  const isRoot = encoded === '' || encoded === '/';
+  if (isRoot) return isDir ? `${DAV_PREFIX}/` : DAV_PREFIX;
   const withSlash = isDir && !encoded.endsWith('/') ? `${encoded}/` : encoded;
-  const full = `${DAV_PREFIX}${withSlash}`;
-  return full === DAV_PREFIX ? `${DAV_PREFIX}/` : full;
+  return `${DAV_PREFIX}${withSlash}`;
 }
 
 /**
