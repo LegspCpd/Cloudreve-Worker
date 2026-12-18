@@ -608,6 +608,9 @@ function readFolder(c: Cursor): Folder {
     if (flags & 0x10) {
       numIn = c.num();
       numOut = c.num();
+      // 恶意头可把 numIn/numOut 写成巨大值，后续数组分配会直接失败或耗尽内存。
+      // 单个 coder 的流数在合法文件里远小于 64。
+      if (numIn > 64 || numOut > 64) throw new ZipError('Corrupt 7z coder stream counts');
     }
     let props = new Uint8Array(0);
     if (flags & 0x20) {
@@ -750,7 +753,12 @@ function readSubStreamsInfo(c: Cursor, info: StreamsInfo): void {
 
     if (id === kNumUnpackStream) {
       nums = [];
-      for (let i = 0; i < n; i += 1) nums.push(c.num());
+      for (let i = 0; i < n; i += 1) {
+        const v = c.num();
+        // 子流数来自文件头：天文数字会让 kSize/kCRC 的数组分配失败或耗尽内存。
+        if (v > MAX_ENTRIES) throw new ZipError('Too many 7z substreams');
+        nums.push(v);
+      }
       continue;
     }
 
@@ -772,6 +780,7 @@ function readSubStreamsInfo(c: Cursor, info: StreamsInfo): void {
         const count = nums?.[i] ?? 1;
         if (count !== 1 || !info.folders[i]!.crcDefined) digests += count;
       }
+      if (digests > MAX_ENTRIES) throw new ZipError('Too many 7z substream CRCs');
       readCrcFlags(c, digests);
       continue;
     }
