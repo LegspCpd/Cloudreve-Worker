@@ -357,7 +357,10 @@ userRoutes.put('/setting/avatar', async (c) => {
   // 上游 routers/router.go:1286：改用户设置（含改密码/2FA）要 UserInfo.Write
   if (!ctx.hasScopes(['UserInfo.Write'])) return fail(c, Err.scopeInsufficient('UserInfo.Write'));
   const contentType = c.req.header('Content-Type') ?? 'application/octet-stream';
-  const body = await readBytesLimited(c.req.raw, AVATAR_BODY_LIMIT);
+  // 与 Service 里的 avatar_size 对齐（默认 4MB）；此前路由硬编码 1MB，
+  // 导致设置里允许 4MB 但 >1MB 的图片在路由层就被 413 拒绝。
+  const avatarBodyLimit = Math.max(AVATAR_BODY_LIMIT, ctx.settings.getInt('avatar_size', 4194304));
+  const body = await readBytesLimited(c.req.raw, avatarBodyLimit);
   // 空 body = 官方前端「使用 Gravatar」按钮（`sendUploadAvatar()` 不带图片）。
   // 以前这里按「不是图片」直接 400 "Avatar must be an image"，那个按钮根本用不了。
   if (body.buffer.byteLength === 0) {

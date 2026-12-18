@@ -172,6 +172,49 @@ export class AppContext {
     return permissionsOf(this.requireUser().group);
   }
 
+  /**
+   * 读取当前用户所属组的原生设置对象（未登录返回 null）。
+   *
+   * 组级 Pro 设置（share_free / esclate_anonymity / folder_direct_link /
+   * migrate_policy / allowed_nodes / allow_select_node / default_pinned 等）
+   * 存在 `groups.settings` JSON 里，读取时兼容布尔、数字、字符串三种写法。
+   */
+  get groupSettings(): Record<string, unknown> | null {
+    const raw = this.user?.group?.settings;
+    return raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+  }
+
+  /** 组级布尔设置；键不存在或值不可解析时返回 `fallback`。 */
+  groupSettingBool(key: string, fallback = false): boolean {
+    const raw = this.groupSettings?.[key];
+    if (raw === undefined || raw === null || raw === '') return fallback;
+    if (typeof raw === 'boolean') return raw;
+    if (typeof raw === 'number') return raw !== 0;
+    if (typeof raw === 'string') {
+      const v = raw.trim().toLowerCase();
+      if (v === '1' || v === 'true' || v === 'yes' || v === 'on') return true;
+      if (v === '0' || v === 'false' || v === 'no' || v === 'off') return false;
+    }
+    return Boolean(raw);
+  }
+
+  /** 组级整数设置；键不存在 / NaN 时返回 `fallback`。 */
+  groupSettingInt(key: string, fallback = 0): number {
+    const raw = this.groupSettings?.[key];
+    if (raw === undefined || raw === null || raw === '') return fallback;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : fallback;
+  }
+
+  /** 组级数字数组设置（如 allowed_nodes / default_pinned）；解析失败返回空数组。 */
+  groupSettingIdList(key: string): number[] {
+    const raw = this.groupSettings?.[key];
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .map((v) => Number(v))
+      .filter((v) => Number.isInteger(v) && v > 0);
+  }
+
   /** 是否匿名（未登录）请求。 */
   get isAnonymous(): boolean {
     return !this.user;

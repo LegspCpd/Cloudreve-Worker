@@ -36,7 +36,7 @@ const agent = read('agent/cloudreve-node-agent.mjs');
 check('能力位 Transcode=4 已注册',
   nodePool.includes('Transcode: 4'));
 check('dispatchTranscode 只挑具备 transcode 能力位的节点',
-  nodeTasks.includes('pickNode(env, NodeCapability.Transcode)') &&
+  nodeTasks.includes('pickNode(env, NodeCapability.Transcode, args.preferredNodeId ?? 0, args.allowedNodeIds)') &&
   nodeTasks.includes("createNodeTask(node, meta, { type: 'transcode', state })"));
 check('任务 state 携带 src_url/dst/preset/user_id/master_site_url',
   /src_url: args\.srcUrl[\s\S]{0,260}master_site_version: meta\.version/.test(nodeTasks));

@@ -234,6 +234,25 @@ export interface GroupSetting {
    * DAV 账号无论怎么建都只能读。缺省 false。
    */
   dav_readonly?: boolean;
+  // ---- Pro 组级能力（对齐官方 Pro 的 GroupSetting / 前端 ShareSection 等） ----
+  /** 无需购买即可访问所有付费分享链接（官方 Pro `shareFree`）。 */
+  share_free?: boolean;
+  /**
+   * 允许向匿名访客授予写权限（官方 Pro `esclateAnonymity`）。
+   * 显式设为 false 时，用户组内成员创建/编辑可写分享会被拒绝；
+   * 未设置时按 true 处理，保持既有可写分享行为不变。
+   */
+  esclate_anonymity?: boolean;
+  /** 允许目录直链（官方 Pro `folderDirectLink`）。 */
+  folder_direct_link?: boolean;
+  /** 允许创建存储策略转移任务（官方 Pro `migratePolicy`）。 */
+  migrate_policy?: boolean;
+  /** 该组可用的任务处理节点 ID 列表；空/未设置表示全部节点可用。 */
+  allowed_nodes?: number[];
+  /** 允许用户在创建任务前自选节点（官方 Pro `allowSelectNode`）。 */
+  allow_select_node?: boolean;
+  /** 默认固定分享：分享的数字 ID 列表，登录后固定展示在侧边栏。 */
+  default_pinned?: number[];
 }
 
 export interface PolicySetting {

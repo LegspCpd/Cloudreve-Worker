@@ -335,7 +335,9 @@ export class UploadService {
 
     // 实体：占位，等上传完成后写入真实大小并清掉 upload_session_id
     const entity = await this.ctx.entities.create({
-      type: EntityType.Version,
+      // 对齐上游：entity_type=live_photo 时落 LivePhoto 实体（iOS 实况照片），
+      // 其余一律 Version。旧客户端不传该字段时行为不变。
+      type: params.entityType === 'live_photo' ? EntityType.LivePhoto : EntityType.Version,
       source: savePath,
       size: params.size,
       policyId: policy.id,

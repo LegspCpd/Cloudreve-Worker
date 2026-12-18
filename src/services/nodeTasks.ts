@@ -70,9 +70,17 @@ export interface DispatchResult {
  */
 export async function dispatchRemoteDownload(
   env: Env,
-  args: { taskId: number; userId: number; url: string; dst: string },
+  args: {
+    taskId: number;
+    userId: number;
+    url: string;
+    dst: string;
+    /** Pro：组级 allowed_nodes 过滤 + 用户自选节点（受 allow_select_node 控制）。 */
+    allowedNodeIds?: number[];
+    preferredNodeId?: number;
+  },
 ): Promise<DispatchResult | null> {
-  const node = await pickNode(env, NodeCapability.RemoteDownload);
+  const node = await pickNode(env, NodeCapability.RemoteDownload, args.preferredNodeId ?? 0, args.allowedNodeIds);
   if (!node) return null;
 
   const meta = await siteMeta(env);
@@ -110,9 +118,12 @@ export async function dispatchTranscode(
     dst: string;
     preset: string;
     fileName: string;
+    /** Pro：组级 allowed_nodes 过滤 + 用户自选节点（受 allow_select_node 控制）。 */
+    allowedNodeIds?: number[];
+    preferredNodeId?: number;
   },
 ): Promise<DispatchResult | null> {
-  const node = await pickNode(env, NodeCapability.Transcode);
+  const node = await pickNode(env, NodeCapability.Transcode, args.preferredNodeId ?? 0, args.allowedNodeIds);
   if (!node) return null;
 
   const meta = await siteMeta(env);

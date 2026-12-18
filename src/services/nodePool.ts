@@ -44,10 +44,16 @@ export async function pickNode(
   env: Env,
   capability: number,
   preferred = 0,
+  allowedNodeIds?: number[],
 ): Promise<NodeRow | null> {
-  const nodes = (await listActiveNodes(env)).filter(
+  let nodes = (await listActiveNodes(env)).filter(
     (n) => n.type === 'slave' && capabilityEnabled(n.capabilities, capability),
   );
+  // Pro 组级设置 allowed_nodes：非空时只在该组允许的节点里选。
+  if (allowedNodeIds && allowedNodeIds.length > 0) {
+    const allowed = new Set(allowedNodeIds);
+    nodes = nodes.filter((n) => allowed.has(n.id));
+  }
   if (nodes.length === 0) return null;
 
   let selected: NodeRow | null = null;

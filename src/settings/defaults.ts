@@ -253,6 +253,11 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   map_mapbox_ak: '',
   show_app_promotion: '1',
   show_desktop_app_promotion: '1',
+  // Pro：App 设置页展示的反馈/论坛链接（官方 Pro `app_feedback` / `app_forum`）。
+  app_feedback: '',
+  app_forum: '',
+  // Pro：新用户根目录下默认存在的分享快捷方式（分享数字 ID 列表，JSON 数组）。
+  default_symbolics: '[]',
 
   // --- 邮件 ---
   // 发件人。键名照抄上游（含上游 `fromAdress` 的拼写错误，改了就找不到配置项）。

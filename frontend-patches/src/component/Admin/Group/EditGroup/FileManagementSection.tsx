@@ -18,8 +18,7 @@ import { GroupPermission } from "../../../../api/user";
 import Boolset from "../../../../util/boolset";
 import SizeInput from "../../../Common/SizeInput";
 import { DenseFilledTextField } from "../../../Common/StyledComponents";
-import SettingForm, { ProChip } from "../../../Pages/Setting/SettingForm";
-import ProDialog from "../../Common/ProDialog";
+import SettingForm from "../../../Pages/Setting/SettingForm";
 import { NoMarginHelperText, SettingSection, SettingSectionContent } from "../../Settings/Settings";
 import { AnonymousGroupID } from "../GroupRow";
 import { GroupSettingContext } from "./GroupSettingWrapper";
@@ -84,6 +83,20 @@ const FileManagementSection = () => {
   const onDecompressSizeChange = useCallback(
     (e: number) => {
       setGroup((p: GroupEnt) => ({ ...p, settings: { ...p.settings, decompress_size: e ? e : undefined } }));
+    },
+    [setGroup],
+  );
+
+  const onMigratePolicyChange = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      setGroup((p: GroupEnt) => ({ ...p, settings: { ...p.settings, migrate_policy: e.target.checked } }));
+    },
+    [setGroup],
+  );
+
+  const onAllowSelectNodeChange = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      setGroup((p: GroupEnt) => ({ ...p, settings: { ...p.settings, allow_select_node: e.target.checked } }));
     },
     [setGroup],
   );
@@ -302,10 +315,38 @@ const FileManagementSection = () => {
                 <NoMarginHelperText>{t("group.advanceDeleteDes")}</NoMarginHelperText>
               </FormControl>
             </SettingForm>
-            <SettingForm title={t("group.allowedNodes")} lgWidth={5} pro>
+            <SettingForm title={t("group.allowedNodes")} lgWidth={5}>
               <FormControl fullWidth>
                 <MultipleNodeSelectionInput />
                 <NoMarginHelperText>{t("group.allowedNodesDes")}</NoMarginHelperText>
+              </FormControl>
+            </SettingForm>
+            <SettingForm lgWidth={5}>
+              <FormControl fullWidth>
+                <FormControlLabel
+                  control={
+                    <Switch
+                      checked={values?.settings?.allow_select_node ?? false}
+                      onChange={onAllowSelectNodeChange}
+                    />
+                  }
+                  label={t("group.allowSelectNode")}
+                />
+                <NoMarginHelperText>{t("group.allowSelectNodeDes")}</NoMarginHelperText>
+              </FormControl>
+            </SettingForm>
+            <SettingForm lgWidth={5}>
+              <FormControl fullWidth>
+                <FormControlLabel
+                  control={
+                    <Switch
+                      checked={values?.settings?.migrate_policy ?? true}
+                      onChange={onMigratePolicyChange}
+                    />
+                  }
+                  label={t("group.migratePolicy")}
+                />
+                <NoMarginHelperText>{t("group.migratePolicyDes")}</NoMarginHelperText>
               </FormControl>
             </SettingForm>
                       </>
