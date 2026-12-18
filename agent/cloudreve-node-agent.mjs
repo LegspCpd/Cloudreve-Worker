@@ -554,6 +554,29 @@ async function remoteSize(url) {
 }
 // [agent-ssrf-block:end]
 
+/** 把 downloader 子对象里的凭据（token / password / secret）清空。状态接口回显时用。 */
+function maskSecretsDeep(v) {
+  if (Array.isArray(v)) return v.map(maskSecretsDeep);
+  if (v && typeof v === 'object') {
+    const out = {};
+    for (const [k, x] of Object.entries(v)) {
+      out[k] = /token|password|secret|pass/i.test(k) ? '' : maskSecretsDeep(x);
+    }
+    return out;
+  }
+  return v;
+}
+/** 状态接口回显的 state：下载器凭据（aria2 token / qBittorrent 密码）不回显。解析失败返回空串。 */
+function redactTaskState(stateRaw) {
+  try {
+    const obj = JSON.parse(stateRaw);
+    if (obj && typeof obj === 'object' && obj.downloader) obj.downloader = maskSecretsDeep(obj.downloader);
+    return JSON.stringify(obj);
+  } catch {
+    return '';
+  }
+}
+
 /** 后台跑一个任务，状态写进 tasks 表。 */
 function startTask(type, stateRaw) {
   gcTasks();
@@ -1447,7 +1470,7 @@ async function handle(req, res) {
       status: t.status,
       error: t.error ?? '',
       ...(t.progress ? { progress: t.progress } : {}),
-      private_state: t.state,
+      private_state: redactTaskState(t.state),
     });
     return;
   }
