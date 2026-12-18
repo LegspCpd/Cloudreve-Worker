@@ -1135,7 +1135,12 @@ async function handle(req, res) {
   const url = new URL(req.url, 'http://node.local');
   const method = req.method.toUpperCase();
   const p = url.pathname;
-  const rawBody = method === 'GET' || method === 'HEAD' ? Buffer.alloc(0) : await readBody(req);
+  // 验签前先限长：原来无上限缓冲整个正文，未签名的请求可以直接撑爆内存。
+  // 签名控制报文是 JSON（KB 级）。分片上传正文不参与签名，验签时用不到它，
+  // 只能给一个较大的上限；真正的分片长度在验签之后由会话 chunkSize 校验。
+  // 超限抛错，由 handle 的 catch 回 50001，不会崩进程。
+  const bodyLimit = p.startsWith('/api/v4/slave/upload/') ? 256 * 1024 * 1024 : 1024 * 1024;
+  const rawBody = method === 'GET' || method === 'HEAD' ? Buffer.alloc(0) : await readBody(req, bodyLimit);
 
   const authError = verify(req, url, rawBody);
   if (authError) {
