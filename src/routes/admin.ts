@@ -38,6 +38,7 @@
  */
 import { Hono } from 'hono';
 import { safeFetch } from '../lib/ssrf';
+import { maskPolicySecrets } from '../lib/settingValues';
 import type { Context } from 'hono';
 import type { AppBindings } from '../middleware/app';
 import { ctxOf } from '../middleware/app';
@@ -862,9 +863,6 @@ function normalizePolicyType(type: string): string {
 /** 仅 Admin.Read 的 scope 令牌不回存储策略的凭据（与 /settings 的 SECRET_SETTING_KEYS 同一威胁模型）。内置会话与 Admin.Write 令牌照常。 */
 function readOnlyToken(ctx: { scopes?: unknown; hasScopes(s: string[]): boolean }): boolean {
   return ctx.scopes !== undefined && !ctx.hasScopes(['Admin.Write']);
-}
-function maskPolicySecrets<T extends Record<string, unknown>>(resp: T, mask: boolean): T {
-  return mask ? { ...resp, access_key: '', secret_key: '' } : resp;
 }
 function policyToResponse(
   codec: HashIDCodec,

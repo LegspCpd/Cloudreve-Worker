@@ -175,8 +175,8 @@ export class ShareService {
     if (note === null) throw Err.param('Note must be at most 100 characters');
 
     // Pro 组级设置 esclate_anonymity：关闭后用户最高只能赋予匿名访客只读权限。
-    // 未设置时按 true 处理，保持既有可写分享行为。
-    if (params.writable === true && !this.ctx.groupSettingBool('esclate_anonymity', true)) {
+    // 未设置时按 false 处理（fail-closed）：要开放匿名写必须组里显式开启。
+    if (params.writable === true && !this.ctx.groupSettingBool('esclate_anonymity', false)) {
       throw new AppError(
         CodeNoPermissionErr,
         'Your group cannot grant write permission to anonymous visitors',
@@ -296,7 +296,7 @@ export class ShareService {
     if (
       params.writable === true &&
       !prev.writable &&
-      !this.ctx.groupSettingBool('esclate_anonymity', true)
+      !this.ctx.groupSettingBool('esclate_anonymity', false)
     ) {
       throw new AppError(
         CodeNoPermissionErr,

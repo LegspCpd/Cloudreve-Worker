@@ -959,13 +959,20 @@ export class UserService {
     try {
       const userCtx = this.ctx.withUser({ ...user, group } as UserWithGroup);
       const fsc = new FileSystemService(userCtx);
+      const now = Date.now();
       for (const id of ids) {
         const share = await this.ctx.shares.byId(id);
         if (!share || !share.file_shares || !share.user_shares) continue;
+        // 只给「所有用户都能直接打开」的分享建快捷方式：带密码 / 付费 / 已过期 /
+        // 次数耗尽 / 属主停用的分享不种到别人根目录，否则元数据里的 hashid
+        // 会把本来不可见的分享暴露出去（符号目录本身不可遍历，但存在性会泄漏）。
+        if (share.password || share.score > 0) continue;
+        if (share.expires && share.expires.getTime() <= now) continue;
+        if (share.remain_downloads !== null && share.remain_downloads <= 0) continue;
         const file = await this.ctx.files.byId(share.file_shares);
-        if (!file || !file.name) continue;
+        if (!file || !file.name || file.is_symbolic) continue;
         const owner = await this.ctx.users.byId(share.user_shares);
-        if (!owner) continue;
+        if (!owner || owner.status !== 'active') continue;
         const uri = URI.my('/').child(file.name);
         try {
           await fsc.create(uri, file.type === FileType.Folder ? 'folder' : 'file', {

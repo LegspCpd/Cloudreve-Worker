@@ -7,6 +7,7 @@ import type { SettingsProvider } from '../settings/provider';
 import type { HashIDCodec } from '../lib/hashid';
 import type { JWTService } from '../lib/jwt';
 import { checkScope } from '../lib/jwt';
+import { parseSettingBool } from '../lib/settingValues';
 import { Signer } from '../lib/sign';
 import {
   DirectLinkRepo,
@@ -186,16 +187,7 @@ export class AppContext {
 
   /** 组级布尔设置；键不存在或值不可解析时返回 `fallback`。 */
   groupSettingBool(key: string, fallback = false): boolean {
-    const raw = this.groupSettings?.[key];
-    if (raw === undefined || raw === null || raw === '') return fallback;
-    if (typeof raw === 'boolean') return raw;
-    if (typeof raw === 'number') return raw !== 0;
-    if (typeof raw === 'string') {
-      const v = raw.trim().toLowerCase();
-      if (v === '1' || v === 'true' || v === 'yes' || v === 'on') return true;
-      if (v === '0' || v === 'false' || v === 'no' || v === 'off') return false;
-    }
-    return Boolean(raw);
+    return parseSettingBool(this.groupSettings?.[key], fallback);
   }
 
   /** 组级整数设置；键不存在 / NaN 时返回 `fallback`。 */

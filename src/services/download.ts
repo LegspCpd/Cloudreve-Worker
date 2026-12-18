@@ -19,6 +19,7 @@ import { logAudit } from './audit';
 import { FileSystemService, type DirectLinkInfo } from './fs';
 import { FileSystemType, URI } from './uri';
 import { type EncryptMetadata, type EntityRow, type FileRow } from '../db/types';
+import { parseSettingBool } from '../lib/settingValues';
 import { FileType } from '../lib/boolset';
 import {
   decryptStream,
@@ -917,11 +918,13 @@ export class DownloadService {
       throw new AppError(404, 'Direct link not found');
     }
     const ownerGroup = owner.group_users ? await this.ctx.groups.byId(owner.group_users) : null;
+    // 与创建直链时 ctx.groupSettingBool 同一套解析（'true'/1/'yes' 都算开），
+    // 之前这里要求严格 === true，管理员写成字符串时创建成功、浏览却 404。
     if (
       !ownerGroup ||
       !ownerGroup.settings ||
       (ownerGroup.settings.source_batch ?? 0) <= 0 ||
-      ownerGroup.settings.folder_direct_link !== true
+      !parseSettingBool(ownerGroup.settings.folder_direct_link, false)
     ) {
       throw new AppError(404, 'Direct link not found');
     }
@@ -940,23 +943,32 @@ export class DownloadService {
       }
     }
 
-    if (method !== 'HEAD') await this.ctx.directLinks.incrementDownloads(id);
-
-    const listed = await this.ctx.files.list({
-      parentId: current.id,
-      ownerId: root.owner_id,
-      page: 0,
-      pageSize: 1000,
-      orderBy: 'name',
-      orderDirection: 'asc',
-    });
+    // 目录浏览不消耗下载次数：只有下面签发的真实文件直链被访问时才会计数。
+    // 之前每次打开目录都 +1，刷一下页面就能把直链的下载统计灌水。
+    const PAGE_SIZE = 1000;
+    const MAX_LISTED = 10000; // 目录浏览页硬上限，超过要明确提示而不是静默截断
+    const listedFiles: FileRow[] = [];
+    let total = 0;
+    for (let page = 0; listedFiles.length < MAX_LISTED; page++) {
+      const listed = await this.ctx.files.list({
+        parentId: current.id,
+        ownerId: root.owner_id,
+        page,
+        pageSize: PAGE_SIZE,
+        orderBy: 'name',
+        orderDirection: 'asc',
+      });
+      total = listed.total;
+      listedFiles.push(...listed.files);
+      if (listed.files.length < PAGE_SIZE || listedFiles.length >= total || total === 0) break;
+    }
 
     const esc = (s: string): string =>
       s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     const base = this.ctx.settings.siteUrl.replace(/\/+$/, '');
     const expiresAt = Math.floor(Date.now() / 1000) + 3600;
     const rows: string[] = [];
-    for (const child of listed.files) {
+    for (const child of listedFiles) {
       const childPath = relPath ? `${relPath}/${child.name}` : child.name;
       if (child.type === FileType.Folder) {
         rows.push(
@@ -978,9 +990,12 @@ export class DownloadService {
         `<li><a href="${esc(proxy.replace(base, ''))}">${esc(child.name)}</a> (${Number(child.size ?? 0)} bytes)</li>`,
       );
     }
+    const overflow = total > listedFiles.length
+      ? `<li class="truncated">…… 仅显示前 ${listedFiles.length} / ${total} 项</li>`
+      : '';
     return (
       `<!doctype html><html><head><meta charset="utf-8"><title>${esc(current.name || '/')}</title></head>` +
-      `<body><h1>${esc(current.name || '/')}</h1><ul>${rows.join('')}</ul></body></html>`
+      `<body><h1>${esc(current.name || '/')}</h1><ul>${rows.join('')}${overflow}</ul></body></html>`
     );
   }
 

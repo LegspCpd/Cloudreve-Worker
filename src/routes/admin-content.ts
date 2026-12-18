@@ -28,6 +28,7 @@ import { ctxOf } from '../middleware/app';
 import { fail, ok } from '../lib/response';
 import { AppError, CodeFeatureNotEnabled, CodeInvalidActionOnSystemNode, CodeNodeUsedByStoragePolicy, Err } from '../lib/errors';
 import { safeFetch } from '../lib/ssrf';
+import { redactUrlCredentials } from '../lib/settingValues';
 import { BACKEND_VERSION } from './site';
 import { FileSystemService } from '../services/fs';
 import { digestPassword, randomString } from '../lib/crypto';
@@ -1377,8 +1378,10 @@ function isReadOnlyScopeToken(c: Context<AppBindings>): boolean {
   const ctx = ctxOf(c);
   return ctx.scopes !== undefined && !ctx.hasScopes(['Admin.Write']);
 }
-function maskSlaveKey<T extends { slave_key: string }>(resp: T, mask: boolean): T {
-  return mask ? { ...resp, slave_key: '' } : resp;
+function maskSlaveKey<T extends { slave_key: string; server?: string }>(resp: T, mask: boolean): T {
+  return mask
+    ? { ...resp, slave_key: '', ...(resp.server !== undefined ? { server: redactUrlCredentials(resp.server) } : {}) }
+    : resp;
 }
 function nodeToResponse(n: Record<string, unknown>, boundPolicyIds: number[] = []) {
   return {

@@ -240,7 +240,7 @@ export interface GroupSetting {
   /**
    * 允许向匿名访客授予写权限（官方 Pro `esclateAnonymity`）。
    * 显式设为 false 时，用户组内成员创建/编辑可写分享会被拒绝；
-   * 未设置时按 true 处理，保持既有可写分享行为不变。
+   * 未设置时按 false 处理（fail-closed）：要开放匿名写必须显式开启。
    */
   esclate_anonymity?: boolean;
   /** 允许目录直链（官方 Pro `folderDirectLink`）。 */

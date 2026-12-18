@@ -108,7 +108,7 @@ const ShareSection = () => {
               <FormControlLabel
                 control={
                   <Switch
-                    checked={values?.settings?.esclate_anonymity ?? true}
+                    checked={values?.settings?.esclate_anonymity ?? false}
                     onChange={onEsclateAnonymityChange}
                   />
                 }
