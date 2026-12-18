@@ -27,6 +27,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import http from 'node:http';
 import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -623,13 +624,9 @@ function startTask(type, stateRaw) {
             cb(null, chunk);
           },
         });
-        // fetch 的 body 是 web ReadableStream，没有 .pipe —— 要转成 Node 流
-        await new Promise((resolve, reject) => {
-          const out = fs.createWriteStream(abs);
-          Readable.fromWeb(res.body).pipe(counter).pipe(out);
-          out.on('finish', resolve);
-          out.on('error', reject);
-        });
+        // fetch 的 body 是 web ReadableStream，要转成 Node 流。pipeline 任一环节出错（源 / Transform / 目标）
+        // 都会销毁全部流并 reject，不会因为 Transform 的 error 没人监听而崩进程或永久挂起。
+        await pipeline(Readable.fromWeb(res.body), counter, fs.createWriteStream(abs));
         const written = (await fsp.stat(abs)).size;
         if (written !== size) throw new Error(`downloaded ${written} bytes but expected ${size}`);
 
@@ -746,12 +743,7 @@ async function runTranscodeTask(st, taskId) {
       cb(null, chunk);
     },
   });
-  await new Promise((resolve, reject) => {
-    const out = fs.createWriteStream(srcPath);
-    Readable.fromWeb(res.body).pipe(limit).pipe(out);
-    out.on('finish', resolve);
-    out.on('error', reject);
-  });
+  await pipeline(Readable.fromWeb(res.body), limit, fs.createWriteStream(srcPath));
   console.log(`[node-agent] 转码任务 #${taskId}：源文件 ${seen} B，开始 FFmpeg → ${height}p`);
 
   // 2. FFmpeg 转码。faststart 把 moov 挪到文件头（网盘播放必须）；
@@ -1042,12 +1034,7 @@ async function downloadToFile(url, abs, maxBytes, onProgress) {
       cb(null, chunk);
     },
   });
-  await new Promise((resolve, reject) => {
-    const out = fs.createWriteStream(abs);
-    Readable.fromWeb(res.body).pipe(counter).pipe(out);
-    out.on('finish', resolve);
-    out.on('error', reject);
-  });
+  await pipeline(Readable.fromWeb(res.body), counter, fs.createWriteStream(abs));
   return seen;
 }
 
