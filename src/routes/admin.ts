@@ -496,7 +496,8 @@ adminRoutes.patch('/settings', async (c) => {
           { name: key, value: isSecret ? '[redacted]' : (oldValues.get(key) ?? '') },
           {
             actor: ctx.user?.id,
-            note: isSecret ? 'secret rotated' : `updated to ${String(newValue).slice(0, 120)}`,
+            // 备注不写新值：非枚举的密钥键也不会在审计里留下明文。
+            note: isSecret ? 'secret rotated' : 'updated',
           },
         );
       }
@@ -570,7 +571,7 @@ function groupToResponse(
     edges: {
       // 组多策略（edge 自建 Pro 功能）：edges.storage_policies 为数组。
       // 上游开源版这里是单对象 —— 前端已用补丁同步改为数组消费。
-      storage_policies: (extras.policies ?? []).map((p) => policyToResponse(codec, p)),
+      storage_policies: (extras.policies ?? []).map((p) => maskPolicySecrets(policyToResponse(codec, p), true)),
     },
   };
   if (extras.totalUsers !== undefined) out.total_users = extras.totalUsers;
@@ -858,6 +859,13 @@ function normalizePolicyType(type: string): string {
   return KNOWN_POLICY_TYPES.has(type) ? type : PolicyType.S3;
 }
 
+/** 仅 Admin.Read 的 scope 令牌不回存储策略的凭据（与 /settings 的 SECRET_SETTING_KEYS 同一威胁模型）。内置会话与 Admin.Write 令牌照常。 */
+function readOnlyToken(ctx: { scopes?: unknown; hasScopes(s: string[]): boolean }): boolean {
+  return ctx.scopes !== undefined && !ctx.hasScopes(['Admin.Write']);
+}
+function maskPolicySecrets<T extends Record<string, unknown>>(resp: T, mask: boolean): T {
+  return mask ? { ...resp, access_key: '', secret_key: '' } : resp;
+}
 function policyToResponse(
   codec: HashIDCodec,
   policy: StoragePolicyRow,
@@ -934,7 +942,7 @@ adminRoutes.post('/policy', async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { page?: number; page_size?: number };
   const policies = await ctx.policies.list();
   return ok(c, {
-      policies: policies.map((p) => policyToResponse(ctx.codec, p)),
+      policies: policies.map((p) => maskPolicySecrets(policyToResponse(ctx.codec, p), readOnlyToken(ctx))),
       // 前端 `ListStoragePolicyResponse` 要求 pagination 存在
       pagination: {
         page: Number(body.page ?? 0) || 0,
@@ -964,7 +972,7 @@ adminRoutes.get('/policy/:id', async (c) => {
     extras.entitiesSize = stats.size;
   }
 
-  return ok(c, policyToResponse(ctx.codec, policy, extras));
+  return ok(c, maskPolicySecrets(policyToResponse(ctx.codec, policy, extras), readOnlyToken(ctx)));
 });
 
 /**
