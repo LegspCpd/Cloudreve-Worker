@@ -219,6 +219,30 @@ export const router = createBrowserRouter([
                 },
               },
               {
+                // Pro 管理端页面（edge 补丁）：订单
+                path: "payment",
+                async lazy() {
+                  let { default: Orders } = await import("../component/Admin/Orders/Orders.tsx");
+                  return { Component: Orders };
+                },
+              },
+              {
+                // Pro 管理端页面（edge 补丁）：事件 / 审计日志
+                path: "event",
+                async lazy() {
+                  let { default: Events } = await import("../component/Admin/Events/Events.tsx");
+                  return { Component: Events };
+                },
+              },
+              {
+                // Pro 管理端页面（edge 补丁）：分享举报
+                path: "abuse",
+                async lazy() {
+                  let { default: Abuse } = await import("../component/Admin/Abuse/Abuse.tsx");
+                  return { Component: Abuse };
+                },
+              },
+              {
                 path: "filesystem",
                 async lazy() {
                   let { FileSystem } = await import("../component/Admin/AdminBundle.tsx");

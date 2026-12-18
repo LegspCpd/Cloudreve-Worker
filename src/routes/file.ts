@@ -24,7 +24,7 @@
  *   DELETE /api/v4/file/source/:id           删除直链
  */
 import { Hono } from 'hono';
-import { assertSafeRemoteUrl } from '../lib/ssrf';
+import { assertSafeRemoteUrl, safeFetch } from '../lib/ssrf';
 import type { Context } from 'hono';
 import type { AppBindings, AppRequest } from '../middleware/app';
 import { ctxOf } from '../middleware/app';
@@ -462,10 +462,17 @@ fileRoutes.get('/thumbimg', async (c) => {
   const opts: RequestInit & { cf?: { image?: Record<string, unknown> } } = { method: 'GET' };
   if (w > 0 && h > 0) opts.cf = { image: { width: w, height: h, fit: 'cover' } };
 
-  let res = await fetch(src, opts);
-  if (!res.ok && opts.cf) {
-    // Image Resizing 不可用 / 失败 → 回退原图
-    res = await fetch(src);
+  // 每一跳都过 SSRF 校验（safeFetch 手动跟随重定向）。原来直接 fetch 会自动跟随：
+  // 签名 src 指向的站点可以 302 到内网/元数据地址，绕过初始 URL 校验。
+  let res: Response;
+  try {
+    res = await safeFetch(src, opts);
+    if (!res.ok && opts.cf) {
+      // Image Resizing 不可用 / 失败 → 回退原图
+      res = await safeFetch(src);
+    }
+  } catch {
+    return fail(c, new AppError(502, 'image source unavailable'));
   }
   if (!res.ok) {
     return fail(c, new AppError(res.status, 'image source unavailable'));

@@ -222,12 +222,13 @@ workflowRoutes.post('/extract', async (c) => {
  */
 workflowRoutes.post('/transcode', async (c) => {
   const ctx = ctxOf(c);
-  const body = (await c.req.json().catch(() => ({}))) as { uri?: string; preset?: string };
+  const body = (await c.req.json().catch(() => ({}))) as { uri?: string; preset?: string; node_id?: number };
   if (!body.uri) return fail(c, Err.param('uri is required'));
   try {
     const task = await new WorkflowService(ctx, new FileSystemService(ctx)).createTranscode({
       uri: body.uri,
       ...(body.preset ? { preset: body.preset } : {}),
+      ...(body.node_id ? { nodeId: Number(body.node_id) } : {}),
     });
     return ok(c, taskToResponse(ctx.codec, task));
   } catch (e) {
@@ -245,6 +246,7 @@ workflowRoutes.post('/download', async (c) => {
     src?: string[];
     src_file?: string;
     dst?: string;
+    node_id?: number;
   };
   if (!body.dst) return fail(c, Err.param('dst is required'));
 
@@ -261,7 +263,11 @@ workflowRoutes.post('/download', async (c) => {
   const errors: unknown[] = [];
   for (const url of urls) {
     try {
-      const task = await service.createRemoteDownload({ url, dst: body.dst });
+      const task = await service.createRemoteDownload({
+        url,
+        dst: body.dst,
+        ...(body.node_id ? { nodeId: Number(body.node_id) } : {}),
+      });
       out.push(taskToResponse(ctx.codec, task));
     } catch (e) {
       errors.push(e);
@@ -354,6 +360,7 @@ workflowRoutes.post('/import', async (c) => {
       policyId,
       targetUserId,
       recursive: Boolean(body.recursive),
+      extractMediaMeta: body.extract_media_meta === true,
     });
     return ok(c, taskToResponse(ctx.codec, task));
   } catch (e) {

@@ -61,6 +61,7 @@ import { extractXz } from '../lib/xz';
 import { extractBzip2 } from '../lib/bzip2';
 import { joinUnder, URI, validateName } from './uri';
 import { dispatchRemoteDownload, dispatchTranscode, dispatchArchiveTask, markDispatched } from './nodeTasks';
+import { probeAndStore } from './media/indexer';
 import { assertSafeRemoteUrl, safeFetch, UnsafeRemoteUrlError, type SsrfOptions } from '../lib/ssrf';
 
 /**
@@ -351,27 +352,33 @@ export class WorkflowService {
    * 对应上游 `explorer.DownloadWorkflowService` + `controllers.CreateRemoteDownload`。
    * 上游支持种子/磁力（走 aria2 从节点），边缘版只支持**直链** HTTP(S)。
    */
-  async createRemoteDownload(args: { url: string; dst: string }): Promise<TaskRow> {
+  async createRemoteDownload(args: { url: string; dst: string; nodeId?: number }): Promise<TaskRow> {
     const user = this.ctx.requireUser();
     this.ctx.requireGroupPermission(GroupPermission.RemoteDownload, 'Remote download is not allowed for your group');
     if (!args.url) throw Err.param('url is required');
     if (!args.dst) throw Err.param('dst is required');
+    // Pro 组级设置 allowed_nodes / allow_select_node：按组允许节点过滤，
+    // 只有组开启 allow_select_node 时才接受用户指定的 node_id。
+    const allowedNodeIds = this.ctx.groupSettingIdList('allowed_nodes');
+    const preferredNodeId = this.ctx.groupSettingBool('allow_select_node', false) ? args.nodeId : undefined;
 
     // 服务端替用户去抓 URL，必须挡住内网/回环/云元数据（SSRF）。
     // 这里用的是带 CVE-2026-79913 修复的版本：会先拆开 NAT64 / 6to4 /
     // Teredo / IPv4-compatible 这些「IPv4 藏在 IPv6 里」的封装再判断。
+    //
+    // 只接受 HTTP(S) 直链。磁力/种子等非直链协议直接拒绝。
+    const rawUrl = args.url.trim();
+    if (/^magnet:/i.test(rawUrl)) {
+      throw new AppError(CodeFeatureNotEnabled, 'Only HTTP(S) direct links are supported');
+    }
     const ssrf = await this.ssrfOptions();
     let parsed: URL;
     try {
-      parsed = assertSafeRemoteUrl(args.url, ssrf);
+      parsed = assertSafeRemoteUrl(rawUrl, ssrf);
     } catch (e) {
       if (e instanceof UnsafeRemoteUrlError) {
-        // magner/torrent 之类不是「不安全」，单独给一条更贴切的文案
         if (e.message === 'Only HTTP(S) links are supported') {
-          throw new AppError(
-            CodeFeatureNotEnabled,
-            'Only HTTP(S) links are supported; torrents and magnet links need a slave node',
-          );
+          throw new AppError(CodeFeatureNotEnabled, 'Only HTTP(S) direct links are supported');
         }
         throw Err.param(e.message);
       }
@@ -398,9 +405,10 @@ export class WorkflowService {
     // ⚠️ 打开后 Worker 侧这道防线对域名 URL 失效：节点在自己的网络里重新解析，
     //    它能访问的内网资源就都能被下载进来。打开前必须确认节点侧的防护
     //    （出网策略、DNS、容器网络隔离）至少与 Worker 侧相当。
-    const dispatchHost = new URL(safeUrl).hostname;
+    const dispatchHost = parsed.hostname;
     const isIpLiteral =
-      /^\d{1,3}(?:\.\d{1,3}){3}$/.test(dispatchHost) || dispatchHost.includes(':');
+      /^\d{1,3}(?:\.\d{1,3}){3}$/.test(dispatchHost) ||
+      dispatchHost.includes(':');
     const canDispatch =
       isIpLiteral || this.ctx.env.REMOTE_DOWNLOAD_ALLOW_SLAVE_DOMAIN === '1';
     try {
@@ -410,6 +418,8 @@ export class WorkflowService {
             userId: user.id,
             url: safeUrl,
             dst: args.dst,
+            allowedNodeIds,
+            ...(preferredNodeId ? { preferredNodeId } : {}),
           })
         : null;
       if (dispatch) {
@@ -518,7 +528,7 @@ export class WorkflowService {
    *      产物直接 PUT 进对象存储桶；
    *   4. 节点调既有回调端点转正实体 + 记账（浏览器直传同款链路）。
    */
-  async createTranscode(args: { uri: string; preset?: string }): Promise<TaskRow> {
+  async createTranscode(args: { uri: string; preset?: string; nodeId?: number }): Promise<TaskRow> {
     const user = this.ctx.requireUser();
     const preset = args.preset && args.preset in WorkflowService.TRANSCODE_PRESETS
       ? args.preset
@@ -568,6 +578,10 @@ export class WorkflowService {
         dst,
         preset,
         fileName: file.name,
+        allowedNodeIds: this.ctx.groupSettingIdList('allowed_nodes'),
+        ...(this.ctx.groupSettingBool('allow_select_node', false) && args.nodeId
+          ? { preferredNodeId: args.nodeId }
+          : {}),
       });
     } catch (e) {
       await this.ctx.tasks.updateStatus(task.id, 'error', {
@@ -944,6 +958,8 @@ export class WorkflowService {
     policyId: number;
     targetUserId?: number | null;
     recursive?: boolean;
+    /** 上游 workflows/import.go：随导入抽取媒体元数据。 */
+    extractMediaMeta?: boolean;
   }): Promise<TaskRow> {
     const actor = this.ctx.requireUser();
     if (!args.src) throw Err.param('src is required');
@@ -1094,6 +1110,10 @@ export class WorkflowService {
           ownerId: target.id,
           amount: Number(obj.size),
         });
+        if (args.extractMediaMeta) {
+          // 导入时按设置抽取媒体元数据（失败不影响导入主流程）。
+          await probeAndStore(this.ctx.withUser(target), file).catch(() => 0);
+        }
         imported += 1;
       }
 

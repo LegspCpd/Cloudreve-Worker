@@ -40,6 +40,26 @@ const ShareSection = () => {
     [setGroup],
   );
 
+  const onShareFreeChange = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      setGroup((p: GroupEnt) => ({
+        ...p,
+        settings: { ...p.settings, share_free: e.target.checked },
+      }));
+    },
+    [setGroup],
+  );
+
+  const onEsclateAnonymityChange = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      setGroup((p: GroupEnt) => ({
+        ...p,
+        settings: { ...p.settings, esclate_anonymity: e.target.checked },
+      }));
+    },
+    [setGroup],
+  );
+
   return (
     <SettingSection>
       <Typography variant="h6" gutterBottom>
@@ -73,6 +93,31 @@ const ShareSection = () => {
             <NoMarginHelperText>{t("group.allowDownloadShareDes")}</NoMarginHelperText>
           </FormControl>
         </SettingForm>
+        <SettingForm lgWidth={5}>
+          <FormControl fullWidth>
+            <FormControlLabel
+              control={<Switch checked={values?.settings?.share_free ?? false} onChange={onShareFreeChange} />}
+              label={t("group.shareFree")}
+            />
+            <NoMarginHelperText>{t("group.shareFreeDes")}</NoMarginHelperText>
+          </FormControl>
+        </SettingForm>
+        {values?.id != AnonymousGroupID && (
+          <SettingForm lgWidth={5}>
+            <FormControl fullWidth>
+              <FormControlLabel
+                control={
+                  <Switch
+                    checked={values?.settings?.esclate_anonymity ?? true}
+                    onChange={onEsclateAnonymityChange}
+                  />
+                }
+                label={t("group.esclateAnonymity")}
+              />
+              <NoMarginHelperText>{t("group.esclateAnonymityDes")}</NoMarginHelperText>
+            </FormControl>
+          </SettingForm>
+        )}
       </SettingSectionContent>
     </SettingSection>
   );

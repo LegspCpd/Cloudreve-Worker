@@ -27,6 +27,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import http from 'node:http';
 import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -554,6 +555,29 @@ async function remoteSize(url) {
 }
 // [agent-ssrf-block:end]
 
+/** 把 downloader 子对象里的凭据（token / password / secret）清空。状态接口回显时用。 */
+function maskSecretsDeep(v) {
+  if (Array.isArray(v)) return v.map(maskSecretsDeep);
+  if (v && typeof v === 'object') {
+    const out = {};
+    for (const [k, x] of Object.entries(v)) {
+      out[k] = /token|password|secret|pass/i.test(k) ? '' : maskSecretsDeep(x);
+    }
+    return out;
+  }
+  return v;
+}
+/** 状态接口回显的 state：下载器凭据（aria2 token / qBittorrent 密码）不回显。解析失败返回空串。 */
+function redactTaskState(stateRaw) {
+  try {
+    const obj = JSON.parse(stateRaw);
+    if (obj && typeof obj === 'object' && obj.downloader) obj.downloader = maskSecretsDeep(obj.downloader);
+    return JSON.stringify(obj);
+  } catch {
+    return '';
+  }
+}
+
 /** 后台跑一个任务，状态写进 tasks 表。 */
 function startTask(type, stateRaw) {
   gcTasks();
@@ -600,13 +624,9 @@ function startTask(type, stateRaw) {
             cb(null, chunk);
           },
         });
-        // fetch 的 body 是 web ReadableStream，没有 .pipe —— 要转成 Node 流
-        await new Promise((resolve, reject) => {
-          const out = fs.createWriteStream(abs);
-          Readable.fromWeb(res.body).pipe(counter).pipe(out);
-          out.on('finish', resolve);
-          out.on('error', reject);
-        });
+        // fetch 的 body 是 web ReadableStream，要转成 Node 流。pipeline 任一环节出错（源 / Transform / 目标）
+        // 都会销毁全部流并 reject，不会因为 Transform 的 error 没人监听而崩进程或永久挂起。
+        await pipeline(Readable.fromWeb(res.body), counter, fs.createWriteStream(abs));
         const written = (await fsp.stat(abs)).size;
         if (written !== size) throw new Error(`downloaded ${written} bytes but expected ${size}`);
 
@@ -723,12 +743,7 @@ async function runTranscodeTask(st, taskId) {
       cb(null, chunk);
     },
   });
-  await new Promise((resolve, reject) => {
-    const out = fs.createWriteStream(srcPath);
-    Readable.fromWeb(res.body).pipe(limit).pipe(out);
-    out.on('finish', resolve);
-    out.on('error', reject);
-  });
+  await pipeline(Readable.fromWeb(res.body), limit, fs.createWriteStream(srcPath));
   console.log(`[node-agent] 转码任务 #${taskId}：源文件 ${seen} B，开始 FFmpeg → ${height}p`);
 
   // 2. FFmpeg 转码。faststart 把 moov 挪到文件头（网盘播放必须）；
@@ -1019,12 +1034,7 @@ async function downloadToFile(url, abs, maxBytes, onProgress) {
       cb(null, chunk);
     },
   });
-  await new Promise((resolve, reject) => {
-    const out = fs.createWriteStream(abs);
-    Readable.fromWeb(res.body).pipe(counter).pipe(out);
-    out.on('finish', resolve);
-    out.on('error', reject);
-  });
+  await pipeline(Readable.fromWeb(res.body), counter, fs.createWriteStream(abs));
   return seen;
 }
 
@@ -1135,7 +1145,12 @@ async function handle(req, res) {
   const url = new URL(req.url, 'http://node.local');
   const method = req.method.toUpperCase();
   const p = url.pathname;
-  const rawBody = method === 'GET' || method === 'HEAD' ? Buffer.alloc(0) : await readBody(req);
+  // 验签前先限长：原来无上限缓冲整个正文，未签名的请求可以直接撑爆内存。
+  // 签名控制报文是 JSON（KB 级）。分片上传正文不参与签名，验签时用不到它，
+  // 只能给一个较大的上限；真正的分片长度在验签之后由会话 chunkSize 校验。
+  // 超限抛错，由 handle 的 catch 回 50001，不会崩进程。
+  const bodyLimit = p.startsWith('/api/v4/slave/upload/') ? 256 * 1024 * 1024 : 1024 * 1024;
+  const rawBody = method === 'GET' || method === 'HEAD' ? Buffer.alloc(0) : await readBody(req, bodyLimit);
 
   const authError = verify(req, url, rawBody);
   if (authError) {
@@ -1442,7 +1457,7 @@ async function handle(req, res) {
       status: t.status,
       error: t.error ?? '',
       ...(t.progress ? { progress: t.progress } : {}),
-      private_state: t.state,
+      private_state: redactTaskState(t.state),
     });
     return;
   }

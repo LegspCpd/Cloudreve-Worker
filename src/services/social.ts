@@ -155,6 +155,7 @@ export async function handleQqCallback(
   const tokenRes = await fetch(`${QQ_TOKEN}?${tokenBody.toString()}`, {
     method: 'GET',
     headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(15_000),
   });
   if (!tokenRes.ok) {
     throw new AppError(CodeParamErr, `QQ token exchange failed (${tokenRes.status})`);
@@ -169,6 +170,7 @@ export async function handleQqCallback(
   // --- 2. 取 openid / unionid ---
   const meRes = await fetch(`${QQ_ME}?access_token=${encodeURIComponent(accessToken)}&fmt=json`, {
     headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(15_000),
   });
   if (!meRes.ok) {
     throw new AppError(CodeParamErr, `QQ openid fetch failed (${meRes.status})`);
@@ -190,7 +192,7 @@ export async function handleQqCallback(
       `${QQ_USERINFO}?access_token=${encodeURIComponent(accessToken)}` +
         `&oauth_consumer_key=${encodeURIComponent(cfg.appId)}` +
         `&openid=${encodeURIComponent(openid)}`,
-      { headers: { Accept: 'application/json' } },
+      { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(15_000) },
     );
     if (infoRes.ok) {
       const info = (await infoRes.json().catch(() => ({}))) as {

@@ -123,6 +123,8 @@ File management (upload/download, move/copy, rename, delete, recycle bin), share
 
 **Pro features:** writable shares (guests can upload, rename, delete inside a share), share access whitelists (by user / user group), download-disabled shares and writable save-to-drive, paid shares, 2FA re-verification for sensitive actions, OAuth state CSRF protection, WOPI save-as, video first-frame covers, media metadata backfill for existing files.
 
+**Pro group / site switches (aligned with Cloudreve Pro):** group-level `share_free` (group members bypass paid-share purchase), `esclate_anonymity` (allow granting write permission to anonymous visitors), `folder_direct_link` (folder direct links), `migrate_policy` (storage policy migration), `allowed_nodes` / `allow_select_node` (task node allowlist / node selection), `default_pinned` (default pinned shares), `compress_size` / `decompress_size` (archive size caps); site-level `default_symbolics` (initial share shortcuts for new users), `app_feedback` / `app_forum`, announcement. Custom property `user` type, email templates, audit events, SSO, VAS/credits/products/gift codes and the load-balance policy are all wired up.
+
 Writable shares and whitelists are **backend + API only**: the "allow guest upload and editing" switch in share settings exists, but the write buttons on the share page are blocked by two `owned` checks in the official frontend; the whitelist has no settings UI at all. To wire up the UI, see [`patches-optional/`](patches-optional/README.md), which spells out the two lines to change.
 
 **Aligned with upstream `4.20.0` (2026-12-11, `4ed77c12`)**: all features and fixes from 4.15 ~ 4.20 are merged, covering all 24 commits in this upstream release. Frontend baseline synced to `092c1f54`.

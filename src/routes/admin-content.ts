@@ -1372,6 +1372,14 @@ adminContentRoutes.post('/queue/cleanup', async (c) => {
  * 但打包 / 远程下载等任务不会分派到节点 —— 任务都在请求内同步跑完，
  * 节点配置仅对未来扩展生效。
  */
+/** 仅 Admin.Read 的 scope 令牌不回节点的 slave_key（它能伪造主站→节点的签名）。 */
+function isReadOnlyScopeToken(c: Context<AppBindings>): boolean {
+  const ctx = ctxOf(c);
+  return ctx.scopes !== undefined && !ctx.hasScopes(['Admin.Write']);
+}
+function maskSlaveKey<T extends { slave_key: string }>(resp: T, mask: boolean): T {
+  return mask ? { ...resp, slave_key: '' } : resp;
+}
 function nodeToResponse(n: Record<string, unknown>, boundPolicyIds: number[] = []) {
   return {
     id: num(n.id),
@@ -1436,7 +1444,7 @@ adminContentRoutes.post('/node', async (c) => {
   )) as Record<string, unknown>[];
   const bound = await policiesByNode(sql);
   return ok(c, {
-      nodes: rows.map((row) => nodeToResponse(row, bound.get(num(row.id)) ?? [])),
+      nodes: rows.map((row) => maskSlaveKey(nodeToResponse(row, bound.get(num(row.id)) ?? []), isReadOnlyScopeToken(c))),
       pagination: paginationOf(page, pageSize, num(countRows[0]?.total)),
     });
 });
@@ -1448,7 +1456,7 @@ adminContentRoutes.get('/node/:id', async (c) => {
   const node = await loadNode(sql, id);
   if (!node) return fail(c, Err.notFound('Node not found'));
   const bound = await policiesByNode(sql, id);
-  return ok(c, { node: nodeToResponse(node, bound.get(id) ?? []) });
+  return ok(c, { node: maskSlaveKey(nodeToResponse(node, bound.get(id) ?? []), isReadOnlyScopeToken(c)) });
 });
 
 /** 创建 / 更新节点的公共逻辑（`UpsertNodeService`）。 */
