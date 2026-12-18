@@ -34,6 +34,7 @@ import {
   type UploadRequest,
   type UploadSession,
   type UploadedPart,
+  alignChunkSize,
 } from './types';
 
 const encoder = new TextEncoder();
@@ -141,7 +142,7 @@ export class UpyunDriver implements StorageDriver {
 
   constructor(readonly policy: StoragePolicyRow) {
     this.settings = policy.settings ?? {};
-    this.chunkSize = resolveChunkSize(this.settings, 0) || 0;
+    this.chunkSize = resolveChunkSize(this.settings, 0) || 0; // 0 = 单分片，无需对齐
     const endpointRaw = (this.settings.server_side_endpoint || policy.server || 'v0.api.upyun.com').trim();
     this.endpoint = new URL(endpointRaw.includes('://') ? endpointRaw : `https://${endpointRaw}`);
     this.bucket = (policy.bucket_name ?? '').trim();

@@ -204,7 +204,7 @@ check('第五节 #6 allprop 含 Win32 扩展',
 check('第五节 #1 DAV 密码加密失败/缺密钥不再退化为明文',
   (() => {
     const p = read('src/lib/davPassword.ts');
-    return p.includes("if (!secretKey) throw new Error(") && !/catch \{\s*return plain;/.test(p);
+    return p.includes("if (!primary) throw new Error(") && !/catch \{\s*return plain;/.test(p);
   })());
 
 console.log(`\n${pass} passed, ${fail} failed`);

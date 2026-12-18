@@ -118,7 +118,10 @@ try {
   check('第一把 shared 抢到', await locks.acquireDavLock(sql, first));
   check('第二把 shared 可以共存', await locks.acquireDavLock(sql, mk({ scope: 'shared' })));
   check('exclusive 与 shared 冲突', !(await locks.acquireDavLock(sql, mk({ scope: 'exclusive' }))));
-  check('不同 principal 互不影响', await locks.acquireDavLock(sql, mk({ principal: 2, scope: 'exclusive' })));
+  // P2-5：互斥按资源域（realm），不再按 principal —— 同一分享被两个用户挂载时
+  // 共享同一组锁；不同资源域（不同分享 / 不同用户的 my）互不影响。
+  check('同资源域、不同 principal 也互斥（P2-5）', !(await locks.acquireDavLock(sql, mk({ principal: 2, scope: 'exclusive' }))));
+  check('不同资源域互不影响', await locks.acquireDavLock(sql, mk({ principal: 2, scope: 'exclusive', realm: 'share:other' })));
 
   console.log('\n[3] 并发抢锁：只有一个成功');
   await sql(`DELETE FROM key_values`);

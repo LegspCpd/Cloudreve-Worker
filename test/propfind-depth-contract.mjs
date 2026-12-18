@@ -31,9 +31,10 @@ check(
 );
 check("Depth: 0 仍是 0", /depthHeader === '0' \? 0/.test(code));
 
-// --- 2. 递归确实发生（BFS 队列 + 继续下钻）---
+// --- 2. 递归确实发生（BFS 队列 + 层内并发，不是递归）---
 check('存在 infinity 分支', /if \(depth === 'infinity'\)/.test(code));
-check('用队列做 BFS（不是递归）', /const queue: Dir\[\] = \[\]/.test(code) && /queue\.shift\(\)/.test(code));
+check('用队列做 BFS（层内 4 路并发，不是递归）',
+  /const queue: Dir\[\] = \[\]/.test(code) && /queue\.splice\(0, 4\)/.test(code));
 check('子目录会入队', /if \(itemIsDir\)[\s\S]{0,200}queue\.push/.test(code));
 check('遍历所有层而不是固定两层', !/grand\.files/.test(code));
 
@@ -68,10 +69,10 @@ check(
     /davChildHref\(dir\.decoded/.test(code),
 );
 
-// --- 7. 单个子目录读失败不应让整次请求失败 ---
+// --- 7. 单个子目录读失败不应让整次请求失败（并发批内吞掉该目录）---
 check(
-  '子目录 list 失败时 continue 而不是 throw',
-  /catch \{\s*continue; \/\/ 某个子目录读不了/.test(code),
+  '子目录 list 失败时跳过而不是 throw',
+  /catch \{\s*return \{ dir, sub: null, failed: true/.test(code),
 );
 
 // ---------------------------------------------------------------------------

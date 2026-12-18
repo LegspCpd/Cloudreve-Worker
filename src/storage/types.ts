@@ -61,6 +61,11 @@ export interface UploadSession {
   /** 分享上传会话的访客用户 id：分片/取消只能由发起者操作。 */
   visitorId?: number;
   /**
+   * 客户端加密为 AEAD v2（分块 AES-GCM）：密文比明文每 64KiB 多 20 字节，
+   * 分片 Content-Length 与对象总大小都按 aeadCipherLength 校验（S11）。
+   */
+  aeadUpload?: boolean;
+  /**
    * 由哪个从节点发起（`/slave/statelessUpload/prepare` 写入）。
    *
    * 收尾/放弃时校验必须与调用节点一致：节点密钥泄漏的影响面至少要限制在
@@ -214,6 +219,20 @@ export interface StorageDriver {
 export function resolveChunkSize(settings: PolicySetting | null, fallback: number): number {
   const configured = settings?.chunk_size ?? 0;
   return configured > 0 ? configured : fallback;
+}
+
+/**
+ * 分片大小向上对齐到 64KiB（AEAD 帧大小，S11）。
+ *
+ * 客户端加密为分块 AES-GCM 时，前端按 chunk_size 切明文、每片独立加密成
+ * 「完整帧流切片」—— 只有每片起点都落在 64KiB 帧边界上，各片密文才能拼回
+ * 连续帧流。驱动统一在构造时对齐，保证中转/从机侧的 chunk_size 与主站
+ * 下发给客户端的一致（nodeRelay 会把这个值写进 wirePolicy 发给从机）。
+ */
+export function alignChunkSize(size: number): number {
+  if (size <= 0) return size;
+  const FRAME = 64 * 1024;
+  return Math.ceil(size / FRAME) * FRAME;
 }
 
 /** 策略是否开启了「中转上传」（relay=true 时由服务端转发）。 */

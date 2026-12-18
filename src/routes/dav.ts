@@ -39,6 +39,8 @@ import type { FileRow } from '../db/types';
 import type { DavAccountRow } from '../db/repo';
 import { BooleanSet, GroupPermission, FileType } from '../lib/boolset';
 import { parseBasicAuth } from '../lib/basicAuth';
+import { revealDavPassword } from '../lib/davPassword';
+import { joinDavAccountUri } from '../lib/davAccountUri';
 import { coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
 import { sha256Hex } from '../lib/crypto';
 import { RATE_LIMITS, clientIp, clientIpTrusted, hitRateLimit } from '../lib/rateLimit';
@@ -131,8 +133,12 @@ const DAV_PROPFIND_BODY_MAX = 64 * 1024;
  * 回一条流时 Workers 就是分块发出去的 —— 这正是「能列目录、双击文件报错」的
  * 经典成因（错误码 0x800700DF / 0x80070020）。小文件整块读入后响应就带真实
  * Content-Length；大文件仍然流式（Workers 内存有限，几十 MB 的读入会打爆隔离区）。
+ *
+ * P1-2：阈值从 4 MiB 提到 16 MiB（读入 + 拼一次约 32 MiB 峰值，仍在 128 MiB
+ * 隔离区预算内），覆盖绝大多数日常文件；超过 16 MiB 的仍只能流式（平台没有
+ * 固定长度流响应，硬要 Content-Length 就得整文件进内存）。
  */
-const DAV_BUFFER_MAX = 4 * 1024 * 1024;
+const DAV_BUFFER_MAX = 16 * 1024 * 1024;
 
 /** LOCK 能力声明（RFC 4918 §15.10）：exclusive 与 shared 都支持。 */
 const SUPPORTED_LOCK_XML =
@@ -230,40 +236,53 @@ async function cachedDavAccount(
   // 曾有账号被增删/改密（60 秒内）：强制回源，不做读缓存
   const epoch = await coloCacheGetJson<number>(DAV_AUTH_EPOCH_KEY, DAV_AUTH_CACHE_TTL);
   const key = `dav:auth:${await sha256Hex(`${email}\u0000${password}`)}`;
+  const keyMaterial = ctx.settings.davPasswordKeyMaterial;
   if (!epoch) {
     const cached = await coloCacheGetJson<{
       id: number;
       uri: string;
+      uriSecret?: string | null;
       optionsB64: string;
       ownerId: number;
     }>(key, DAV_AUTH_CACHE_TTL);
     if (cached) {
+      // 缓存里只存无密码 URI + 加密封存的分享密码（第五节 #2），每次用时
+      // 解密还原；不在 colo 缓存里落分享密码明文。
+      const sharePwd = cached.uriSecret
+        ? await revealDavPassword(keyMaterial, cached.uriSecret)
+        : null;
       return {
         id: cached.id,
         created_at: new Date(0),
         updated_at: new Date(0),
         deleted_at: null,
         name: '',
-        uri: cached.uri,
+        uri: joinDavAccountUri(cached.uri, sharePwd ?? ''),
+        uri_secret: cached.uriSecret ?? null,
         password: '',
         options: b64ToBytes(cached.optionsB64),
         owner_id: cached.ownerId,
       };
     }
   }
-  const hit = await ctx.davAccounts.byEmailAndPassword(email, password, ctx.settings.secretKey);
+  const hit = await ctx.davAccounts.byEmailAndPassword(email, password, keyMaterial);
   if (!hit) return null;
+  const raws = hit.account;
   await coloCachePutJson(
     key,
     {
-      id: hit.account.id,
-      uri: hit.account.uri,
-      optionsB64: bytesToB64(hit.account.options),
-      ownerId: hit.account.owner_id,
+      id: raws.id,
+      uri: raws.uri,
+      uriSecret: raws.uri_secret,
+      optionsB64: bytesToB64(raws.options),
+      ownerId: raws.owner_id,
     },
     DAV_AUTH_CACHE_TTL,
   );
-  return hit.account;
+  const sharePwd = raws.uri_secret
+    ? await revealDavPassword(keyMaterial, raws.uri_secret)
+    : null;
+  return { ...raws, uri: joinDavAccountUri(raws.uri, sharePwd ?? '') };
 }
 
 davRoutes.use('*', async (c, next) => {
@@ -359,6 +378,18 @@ function accountBasePath(c: AppRequest): string {
   const base = URI.tryParse(davAccountOf(c).uri);
   if (!base || base.elements.length === 0) return '/';
   return `/${base.elements.join('/')}`;
+}
+
+/**
+ * 锁的资源域（P2-5）：同一资源上的锁互斥必须跨账号生效。
+ * 本人的文件系统按用户隔离（`my:<ownerId>`）；分享挂载按**分享本身**
+ * （`share:<shareId>`）—— 两个不同用户挂同一个分享时共享同一组锁。
+ */
+function davLockRealm(c: AppRequest): string {
+  const account = davAccountOf(c);
+  const base = URI.tryParse(account.uri);
+  if (base?.fsType === 'share' && base.id) return `share:${base.id}`;
+  return `my:${account.owner_id}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -759,7 +790,7 @@ davRoutes.on('PROPFIND', '*', async (c) => {
   // 上级目录的 Depth:infinity 锁也会出现在子项的 lockdiscovery 里（RFC 4918 §6.1）。
   // 展示用途，允许 5 秒延迟（走 colo 缓存）；写操作校验永远读 DB。
   // DB 抖动时退化为「看不到锁」，不能让 PROPFIND 整个 500。
-  const activeLocks = await loadDavLocks(ctx.sql, davAccountOf(c).owner_id, true).catch(() => []);
+  const activeLocks = await loadDavLocks(ctx.sql, davLockRealm(c), true).catch(() => []);
   const lockDiscoveryFor = (path: string): string => {
     const covering = activeLocks.filter((l) => lockCovers(l.path, l.depth, path));
     if (covering.length === 0) return '<D:lockdiscovery/>';
@@ -832,40 +863,59 @@ davRoutes.on('PROPFIND', '*', async (c) => {
       }
       let aborted = false;
       // BFS 而不是递归：目录树可能很深，递归会把 Worker 调用栈打爆。
+      //
+      // P2-3：每个目录仍要 1 次（翻页可能多次）fs.list，无法避免逐目录查询；
+      // 但按层内小并发（4 个一起）把 N 次串行往返压成 N/4 轮，边缘在港、
+      // 库在新加坡时一棵 40 目录的树从 12s+ 降到 ~3s，远离 Worker 执行时限。
+      // 超 20000 条仍回 403 明确拒绝（见 PROPFIND_INFINITY_MAX）。
       while (queue.length > 0 && !aborted) {
-        const dir = queue.shift()!;
-        let sub: { files: FileResponse[] } | null;
-        try {
-          // 同样翻页拉满（不能只用一页 2000 条 —— 大子目录会静默漏项）
-          sub = await listDirForPropfind(fs, dir.uri, PROPFIND_MAX);
-        } catch {
-          continue; // 某个子目录读不了（权限/已删）不该让整次 PROPFIND 失败
-        }
-        if (!sub) {
-          aborted = true;
-          break;
-        }
-        for (const item of sub.files) {
-          const itemIsDir = item.type === FileType.Folder;
-          responses.push(
-            davResponseXml({
-              href: davChildHref(dir.decoded, item.name, itemIsDir),
-              displayName: item.name,
-              isCollection: itemIsDir,
-              size: Number(item.size ?? 0),
-              modifiedAt: new Date(item.updated_at ?? Date.now()),
-              ...(item.primary_entity ? { etagSeed: String(item.primary_entity) } : {}),
-              lockDiscovery: lockDiscoveryFor(joinDecoded(dir.decoded, item.name)),
-              query,
-            }),
-          );
-          if (itemIsDir) {
-            queue.push({
-              uri: dir.uri.child(item.name),
-              decoded: joinDecoded(dir.decoded, item.name),
-            });
+        const batch = queue.splice(0, 4);
+        const results = await Promise.all(
+          batch.map(async (dir) => {
+            try {
+              // 同样翻页拉满（不能只用一页 2000 条 —— 大子目录会静默漏项）
+              const sub = await listDirForPropfind(fs, dir.uri, PROPFIND_MAX);
+              return { dir, sub, failed: false as const };
+            } catch {
+              // 某个子目录读不了（权限/已删）不该让整次 PROPFIND 失败
+              return { dir, sub: null, failed: true as const };
+            }
+          }),
+        );
+        for (const r of results) {
+          if (r.failed) continue;
+          const sub = r.sub;
+          if (!sub) {
+            aborted = true;
+            break;
           }
-          if (responses.length > PROPFIND_INFINITY_MAX) { aborted = true; break; }
+          const dir = r.dir;
+          for (const item of sub.files) {
+            const itemIsDir = item.type === FileType.Folder;
+            responses.push(
+              davResponseXml({
+                href: davChildHref(dir.decoded, item.name, itemIsDir),
+                displayName: item.name,
+                isCollection: itemIsDir,
+                size: Number(item.size ?? 0),
+                modifiedAt: new Date(item.updated_at ?? Date.now()),
+                ...(item.primary_entity ? { etagSeed: String(item.primary_entity) } : {}),
+                lockDiscovery: lockDiscoveryFor(joinDecoded(dir.decoded, item.name)),
+                query,
+              }),
+            );
+            if (itemIsDir) {
+              queue.push({
+                uri: dir.uri.child(item.name),
+                decoded: joinDecoded(dir.decoded, item.name),
+              });
+            }
+            if (responses.length > PROPFIND_INFINITY_MAX) {
+              aborted = true;
+              break;
+            }
+          }
+          if (aborted) break;
         }
       }
       if (aborted) {
@@ -1452,7 +1502,7 @@ async function lockedWriteResponse(
 ): Promise<Response | null> {
   const ctx = ctxOf(c);
   // 决定「能不能写」的校验必须读 DB（不走 5 秒展示缓存）。
-  const locks = await loadDavLocks(ctx.sql, davAccountOf(c).owner_id);
+  const locks = await loadDavLocks(ctx.sql, davLockRealm(c));
   if (locks.length === 0) return null;
 
   const lists = parseIfHeader(c.req.header('If'));
@@ -1477,7 +1527,7 @@ async function lockedWriteResponse(
 async function moveLockRoots(c: AppRequest, fromPath: string, toPath: string): Promise<void> {
   if (fromPath === toPath) return;
   const ctx = ctxOf(c);
-  await rebaseDavLocks(ctx.sql, davAccountOf(c).owner_id, fromPath, toPath);
+  await rebaseDavLocks(ctx.sql, davLockRealm(c), fromPath, toPath);
 }
 
 /**
@@ -1524,6 +1574,9 @@ davRoutes.on('LOCK', '*', async (c) => {
   // 目前恒等；显式取同一个源，免得将来改鉴权时一处用 user.id 一处用
   // owner_id 把锁写成孤儿）。
   const principal = davAccountOf(c).owner_id;
+  const realm = davLockRealm(c);
+  // 同一资源域上的所有锁（含其他用户挂同一分享时下的锁，P2-5）；
+  // 每账号上限只数自己名下 / 续期也只认自己的锁。
 
   return withLockQueue(principal, async () => {
     // —— 续期：无实体，token 在 If 头里 ——
@@ -1532,7 +1585,7 @@ davRoutes.on('LOCK', '*', async (c) => {
       for (const list of lists) {
         for (const cond of list.conditions) if (!cond.not && cond.token) tokens.add(cond.token);
       }
-      const hit = (await loadDavLocks(ctx.sql, principal)).find(
+      const hit = (await loadDavLocks(ctx.sql, realm)).find(
         (lock) => tokens.has(lock.token) && lockCovers(lock.path, lock.depth, decodedPath(uri)),
       );
       if (!hit) return c.body(null, 412);
@@ -1546,7 +1599,10 @@ davRoutes.on('LOCK', '*', async (c) => {
     // —— 新建锁 ——
     // 活动锁上限：见 DAV_LOCK_MAX_PER_PRINCIPAL。withLockQueue 已按账号串行，
     // 这里的「读数量再插」不会因为同一账号并发而绕过。
-    if ((await loadDavLocks(ctx.sql, principal)).length >= DAV_LOCK_MAX_PER_PRINCIPAL) {
+    if (
+      (await loadDavLocks(ctx.sql, realm)).filter((l) => l.principal === principal).length >=
+      DAV_LOCK_MAX_PER_PRINCIPAL
+    ) {
       logAudit(ctx, 'dav_lock_limit', ctx.user?.id ?? principal, { limit: DAV_LOCK_MAX_PER_PRINCIPAL });
       return c.body(null, 429);
     }
@@ -1560,6 +1616,17 @@ davRoutes.on('LOCK', '*', async (c) => {
         await fs.create(uri, 'file', { errOnConflict: true });
         file = await fs.mustResolve(uri);
         created = true;
+        // P2-4：LOCK 按 RFC 4918 §7.3 创建的空占位文件，若客户端异常退出永远
+        // 没有内容。打上内部标记，UNLOCK / 过期 / cron 只在「仍为 0 字节且
+        // 无主实体」时回收它（PUT 写入内容后 primary_entity 非空不受影响）。
+        try {
+          await ctx.files.patchProps(file.id, {
+            ...((file.props as Record<string, unknown> | null) ?? {}),
+            _davPlaceholder: true,
+          });
+        } catch {
+          /* 打不上标记就靠过期兜底，不能让 LOCK 失败 */
+        }
       } catch {
         return c.body(null, 409);
       }
@@ -1576,6 +1643,8 @@ davRoutes.on('LOCK', '*', async (c) => {
       scope: info.scope,
       owner: info.owner,
       principal,
+      realm,
+      ...(created ? { createdFileId: file.id } : {}),
       createdAt: now,
       expiresAt: now + ttl * 1000,
     };
@@ -1603,6 +1672,13 @@ davRoutes.on('UNLOCK', '*', async (c) => {
     if (lock.principal !== principal) return c.body(null, 403);
     // CAS 删除：读到之后若被并发续期/改动，value 不匹配 → 409
     if (!(await releaseDavLock(ctx.sql, lock))) return c.body(null, 409);
+    // P2-4：锁释放后回收它创建的空占位文件（仍 0 字节且没有任何内容实体时）
+    if (lock.createdFileId) {
+      const placeholder = await ctx.files.byId(lock.createdFileId).catch(() => null);
+      if (placeholder && placeholder.size === 0 && placeholder.primary_entity === null) {
+        await new FileSystemService(ctx).purgeByIds([placeholder.id]).catch(() => undefined);
+      }
+    }
     return c.body(null, 204);
   });
 });

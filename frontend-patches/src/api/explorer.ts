@@ -515,6 +515,7 @@ export interface CreateViewerSessionService {
 
 export enum EncryptionCipher {
   aes256ctr = "aes-256-ctr",
+  aes256gcmchunked = "aes-256-gcm-chunked",
 }
 
 export interface UploadSessionRequest {
@@ -534,6 +535,9 @@ export interface EncryptMetadata {
   algorithm: EncryptionCipher;
   key_plain_text: string;
   iv: string;
+  /** AEAD v2：格式版本与绑定进 AAD 的文件标识（后端随元数据下发）。 */
+  version?: number;
+  file_id?: string;
 }
 
 export interface UploadCredential {

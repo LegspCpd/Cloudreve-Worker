@@ -33,6 +33,7 @@ import {
   type UploadRequest,
   type UploadSession,
   type UploadedPart,
+  alignChunkSize,
 } from './types';
 
 const OAUTH_GLOBAL = {
@@ -103,7 +104,7 @@ export class OneDriveDriver implements StorageDriver {
     // Graph 基址去掉尾部斜杠
     this.graphBase = (policy.server ?? 'https://graph.microsoft.com/v1.0').replace(/\/+$/, '');
     this.driveResource = (this.settings.od_driver || 'me/drive').replace(/^\/+|\/+$/g, '');
-    this.chunkSize = resolveChunkSize(policy.settings, 50 << 20); // 原版默认 50MB
+    this.chunkSize = alignChunkSize(resolveChunkSize(policy.settings, 50 << 20)); // 原版默认 50MB，向上对齐 64KiB（S11）
 
     let host = '';
     try {

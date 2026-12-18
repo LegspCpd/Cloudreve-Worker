@@ -32,6 +32,13 @@ export interface DavLockRow {
   owner: string;
   /** 属主用户 id：只有本人能续期 / 解锁 */
   principal: number;
+  /**
+   * 资源域（P2-5）：`my:<ownerId>` 或 `share:<shareHashId>`。
+   * 锁互斥按资源而不是按账号：不同用户挂载同一个分享时共享同一组锁。
+   */
+  realm?: string;
+  /** LOCK 在不存在的路径上创建的 0 字节占位文件 id（P2-4 清理用）。 */
+  createdFileId?: number;
   createdAt: number;
   expiresAt: number;
 }
@@ -77,6 +84,7 @@ interface LockMeta {
   depth: LockDepth;
   scope: LockScope;
   principal: number;
+  realm: string;
   expiresAt: number;
 }
 
@@ -86,46 +94,55 @@ function metaOf(lock: DavLockRow): LockMeta {
     depth: lock.depth,
     scope: lock.scope,
     principal: lock.principal,
+    realm: lock.realm ?? '',
     expiresAt: lock.expiresAt,
   };
 }
 
 /**
- * 读活动锁。`useCache` 只给 PROPFIND 的展示用（5 秒 colo 缓存）；
- * 任何会决定「能不能写」的校验都必须 false，否则读到过期视图。
+ * 读活动锁。`scope` 为资源域字符串（`my:<uid>` / `share:<hash>`，P2-5）
+ * 或数字（旧 principal 过滤，保留给测试/兼容）。`useCache` 只给 PROPFIND 的
+ * 展示用（5 秒 colo 缓存）；任何会决定「能不能写」的校验都必须 false。
  */
 export async function loadDavLocks(
   sql: Sql,
-  principal: number | undefined,
+  scope: number | string | undefined,
   useCache = false,
 ): Promise<DavLockRow[]> {
   await ensureTable(sql);
 
-  if (useCache && principal !== undefined) {
-    const cacheKey = `dav_locks:${principal}`;
+  if (useCache && scope !== undefined) {
+    const cacheKey = `dav_locks:${typeof scope}:${scope}`;
     const { coloCacheGetJson, coloCachePutJson } = await import('./coloCache');
     const hit = await coloCacheGetJson<DavLockRow[]>(cacheKey, LIST_CACHE_TTL_S);
     if (hit) return hit;
-    const fresh = await queryLocks(sql, principal);
+    const fresh = await queryLocks(sql, scope);
     await coloCachePutJson(cacheKey, fresh, LIST_CACHE_TTL_S * 2).catch(() => undefined);
     return fresh;
   }
 
-  return queryLocks(sql, principal);
+  return queryLocks(sql, scope);
 }
 
-async function queryLocks(sql: Sql, principal: number | undefined): Promise<DavLockRow[]> {
-  const rows = (principal === undefined
+async function queryLocks(sql: Sql, scope: number | string | undefined): Promise<DavLockRow[]> {
+  const rows = (scope === undefined
     ? await sql`
         SELECT value FROM key_values
         WHERE key LIKE 'dav_lock:%' AND expire_at > now()
       `
-    : await sql`
-        SELECT value FROM key_values
-        WHERE key LIKE 'dav_lock:%'
-          AND expire_at > now()
-          AND (metadata::jsonb->>'principal')::int = ${principal}
-      `) as Array<{ value: string }>;
+    : typeof scope === 'string'
+      ? await sql`
+          SELECT value FROM key_values
+          WHERE key LIKE 'dav_lock:%'
+            AND expire_at > now()
+            AND COALESCE(metadata::jsonb->>'realm', '') = ${scope}
+        `
+      : await sql`
+          SELECT value FROM key_values
+          WHERE key LIKE 'dav_lock:%'
+            AND expire_at > now()
+            AND (metadata::jsonb->>'principal')::int = ${scope}
+        `) as Array<{ value: string }>;
   const out: DavLockRow[] = [];
   const now = Date.now();
   for (const r of rows) {
@@ -178,24 +195,24 @@ export async function acquireDavLock(sql: Sql, lock: DavLockRow): Promise<boolea
        SELECT 1 FROM key_values
        WHERE key LIKE 'dav_lock:%'
          AND expire_at > now()
-         AND (metadata::jsonb->>'principal')::int = $5
+         AND COALESCE(metadata::jsonb->>'realm', '') = $8
          AND (
-           (metadata::jsonb->>'path') = $6::text
+           (metadata::jsonb->>'path') = $5::text
            OR (
              (metadata::jsonb->>'depth') = 'infinity'
-             AND starts_with($6::text, CASE WHEN (metadata::jsonb->>'path') = '/'
+             AND starts_with($5::text, CASE WHEN (metadata::jsonb->>'path') = '/'
                                             THEN '/' ELSE (metadata::jsonb->>'path') || '/' END)
            )
            OR (
-             $7::text = 'infinity'
+             $6::text = 'infinity'
              AND starts_with((metadata::jsonb->>'path'),
-                             CASE WHEN $6::text = '/' THEN '/' ELSE $6::text || '/' END)
+                             CASE WHEN $5::text = '/' THEN '/' ELSE $5::text || '/' END)
            )
          )
-         AND ((metadata::jsonb->>'scope') = 'exclusive' OR $8::text = 'exclusive')
+         AND ((metadata::jsonb->>'scope') = 'exclusive' OR $7::text = 'exclusive')
      )
      RETURNING key`,
-    [lockKey(lock.token), value, meta, expireAt, lock.principal, lock.path, lock.depth, lock.scope],
+    [lockKey(lock.token), value, meta, expireAt, lock.path, lock.depth, lock.scope, lock.realm ?? ''],
   )) as Array<{ key: string }>;
   return rows.length > 0;
 }
@@ -245,11 +262,11 @@ export async function releaseDavLock(sql: Sql, lock: DavLockRow): Promise<boolea
  */
 export async function rebaseDavLocks(
   sql: Sql,
-  principal: number,
+  scope: number | string,
   fromPath: string,
   toPath: string,
 ): Promise<void> {
-  const locks = await loadDavLocks(sql, principal);
+  const locks = await loadDavLocks(sql, scope);
   const prefix = pathPrefix(fromPath);
   for (const lock of locks) {
     if (lock.path !== fromPath && !lock.path.startsWith(prefix)) continue;

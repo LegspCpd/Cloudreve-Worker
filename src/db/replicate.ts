@@ -103,7 +103,18 @@ const TABLES = [
  *
  * 若将来 `key_values` 开始存**不可重建**的业务数据，这条决策必须重审。
  */
-export const NOT_SYNCED_TABLES = ['cron_leases', 'rate_limits', 'key_values'] as const;
+export const NOT_SYNCED_TABLES = [
+  'cron_leases',
+  'rate_limits',
+  'key_values',
+  // S14：上传会话分片进度。主备切换时上传会话本来就是断点续传语义，
+  // 丢掉进度行等于「这一片重传一次」，不值得把进行中的临时状态同步过去。
+  'upload_session_chunks',
+  // S27：refresh token 已用 jti。同步过去会让主备两侧各持一份「已用」记录，
+  // 倒也不会错；但这张表的生命周期 ≤ refresh token TTL，切换窗口内丢掉只会
+  // 让同一 jti 多成功一次（旧 KV 时代本来就是这个语义），不值得常备同步。
+  'used_refresh_tokens',
+] as const;
 
 /** 每批搬多少行。太大 → 单次响应体过大；太小 → subrequest 数上去了。 */
 const CHUNK_ROWS = 500;

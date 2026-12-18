@@ -204,6 +204,16 @@ export class SettingsProvider {
     }
     return key;
   }
+  /**
+   * DAV 账号密码/URI 密钥的封存密钥材料（第五节 #8）：配置了独立
+   * ENCRYPTION_MASTER_KEY 时新封存取它派生（v2），轮换站点 secret_key
+   * 不再让全部 DAV 账号同时失效；否则回落 secret_key（v1）。
+   */
+  get davPasswordKeyMaterial(): { primary: string; legacy: string } {
+    const legacy = this.secretKey;
+    const master = this.env.ENCRYPTION_MASTER_KEY?.trim();
+    return { primary: master || legacy, legacy };
+  }
   get hashIdSalt(): string {
     // 空 salt 会让 hashid 退化成无盐混淆，ID 可被离线枚举。这里没有兜底值
     // （任何固定兜底同样可预测），靠 ensureSettings 补随机值。

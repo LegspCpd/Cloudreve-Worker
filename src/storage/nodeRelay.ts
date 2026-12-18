@@ -37,7 +37,7 @@ import type {
   UploadSession,
   UploadedPart,
 } from './types';
-import { resolveChunkSize } from './types';
+import { alignChunkSize, resolveChunkSize } from './types';
 
 const DEFAULT_CHUNK_SIZE = 25 * 1024 * 1024;
 /** 分片上传不设超时：大文件在慢线路上可能要几分钟 */
@@ -78,7 +78,7 @@ export class NodeRelayDriver implements StorageDriver {
   ) {
     this.settings = policy.settings ?? {};
     this.type = policy.type;
-    this.chunkSize = resolveChunkSize(this.settings, DEFAULT_CHUNK_SIZE);
+    this.chunkSize = alignChunkSize(resolveChunkSize(this.settings, DEFAULT_CHUNK_SIZE));
   }
 
   // -------------------------------------------------------------------------

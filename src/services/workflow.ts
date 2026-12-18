@@ -1025,7 +1025,10 @@ export class WorkflowService {
           policyId: policy.id,
           primaryEntity: entity.id,
         });
-        await this.ctx.entities.linkFile(file.id, entity.id);
+        await this.ctx.entities.linkFile(file.id, entity.id, {
+          ownerId: target.id,
+          amount: Number(obj.size),
+        });
         imported += 1;
       }
 

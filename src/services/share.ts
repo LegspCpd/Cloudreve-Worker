@@ -40,7 +40,7 @@ import {
   Err,
 } from '../lib/errors';
 import { randomString, timingSafeEqual } from '../lib/crypto';
-import { bumpShareEpoch } from '../lib/edgeCacheAuth';
+import { bumpShareEpoch, getShareEpoch } from '../lib/edgeCacheAuth';
 import { ShareReportRepo, type ShareReportStatus } from '../db/shareReport';
 
 export interface ShareCreateParams {
@@ -316,7 +316,7 @@ export class ShareService {
 
     // 分享页的第一个请求，5 条串行查询会直接吃掉 1 秒以上（边缘在港、库在新加坡）。
     // 合成一条 JOIN 查询后只剩 1 次往返。
-    const bundle = await this.ctx.shares.infoBundle(shareId);
+    const bundle = await this.ctx.shares.infoBundle(shareId, await getShareEpoch(this.ctx.env));
     if (!bundle) throw Err.shareNotFound();
     const { share, file, owner, ownerGroup } = bundle;
     if (!file) throw Err.shareNotFound();
@@ -955,7 +955,13 @@ export class ShareService {
         const entities = await this.ctx.entities.listByFile(file!.id);
         for (const e of entities) {
           await this.ctx.entities.retain([e.id]);
-          await this.ctx.entities.linkFile(cloned.id, e.id);
+          // B 只为当前主版本支付了 file.size（S4）：容量归属只记在主实体
+          // 这条关联上，历史版本关联不重复记为 B 的预占，删文件时不会多退。
+          const quota =
+            e.id === file!.primary_entity
+              ? { ownerId: user.id, amount: Number(file!.size) }
+              : undefined;
+          await this.ctx.entities.linkFile(cloned.id, e.id, quota);
         }
         await this.ctx.files.updatePrimaryEntity(cloned.id, file!.primary_entity);
       }

@@ -24,6 +24,7 @@ import {
   type UploadRequest,
   type UploadSession,
   type UploadedPart,
+  alignChunkSize,
 } from './types';
 
 /** R2 的 public 域名不需要编码整段路径，逐段编码即可。 */
@@ -69,7 +70,7 @@ export class R2Driver implements StorageDriver {
   ) {
     this.settings = policy.settings ?? {};
     // R2 multipart 要求除最后一片外每片不小于 5MB，默认取 25MB（与原版 S3 驱动一致）。
-    this.chunkSize = Math.max(5 * 1024 * 1024, resolveChunkSize(policy.settings, 25 << 20));
+    this.chunkSize = alignChunkSize(Math.max(5 * 1024 * 1024, resolveChunkSize(policy.settings, 25 << 20)));
   }
 
   private get bucket(): R2Bucket {

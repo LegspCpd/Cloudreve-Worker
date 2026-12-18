@@ -36,6 +36,7 @@ import {
   type UploadRequest,
   type UploadSession,
   type UploadedPart,
+  alignChunkSize,
 } from './types';
 
 // ---------------------------------------------------------------------------
@@ -129,7 +130,7 @@ export class S3CompatibleDriver implements StorageDriver {
   ) {
     this.type = typeOverride ?? policy.type;
     this.settings = policy.settings ?? {};
-    this.chunkSize = Math.max(5 * 1024 * 1024, resolveChunkSize(this.settings, 25 << 20));
+    this.chunkSize = alignChunkSize(Math.max(5 * 1024 * 1024, resolveChunkSize(this.settings, 25 << 20)));
     // 七牛官方兼容文档给的访问形式是 path-style
     // （`https://s3.<region>.qiniucs.com/<bucket>/<key>`），virtual-host 形态
     // 吃不到 `*.qiniucs.com` 的通配证书；管理员没显式设置时按 path-style 走。

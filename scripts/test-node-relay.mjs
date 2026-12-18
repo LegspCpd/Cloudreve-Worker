@@ -141,7 +141,8 @@ async function main() {
     const meta = { siteId: 'site-id-123', siteUrl: 'https://pan.example.com', version: '4.20.0' };
     const driver = new NodeRelayDriver(policy, async () => ({ node, meta }));
 
-    eq('chunkSize 取策略设置', driver.chunkSize, 50);
+    // chunk_size 向上对齐到 64KiB（S11：客户端 AEAD 分片必须对齐帧边界）
+    eq('chunkSize 取策略设置并向上对齐 64KiB', driver.chunkSize, 65536);
     eq('下载直连节点（不中转）', driver.capabilities().proxyRequired, false);
 
     // ---------------------------------------------------------------- 分片上传
@@ -155,7 +156,7 @@ async function main() {
       entityId: 20,
       savePath: 'uploads/1/demo/file.txt',
       size: payload.length,
-      chunkSize: 50,
+      chunkSize: 65536,
       parts: [],
       chunksReceived: [],
       callbackSecret: 's',
@@ -170,11 +171,12 @@ async function main() {
       mimeType: 'text/plain',
       overwrite: false,
     });
-    eq('token 返回的分片大小', cred.chunk_size, 50);
+    eq('token 返回的分片大小', cred.chunk_size, 65536);
     eq('token 走中转（无直传地址）', cred.upload_urls, undefined);
 
-    await driver.writeChunk(session, 0, new Blob([payload.subarray(0, 50)]).stream(), 50);
-    await driver.writeChunk(session, 1, new Blob([payload.subarray(50)]).stream(), 50);
+    // chunk_size 对齐到 65536 后整个 100B 文件就是 1 片（agent 按 chunkSize
+    // 计算总片数并写偏移）。
+    await driver.writeChunk(session, 0, new Blob([payload]).stream(), payload.length);
 
     const onDisk = await fsp.readFile(path.join(dataDir, session.savePath));
     check('两个分片按偏移拼成完整文件', onDisk.equals(payload), `落盘 ${onDisk.length} B`);
@@ -264,7 +266,10 @@ async function main() {
     check('密钥不对时从机拒绝建会话', rejected);
   } finally {
     agent.kill();
-    if (failures.length > 0) {
+    if (process.env.NODE_RELAY_DEBUG) {
+      console.log('\n从机日志：');
+      console.log(agentLog.join('').split('\n').slice(-40).join('\n'));
+    } else if (failures.length > 0) {
       console.log('\n从机日志：');
       console.log(agentLog.join('').split('\n').slice(-20).join('\n'));
     }

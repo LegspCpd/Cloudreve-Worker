@@ -97,6 +97,7 @@ import {
   MetadataSharedRedirect,
   MetadataUploadSessionID,
 } from '../lib/sysmeta';
+import { getShareEpoch } from '../lib/edgeCacheAuth';
 import { isShareInvalid, shareAclAllows, type ShareAcl } from './share-rules';
 import { publish } from './events';
 import { RATE_LIMITS, hitRateLimit } from '../lib/rateLimit';
@@ -478,7 +479,7 @@ export class FileSystemService {
 
     // 分享 / 文件 / 属主 / 属主组一次 JOIN 取齐：原来是 4 条串行查询，
     // 在「边缘在港、库在新加坡」的部署下每次分享访问白付 3 次往返。
-    const bundle = await this.ctx.shares.infoBundle(shareId);
+    const bundle = await this.ctx.shares.infoBundle(shareId, await getShareEpoch(this.ctx.env));
     if (!bundle) throw Err.shareNotFound();
     const { share, file: root, owner, ownerGroup } = bundle;
     // 上游 PR #3524：属主当前所属组失去 Share 权限位时分享失效
@@ -2224,6 +2225,16 @@ export class FileSystemService {
     if (ids.length === 0) return;
 
     const entities = await this.ctx.entities.listByFiles(ids);
+    // 容量退款按**每条 文件↔实体 关联**上记录的付款人退（S4）：共享实体
+    // 被多份文件引用时，各自删除时各自退自己的预占，不再只在实体引用归零时
+    // 按 entity.created_by 退一份（转存方永远退不回来、原件属主可能多退）。
+    const linkQuotas = await this.ctx.entities.linkQuotasByFiles(ids);
+    const refundByUser = new Map<number, number>();
+    for (const q of linkQuotas) {
+      if (q.ownerId != null && q.amount > 0) {
+        refundByUser.set(q.ownerId, (refundByUser.get(q.ownerId) ?? 0) + q.amount);
+      }
+    }
     await this.ctx.metadata.removeAllForFiles(ids);
     const garbage = await this.ctx.entities.release(entities.map((e) => e.id));
 
@@ -2233,14 +2244,10 @@ export class FileSystemService {
       const policies = await this.ctx.policies.byIds(policyIds);
       const policyById = new Map(policies.map((p) => [p.id, p]));
       const sourcesByPolicy = new Map<number, string[]>();
-      const refundByUser = new Map<number, number>();
       for (const entity of garbage) {
         const sources = sourcesByPolicy.get(entity.storage_policy_entities) ?? [];
         sources.push(entity.source);
         sourcesByPolicy.set(entity.storage_policy_entities, sources);
-        if (entity.created_by) {
-          refundByUser.set(entity.created_by, (refundByUser.get(entity.created_by) ?? 0) + Number(entity.size));
-        }
       }
       for (const [policyId, sources] of sourcesByPolicy) {
         const policy = policyById.get(policyId);
@@ -2255,10 +2262,10 @@ export class FileSystemService {
           // 物理删除失败不回滚数据库，留待人工清理（原版同样容忍）
         }
       }
-      for (const [uid, delta] of refundByUser) {
-        await this.ctx.users.addStorage(uid, -delta);
-      }
       await this.ctx.entities.hardDelete(garbage.map((e) => e.id));
+    }
+    for (const [uid, delta] of refundByUser) {
+      await this.ctx.users.addStorage(uid, -delta);
     }
 
     // 先删直链（外键约束：direct_links.file_id → files.id）
@@ -2379,7 +2386,8 @@ export class FileSystemService {
     const target = entities.find((e) => e.id === versionId);
     if (!target) throw new AppError(CodeEntityNotExist, 'Entity not exist');
 
-    await this.ctx.entities.unlinkFile(file.id, target.id);
+    // 版本删除按关联的容量归属退款（S4），不再按 entity.created_by。
+    const quota = await this.ctx.entities.unlinkFile(file.id, target.id);
     // 原版在实体仍是「未完成上传」状态时，会顺带清掉文件上的上传会话标记
     if (target.upload_session_id !== null) {
       await this.ctx.metadata.remove(file.id, MetadataUploadSessionID);
@@ -2393,9 +2401,9 @@ export class FileSystemService {
       } catch {
         // 物理删除失败不回滚数据库（与原版一致，留待人工清理）
       }
-      if (entity.created_by) {
-        await this.ctx.users.addStorage(entity.created_by, -Number(entity.size));
-      }
+    }
+    if (quota?.ownerId && quota.amount > 0) {
+      await this.ctx.users.addStorage(quota.ownerId, -quota.amount);
     }
     await this.ctx.entities.hardDelete(garbage.map((e) => e.id));
   }

@@ -16,6 +16,7 @@ export interface DavLockRow {
   scope: LockScope;
   owner: string;
   principal: number;
+  realm?: string;
   createdAt: number;
   expiresAt: number;
 }
@@ -38,13 +39,15 @@ function alive(lock: DavLockRow): boolean {
 
 export async function loadDavLocks(
   _sql: unknown,
-  principal: number | undefined,
+  scope: number | string | undefined,
   _useCache = false,
 ): Promise<DavLockRow[]> {
   const out: DavLockRow[] = [];
   for (const lock of locks.values()) {
     if (!alive(lock)) continue;
-    if (principal !== undefined && lock.principal !== principal) continue;
+    if (typeof scope === 'string') {
+      if ((lock.realm ?? '') !== scope) continue;
+    } else if (scope !== undefined && lock.principal !== scope) continue;
     out.push({ ...lock });
   }
   return out;
@@ -58,7 +61,8 @@ export async function readDavLock(_sql: unknown, token: string): Promise<DavLock
 export async function acquireDavLock(_sql: unknown, lock: DavLockRow): Promise<boolean> {
   for (const existing of locks.values()) {
     if (!alive(existing)) continue;
-    if (existing.principal !== lock.principal) continue;
+    // P2-5：互斥按资源域（同一分享跨用户共享锁），不再按 principal 隔离
+    if ((existing.realm ?? '') !== (lock.realm ?? '')) continue;
     const overlap =
       lockCovers(existing.path, existing.depth, lock.path) ||
       lockCovers(lock.path, lock.depth, existing.path);
@@ -88,13 +92,15 @@ export async function releaseDavLock(_sql: unknown, lock: DavLockRow): Promise<b
 
 export async function rebaseDavLocks(
   _sql: unknown,
-  principal: number,
+  scope: number | string,
   fromPath: string,
   toPath: string,
 ): Promise<void> {
   const prefix = pathPrefix(fromPath);
   for (const lock of Array.from(locks.values())) {
-    if (lock.principal !== principal) continue;
+    if (typeof scope === 'string') {
+      if ((lock.realm ?? '') !== scope) continue;
+    } else if (lock.principal !== scope) continue;
     if (lock.path !== fromPath && !lock.path.startsWith(prefix)) continue;
     locks.set(lock.token, { ...lock, path: `${toPath}${lock.path.slice(fromPath.length)}` });
   }

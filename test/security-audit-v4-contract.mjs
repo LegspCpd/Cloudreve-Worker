@@ -85,7 +85,7 @@ check('S12 meta === null fail-closed（对象不存在不能转正）',
   uploadSrc.includes('Uploaded object is missing at the storage backend'));
 check('S12 1MB 容差仅 OneDrive（S3/R2 必须精确相等）',
   uploadSrc.includes("const isOneDrive = session.policy?.type === PolicyType.OneDrive;") &&
-  uploadSrc.includes('if (!isOneDrive || Math.abs(meta.size - session.size) > 1024 * 1024) {'));
+  uploadSrc.includes('if (!isOneDrive || Math.abs(meta.size - expectedStoredSize) > 1024 * 1024) {'));
 
 // --- S13 videocover MIME 白名单 ---
 check('S13 /videocover 只接受 image/* MIME',

@@ -50,7 +50,7 @@ import {
   encryptStream, newEncryptMetadata, randomEncryptMetadata, resolveFileKey,
   deriveFileMasterKey, wrapEncryptMetadata,
 } from '../lib/encCrypto';
-import { aeadCipherLength, encryptAeadStream } from '../lib/encAead';
+import { AEAD_CHUNK_SIZE, aeadCipherLength, encryptAeadStream } from '../lib/encAead';
 import { extOf } from './savepath';
 import { isRelayEnabled, type UploadedPart, type UploadSession } from '../storage/types';
 import { publish } from './events';
@@ -258,10 +258,11 @@ export class UploadService {
       originPath: this.dirPathOf(parentUri),
     });
 
-    // 客户端加密：策略开启 encryption 且前端声明支持 AES-256-CTR 时，生成每文件
-    // 随机密钥 + IV，回传前端供 EncryptedBlob 流式加密（密文才落存储）；
-    // 同一份密钥材料落 entities.enc_meta，下载时据此还原明文。
-    // 密钥只存本仓库数据库，与存储后端（OneDrive/S3/R2）分离，存储方读不到明文。
+    // 客户端加密：策略开启 encryption 且前端声明支持时，生成每文件随机密钥 + IV
+    // 回传前端供 EncryptedBlob 流式加密（密文才落存储）；同一份密钥材料落
+    // entities.enc_meta，下载时据此还原明文。
+    // S11：新上传默认选 AEAD v2（分块 AES-GCM，带完整性）；前端只声明 CTR 或
+    // 开关关闭时才回落 CTR。算法必须与前端能力一致，否则前端解不了/加不了。
     // ⚠️ 必须与前端触发条件一致：上游 `base.ts` 只在非 relay 策略下才把文件包成
     // EncryptedBlob（relay 走 Worker 中转，不加密）。若这里对 relay 也生成密钥并
     // 标记加密，下载端会把明文当密文解 → 乱码。所以 relay 策略一律不加密。
@@ -269,23 +270,18 @@ export class UploadService {
       policy.settings?.relay === true ||
       policy.type === PolicyType.Upyun ||
       (policy.type === PolicyType.S3 && !policy.access_key);
-    let encryptMeta: EncryptMetadata | undefined;
-    const wantsEncryption =
+    const supported = Array.isArray(params.encryptionSupported) ? params.encryptionSupported : [];
+    const wantAead =
       !policyRelay &&
       policy.settings?.encryption === true &&
-      Array.isArray(params.encryptionSupported) &&
-      params.encryptionSupported.includes(EncryptionCipher.Aes256Ctr);
-    if (wantsEncryption) {
-      encryptMeta = randomEncryptMetadata();
-    }
-    // 前端要明文密钥做客户端加密（response.encrypt_metadata 原样回传），
-    // 但库里只存信封加密后的版本 —— DB 泄露不再直接得到文件密钥。
-    const encMasterKey = encryptMeta
-      ? await deriveFileMasterKey(this.ctx.env, this.ctx.settings.secretKey)
-      : null;
-    const encMetaJson = encryptMeta && encMasterKey
-      ? JSON.stringify(await wrapEncryptMetadata(encryptMeta, encMasterKey))
-      : null;
+      this.ctx.settings.getBool('encryption_aead_v2', true) &&
+      supported.includes(EncryptionCipher.Aes256GcmChunked);
+    const wantCtr =
+      !policyRelay &&
+      policy.settings?.encryption === true &&
+      supported.includes(EncryptionCipher.Aes256Ctr);
+    const willEncrypt = wantAead || wantCtr;
+    const useAead = wantAead;
 
     // 目标文件行：已存在则复用（新增版本），否则先建占位
     let fileRow: FileRow;
@@ -294,8 +290,8 @@ export class UploadService {
       fileRow = existing;
       newFileCreated = false;
       // 新版本改用（或去掉）加密时，同步文件的加密标志
-      if (Boolean(existing.encrypted) !== Boolean(encryptMeta)) {
-        await this.ctx.files.setEncrypted(existing.id, Boolean(encryptMeta));
+      if (Boolean(existing.encrypted) !== willEncrypt) {
+        await this.ctx.files.setEncrypted(existing.id, Boolean(willEncrypt));
       }
     } else {
       // 并发安全：同一文件被两个上传会话同时拖入同一目录时，第一个 INSERT
@@ -307,14 +303,28 @@ export class UploadService {
         parentId: parent.id,
         size: params.size,
         policyId: policy.id,
-        encrypted: Boolean(encryptMeta),
+        encrypted: willEncrypt,
       });
       fileRow = res.row;
       newFileCreated = res.created;
-      if (!newFileCreated && Boolean(fileRow.encrypted) !== Boolean(encryptMeta)) {
-        await this.ctx.files.setEncrypted(fileRow.id, Boolean(encryptMeta));
+      if (!newFileCreated && Boolean(fileRow.encrypted) !== willEncrypt) {
+        await this.ctx.files.setEncrypted(fileRow.id, Boolean(willEncrypt));
       }
     }
+
+    // 元数据在文件行确定后生成：AEAD v2 的 AAD 里绑定 file_id（服务端解密按
+    // 元数据里的 file_id 构造 AAD，必须与加密时一致）。
+    const encryptMeta: EncryptMetadata | undefined = willEncrypt
+      ? newEncryptMetadata(String(fileRow.id), useAead)
+      : undefined;
+    // 前端要明文密钥做客户端加密（response.encrypt_metadata 原样回传），
+    // 但库里只存信封加密后的版本 —— DB 泄露不再直接得到文件密钥。
+    const encMasterKey = encryptMeta
+      ? await deriveFileMasterKey(this.ctx.env, this.ctx.settings.secretKey)
+      : null;
+    const encMetaJson = encryptMeta && encMasterKey
+      ? JSON.stringify(await wrapEncryptMetadata(encryptMeta, encMasterKey))
+      : null;
 
     // ⚠️ 上传也要让目录列表缓存失效。createSession 在**这一步**就把文件行写进
     // 库了（不是等到最后一片上传完），所以不失效的话，页面上看不到刚建的文件，
@@ -353,6 +363,7 @@ export class UploadService {
       viaShare: opts.viaShare === true,
       ...(opts.shareUri ? { shareUri: opts.shareUri } : {}),
       ...(opts.visitorId !== undefined ? { visitorId: opts.visitorId } : {}),
+      ...(useAead ? { aeadUpload: true } : {}),
       ...(opts.nodeId ? { nodeId: opts.nodeId } : {}),
     };
 
@@ -374,6 +385,17 @@ export class UploadService {
     // 否则密文无法按单流解密。常规驱动 (5/10 MiB) 本来就对齐，这里只作兜底。
     if (encryptMeta && session.chunkSize > 0 && session.chunkSize % 16 !== 0) {
       session.chunkSize = Math.max(16, Math.floor(session.chunkSize / 16) * 16);
+    }
+    // AEAD v2 每帧 64KiB 明文 + 20 字节密文开销：分片必须对齐帧边界，否则
+    // 前端切出来的密文片拼不回连续帧流（S11）。向上取整到 64KiB 的倍数，
+    // 常见驱动（5/25/50 MiB）本来就对齐，这里只兜底自定义的非对齐值。
+    if (
+      encryptMeta?.algorithm === EncryptionCipher.Aes256GcmChunked &&
+      session.chunkSize > 0 &&
+      session.chunkSize % AEAD_CHUNK_SIZE !== 0
+    ) {
+      session.chunkSize =
+        Math.ceil(session.chunkSize / AEAD_CHUNK_SIZE) * AEAD_CHUNK_SIZE;
     }
 
     await this.saveSession(session);
@@ -514,7 +536,11 @@ export class UploadService {
       throw new AppError(CodeInvalidChunkIndex, 'Invalid chunk index');
     }
 
-    const expected = this.expectedChunkLength(session, index);
+    const expectedPlain = this.expectedChunkLength(session, index);
+    // AEAD v2 分片存的是密文（每 64KiB 明文多 20 字节帧开销）；分片起点按
+    // chunk_size 对齐到 64KiB 帧边界，所以每片密文长度 = aeadCipherLength(明文)。
+    const expected =
+      expectedPlain !== null && session.aeadUpload ? aeadCipherLength(expectedPlain) : expectedPlain;
     if (expected !== null && contentLength !== expected) {
       throw new AppError(
         CodeInvalidContentLength,
@@ -525,20 +551,19 @@ export class UploadService {
     const driver = this.ctx.driverFor(session.policy);
     const part = await driver.writeChunk(session, index, body, contentLength);
 
-    if (part) {
-      session.parts = [...(session.parts ?? []).filter((p) => p.partNumber !== part.partNumber), part];
-    }
-    session.chunksReceived = Array.from(new Set([...(session.chunksReceived ?? []), index]));
+    // S14：分片到达状态落库（主键 (session_id, chunk_index) 原子 upsert），
+    // 不再对 KV 里的整份会话 JSON 做「读 → 改 parts/chunksReceived → 整份写回」。
+    // 并发分片各写各的行，不会互相覆盖丢失完成度，也不会丢 multipart 的 part etag。
+    await this.recordSessionChunk(session.id, index, part);
 
-    if (this.isUploadComplete(session)) {
+    if (await this.isUploadComplete(session)) {
       await this.finishUpload(session);
       // 上传成功后**只清 KV 会话**，绝不能走 `discardSession` ——
       // 那会把刚转正的实体和文件行一起删掉（见该方法注释）。
       await this.deleteSessionRecord(sessionId);
       return;
     }
-
-    await this.saveSession(session);
+    // 会话本体（策略、savePath、过期时间等）建会话时写一次即只读，这里不再写回。
   }
 
   /**
@@ -593,13 +618,49 @@ export class UploadService {
     return isLast ? session.size - index * session.chunkSize : session.chunkSize;
   }
 
-  private isUploadComplete(session: UploadSession): boolean {
-    const totalChunks = session.chunkSize <= 0 ? 1 : Math.max(1, Math.ceil(session.size / session.chunkSize));
-    const received = new Set(session.chunksReceived ?? []);
-    for (let i = 0; i < totalChunks; i++) {
+  private isUploadCompleteTotal(session: UploadSession): number {
+    return session.chunkSize <= 0 ? 1 : Math.max(1, Math.ceil(session.size / session.chunkSize));
+  }
+
+  private async isUploadComplete(session: UploadSession): Promise<boolean> {
+    const total = this.isUploadCompleteTotal(session);
+    const received = new Set(await this.loadSessionChunkIndexes(session.id));
+    for (let i = 0; i < total; i++) {
       if (!received.has(i)) return false;
     }
     return true;
+  }
+
+  /** 记一片到达（part 为 multipart 驱动返回的 etag；单块/中转驱动为 null）。 */
+  private async recordSessionChunk(
+    sessionId: string,
+    index: number,
+    part: UploadedPart | null,
+  ): Promise<void> {
+    await this.ctx.sql`
+      INSERT INTO upload_session_chunks (session_id, chunk_index, part)
+      VALUES (${sessionId}, ${index}, ${part ? JSON.stringify(part) : null}::jsonb)
+      ON CONFLICT (session_id, chunk_index) DO UPDATE SET
+        part = COALESCE(EXCLUDED.part, upload_session_chunks.part)
+    `;
+  }
+
+  private async loadSessionChunkIndexes(sessionId: string): Promise<number[]> {
+    const rows = (await this.ctx.sql`
+      SELECT chunk_index FROM upload_session_chunks WHERE session_id = ${sessionId}
+    `) as Array<{ chunk_index: number | string }>;
+    return rows.map((r) => Number(r.chunk_index));
+  }
+
+  private async loadSessionParts(sessionId: string): Promise<UploadedPart[]> {
+    const rows = (await this.ctx.sql`
+      SELECT part FROM upload_session_chunks
+      WHERE session_id = ${sessionId} AND part IS NOT NULL
+      ORDER BY chunk_index ASC
+    `) as Array<{ part: unknown }>;
+    return rows.map((r) =>
+      (typeof r.part === 'string' ? JSON.parse(r.part) : r.part) as UploadedPart,
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -625,6 +686,10 @@ export class UploadService {
     const prev = session.fileId ? await this.ctx.files.byId(session.fileId) : null;
     const hadContent = prev?.primary_entity != null;
 
+    // 分片状态不在 KV 会话里（S14），收尾前从 DB 取回 multipart 的 part 列表。
+    const storedParts = await this.loadSessionParts(session.id);
+    if (storedParts.length > 0) session.parts = storedParts;
+
     await driver.completeUpload(session);
 
     // 哨兵式校验：远端对象必须存在，且大小与声明一致（原版 CodeMetaMismatch）。
@@ -633,16 +698,21 @@ export class UploadService {
     // 是 OneDrive/SharePoint 的适配，却对所有驱动生效，S3/R2 的尺寸精确可控。
     // 现在：对象不存在 → 拒；非 OneDrive 必须精确相等；网络/驱动错误仍不阻断。
     const isOneDrive = session.policy?.type === PolicyType.OneDrive;
+    // AEAD 密文对象按帧多 20 字节/64KiB；实体 size 仍是明文大小（下载端据此
+    // 算 Range / Content-Length），但存储对象的大小必须按密文公式核对。
+    const expectedStoredSize = session.aeadUpload
+      ? aeadCipherLength(session.size)
+      : session.size;
     try {
       const meta = await driver.meta(session.savePath);
       if (meta === null) {
         throw new AppError(CodeMetaMismatch, 'Uploaded object is missing at the storage backend');
       }
-      if (session.size > 0 && meta.size !== session.size) {
-        if (!isOneDrive || Math.abs(meta.size - session.size) > 1024 * 1024) {
+      if (session.size > 0 && meta.size !== expectedStoredSize) {
+        if (!isOneDrive || Math.abs(meta.size - expectedStoredSize) > 1024 * 1024) {
           throw new AppError(
             CodeMetaMismatch,
-            `File size mismatch: expected ${session.size}, got ${meta.size}`,
+            `File size mismatch: expected ${expectedStoredSize}, got ${meta.size}`,
           );
         }
       }
@@ -691,8 +761,8 @@ export class UploadService {
           SELECT 1 / (CASE WHEN (SELECT count(*) FROM reserved) = 1 THEN 1 ELSE 0 END) AS ok
         `,
         sql`
-          INSERT INTO file_entities (file_id, entity_id)
-          VALUES (${session.fileId}, ${session.entityId})
+          INSERT INTO file_entities (file_id, entity_id, quota_owner, quota_amount)
+          VALUES (${session.fileId}, ${session.entityId}, ${session.uid}, ${session.size})
           ON CONFLICT DO NOTHING
         `,
         sql`
@@ -816,7 +886,15 @@ export class UploadService {
     const toCap = versions.slice(max);
     if (toCap.length === 0) return;
 
-    for (const e of toCap) await this.ctx.entities.unlinkFile(fileId, e.id);
+    // 幂等重试时可能已 unlink 过/不存在（quota 为 null），退款按关联上记录的
+    // 付款人（S4），不按 entity.created_by（共享实体可能记在别人名下）。
+    const refund = new Map<number, number>();
+    for (const e of toCap) {
+      const quota = await this.ctx.entities.unlinkFile(fileId, e.id);
+      if (quota?.ownerId && quota.amount > 0) {
+        refund.set(quota.ownerId, (refund.get(quota.ownerId) ?? 0) + quota.amount);
+      }
+    }
 
     const garbage = await this.ctx.entities.release(toCap.map((e) => e.id));
     for (const entity of garbage) {
@@ -826,9 +904,9 @@ export class UploadService {
       } catch {
         // 物理删除失败不回滚数据库（与原版一致，留待人工清理）
       }
-      if (entity.created_by) {
-        await this.ctx.users.addStorage(entity.created_by, -Number(entity.size));
-      }
+    }
+    for (const [uid, amount] of refund) {
+      await this.ctx.users.addStorage(uid, -amount);
     }
     await this.ctx.entities.hardDelete(garbage.map((e) => e.id));
   }
@@ -987,6 +1065,9 @@ export class UploadService {
       await this.ctx.files.updateSize(file.id, Number(file.size));
       this.ctx.throwCapacity();
     }
+    // 这条版本的容量记在 actorId 名下（S4）：删版本/删文件按关联退款，
+    // 不再按 entity.created_by 退给上传另一份共享实体的人。
+    await this.ctx.entities.setLinkQuota(file.id, entity.id, actorId, length);
 
     // 新旧实体同在一张 file_entities 里，按版本保留策略裁剪（与上传提交同一条路径）
     await this.capVersionEntities(file.id, file.owner_id, file.name);
@@ -1118,6 +1199,10 @@ export class UploadService {
 
   private async deleteSessionRecord(sessionId: string): Promise<void> {
     await kvFor(this.ctx.env, 'upload').delete(`${SESSION_PREFIX}${sessionId}`);
+    // 分片进度行跟着会话一起清（失败不阻断取消/收尾；过期行由 cron 兜底清）。
+    await this.ctx.sql`
+      DELETE FROM upload_session_chunks WHERE session_id = ${sessionId}
+    `.catch(() => undefined);
   }
 }
 

@@ -143,6 +143,16 @@ async function runCronTasksInner(env: Env): Promise<void> {
     console.error('rate limit cleanup failed', describeError(e));
   }
 
+  // 3a. 过期 refresh 已用标记 / 上传分片进度（S27/S14）。
+  //     上传会话 KV 过期后，分片行也要清；保留 2 天宽限（会话最长 24h）。
+  try {
+    const sql = getSql(env);
+    await sql('DELETE FROM used_refresh_tokens WHERE expires_at < now()');
+    await sql(`DELETE FROM upload_session_chunks WHERE created_at < now() - interval '2 days'`);
+  } catch (e) {
+    console.error('refresh/upload session state cleanup failed', describeError(e));
+  }
+
   // 3b. 过期 WebDAV 锁。原来只在 LOCK/UNLOCK 时顺手清一次，没人再碰那个
   // 目录的锁就一直躺着；定时清一遍，key_values 不会随历史锁无限长大。
   try {
@@ -150,6 +160,27 @@ async function runCronTasksInner(env: Env): Promise<void> {
     await sql(`DELETE FROM key_values WHERE key LIKE 'dav_lock:%' AND expire_at <= now()`);
   } catch (e) {
     console.error('dav lock cleanup failed', describeError(e));
+  }
+
+  // 3c. P2-4：LOCK 无人认领的空占位文件（异常退出的 Office/Explorer 留下的）。
+  //     只清 1 小时前、仍 0 字节且没有内容实体的 _davPlaceholder 文件；
+  //     PUT 写过内容后 primary_entity 非空，不会被误删。
+  try {
+    const sql = getSql(env);
+    const rows = (await sql`
+      SELECT id FROM files
+       WHERE props->>'_davPlaceholder' = 'true'
+         AND size = 0
+         AND primary_entity IS NULL
+         AND updated_at < now() - interval '1 hour'
+       LIMIT 200
+    `) as Array<{ id: number | string }>;
+    if (rows.length > 0 && cronCtx) {
+      await new FileSystemService(cronCtx).purgeByIds(rows.map((r) => Number(r.id)));
+      console.log(`dav placeholder cleanup: removed ${rows.length} empty lock placeholder(s)`);
+    }
+  } catch (e) {
+    console.error('dav placeholder cleanup failed', describeError(e));
   }
 
   // 4. 从节点任务状态同步。没有从节点的部署这一步是零查询（LIKE 匹配为空）。

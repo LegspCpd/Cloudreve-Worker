@@ -54,6 +54,12 @@ const INTENTIONALLY_SKIPPED = {
   rate_limits: '窗口很短的计数，同步只会让限速短时失准',
   // KV 兜底表：键值语义，内容随部署环境而异（含自举标记/会话）
   key_values: 'KV 兜底存储，内容与具体部署环境绑定',
+  // S14：上传会话的分片进度。进行中的上传本来就是断点续传语义，
+  // 切换后丢进度 = 那一片重传一次；同步进行中的临时状态得不偿失。
+  upload_session_chunks: '上传分片进度，会话过期后由 cron 清理',
+  // S27：refresh 已用 jti。生命周期 ≤ refresh TTL；切换窗口内丢失只会让
+  // 同一 jti 多成功一次（旧 KV 时代同语义），不值得常备同步。
+  used_refresh_tokens: 'refresh token 已用标记，短生命周期',
 };
 
 // 4) 逐个比对

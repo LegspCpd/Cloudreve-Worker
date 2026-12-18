@@ -61,7 +61,8 @@ check('M7 refresh 检查复用并吊销全会话',
   userSvc.includes('refresh_token_reuse_detected') &&
   userSvc.includes('if (claims.jti)'));
 check('M7 轮换标记 TTL 覆盖 token 剩余有效期',
-  userSvc.includes('expirationTtl: Math.max(60, (claims.exp ?? Math.floor(Date.now() / 1000)) - Math.floor(Date.now() / 1000))'));
+  userSvc.includes('expirationTtl: ttl') &&
+  userSvc.includes('ON CONFLICT (jti) DO NOTHING'));
 
 // --- M8 支付 / 礼品卡 ---
 const paySvc = read('src/services/payment.ts');

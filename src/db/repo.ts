@@ -21,7 +21,7 @@ import type {
   UserWithGroup,
 } from './types';
 import { uuidv4 } from '../lib/crypto';
-import { verifyDavPassword } from '../lib/davPassword';
+import { verifyDavPassword, type DavPasswordKey } from '../lib/davPassword';
 import { escapeLike, type MetaFilter, type SearchFilters } from '../lib/searchQuery';
 import { coloCacheDelete, coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
 import { normalizeNodeRow } from './nodes';import { MetadataExpectedCollectTime } from '../lib/sysmeta';
@@ -2360,17 +2360,73 @@ export class EntityRepo {
     return rows.map(normalizeEntity);
   }
 
-  async linkFile(fileId: number, entityId: number): Promise<void> {
+  /**
+   * 建立 文件 ↔ 实体 关联。可顺带记录这条关联对应的容量预占（S4：
+   * `quota_owner` = 实际被扣容量的用户，`quota_amount` = 金额）。
+   * 不传 quota 表示这条关联不单独记账（复制/符号等复用场景）。
+   */
+  async linkFile(
+    fileId: number,
+    entityId: number,
+    quota?: { ownerId: number; amount: number },
+  ): Promise<void> {
     await this.sql`
-      INSERT INTO file_entities (file_id, entity_id) VALUES (${fileId}, ${entityId})
+      INSERT INTO file_entities (file_id, entity_id, quota_owner, quota_amount)
+      VALUES (${fileId}, ${entityId}, ${quota?.ownerId ?? null}, ${quota?.amount ?? 0})
       ON CONFLICT DO NOTHING
     `;
   }
 
-  async unlinkFile(fileId: number, entityId: number): Promise<void> {
+  /** 关联建好后再补记容量归属（overwriteContent 先建链、预占成功后再记账）。 */
+  async setLinkQuota(
+    fileId: number,
+    entityId: number,
+    ownerId: number,
+    amount: number,
+  ): Promise<void> {
     await this.sql`
-      DELETE FROM file_entities WHERE file_id = ${fileId} AND entity_id = ${entityId}
+      UPDATE file_entities
+         SET quota_owner = ${ownerId}, quota_amount = ${amount}
+       WHERE file_id = ${fileId} AND entity_id = ${entityId}
     `;
+  }
+
+  /**
+   * 删除关联并返回它的容量归属（没有记账记录时返回 null）。
+   * 版本裁剪 / 删除版本时据此退款给真正付款的人，而不是 entity.created_by。
+   */
+  async unlinkFile(
+    fileId: number,
+    entityId: number,
+  ): Promise<{ ownerId: number | null; amount: number } | null> {
+    const rows = (await this.sql`
+      DELETE FROM file_entities
+       WHERE file_id = ${fileId} AND entity_id = ${entityId}
+      RETURNING quota_owner, quota_amount
+    `) as Array<{ quota_owner: number | null; quota_amount: number | string }>;
+    if (!rows[0]) return null;
+    return {
+      ownerId: rows[0].quota_owner !== null ? toNum(rows[0].quota_owner) : null,
+      amount: toNum(rows[0].quota_amount),
+    };
+  }
+
+  /** 批量取待删文件关联上的容量归属（purgeBatch 退款用）。 */
+  async linkQuotasByFiles(
+    fileIds: number[],
+  ): Promise<Array<{ fileId: number; entityId: number; ownerId: number | null; amount: number }>> {
+    if (fileIds.length === 0) return [];
+    const rows = (await this.sql`
+      SELECT file_id, entity_id, quota_owner, quota_amount
+        FROM file_entities
+       WHERE file_id = ANY(${fileIds}::int[])
+    `) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      fileId: toNum(r.file_id),
+      entityId: toNum(r.entity_id),
+      ownerId: r.quota_owner !== null ? toNum(r.quota_owner) : null,
+      amount: toNum(r.quota_amount),
+    }));
   }
 }
 
@@ -2399,7 +2455,7 @@ export class ShareRepo {
    * 又查一遍 owner，共 5 次数据库往返。边缘在香港、库在新加坡，一次往返
    * 200~300ms，分享页光这一个接口就 1.1s。合成一条 JOIN 后只剩 1 次。
    */
-  async infoBundle(id: number): Promise<{
+  async infoBundle(id: number, shareEpoch = '0'): Promise<{
     share: ShareRow;
     file: FileRow | null;
     owner: UserRow | null;
@@ -2412,7 +2468,9 @@ export class ShareRepo {
     // **remain_downloads 的陈旧值不影响正确性**：限次预占走的是
     // reserveShareDownload 的原子 UPDATE（见 services/share.ts），它读的是库
     // 里的真实值，不看这里的缓存快照。缓存只用于「展示与准入判定」。
-    const cacheKey = `sharebundle:${id}`;
+    // S7：键里带全局分享版本号（KV 级，分享写操作 bump），跨 colo 的旧快照
+    // 立即不再被命中，而不是只在本 colo coloCacheDelete 后等 15s TTL。
+    const cacheKey = `sharebundle:${id}:${shareEpoch}`;
     const hit = await coloCacheGetJson<Record<string, unknown>>(cacheKey, 15);
     if (hit) {
       return {
@@ -3111,7 +3169,10 @@ export interface DavAccountRow {
   updated_at: Date;
   deleted_at: Date | null;
   name: string;
+  /** 去掉分享密码的账号 URI（密码加密封存在 uri_secret）。 */
   uri: string;
+  /** 原 URI userinfo 里的分享密码（`enc:v2:`/`enc:v1:` 封存；无则 null）。 */
+  uri_secret: string | null;
   password: string;
   options: Uint8Array;
   owner_id: number;
@@ -3125,6 +3186,10 @@ function normalizeDavAccount(r: Record<string, unknown>): DavAccountRow {
     deleted_at: toDate(r.deleted_at),
     name: String(r.name ?? ''),
     uri: String(r.uri ?? ''),
+    uri_secret:
+      r.uri_secret === null || r.uri_secret === undefined || r.uri_secret === ''
+        ? null
+        : String(r.uri_secret),
     password: String(r.password ?? ''),
     options:
       r.options instanceof Uint8Array
@@ -3156,12 +3221,13 @@ export class DavAccountRepo {
     ownerId: number;
     name: string;
     uri: string;
+    uriSecret?: string | null;
     password: string;
     options: Uint8Array;
   }): Promise<DavAccountRow> {
     const rows = (await this.sql`
-      INSERT INTO dav_accounts (name, uri, password, options, owner_id)
-      VALUES (${args.name}, ${args.uri}, ${args.password}, ${args.options}, ${args.ownerId})
+      INSERT INTO dav_accounts (name, uri, uri_secret, password, options, owner_id)
+      VALUES (${args.name}, ${args.uri}, ${args.uriSecret ?? null}, ${args.password}, ${args.options}, ${args.ownerId})
       RETURNING *
     `) as Record<string, unknown>[];
     await bumpDavAuthEpoch();
@@ -3196,10 +3262,11 @@ export class DavAccountRepo {
 
   async update(
     id: number,
-    patch: { name: string; uri: string; options: Uint8Array },
+    patch: { name: string; uri: string; uriSecret?: string | null; options: Uint8Array },
   ): Promise<DavAccountRow> {
     const rows = (await this.sql`
       UPDATE dav_accounts SET name = ${patch.name}, uri = ${patch.uri},
+                              uri_secret = ${patch.uriSecret ?? null},
                               options = ${patch.options}, updated_at = now()
       WHERE id = ${id} AND deleted_at IS NULL
       RETURNING *
@@ -3227,7 +3294,7 @@ export class DavAccountRepo {
   async byEmailAndPassword(
     email: string,
     password: string,
-    secretKey: string,
+    secretKey: DavPasswordKey,
   ): Promise<{ account: DavAccountRow } | null> {
     if (!email) return null;
     const rows = (await this.sql`

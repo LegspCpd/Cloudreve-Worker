@@ -20,7 +20,8 @@ import { URI } from '../services/uri';
 import { AppError, Err } from '../lib/errors';
 import { BooleanSet, GroupPermission } from '../lib/boolset';
 import { randomString } from '../lib/crypto';
-import { revealDavPassword, sealDavPassword } from '../lib/davPassword';
+import { revealDavPassword, sealDavPassword, type DavPasswordKey } from '../lib/davPassword';
+import { joinDavAccountUri, splitDavAccountUri } from '../lib/davAccountUri';
 import type { HashIDCodec } from '../lib/hashid';
 import type { DavAccountRow } from '../db/repo';
 
@@ -70,14 +71,25 @@ function davOptionsFrom(
  * 字段，用户抄进 MT管理器 / RaiDrive。只回哈希等于让人拿一串十六进制去登录，
  * 必然 401（2026-10-26 的故障之一）。
  */
-async function davAccountToResponse(codec: HashIDCodec, row: DavAccountRow, secretKey: string) {
+async function davAccountToResponse(
+  codec: HashIDCodec,
+  row: DavAccountRow,
+  keyMaterial: DavPasswordKey,
+) {
   const bs = row.options instanceof Uint8Array ? new BooleanSet(row.options) : new BooleanSet();
-  const password = await revealDavPassword(secretKey, row.password);
+  const password = await revealDavPassword(keyMaterial, row.password);
+  // 第五节 #2：分享密码加密封存在 uri_secret，库里 uri 字段不含明文；
+  // 展示/连接信息用还原后的完整 URI（含分享密码），与旧响应形状一致。
+  const uriSecret = row.uri_secret
+    ? await revealDavPassword(keyMaterial, row.uri_secret)
+    : null;
+  const uri = joinDavAccountUri(row.uri, uriSecret ?? '');
   return {
     id: codec.encodeDavAccountID(row.id),
     created_at: row.created_at.toISOString(),
     name: row.name,
-    uri: row.uri,
+    uri,
+    ...(row.uri_secret && uriSecret === null ? { uri_secret_error: 'secret_rotated' } : {}),
     // 解密失败（secret_key 轮换过、数据损坏）时不能只回空串：用户抄一个空密码
     // 去连，客户端报「密码无效」，看不出是服务端解不开。带上标记让前端提示
     // 重新生成，同时保持 password 仍是字符串，旧客户端不受影响。
@@ -120,7 +132,9 @@ devicesRoutes.get('/dav', async (c) => {
   const hasMore = (page + 1) * pageSize < total;
   return ok(c, {
       accounts: await Promise.all(
-        accounts.map((a) => davAccountToResponse(ctx.codec, a, ctx.settings.secretKey)),
+        accounts.map((a) =>
+          davAccountToResponse(ctx.codec, a, ctx.settings.davPasswordKeyMaterial),
+        ),
       ),
       pagination: {
         page,
@@ -149,20 +163,25 @@ devicesRoutes.put('/dav', async (c) => {
     if (!ctx.groupPermissions.enabled(GroupPermission.WebDAV)) {
       throw new AppError(40007, 'WebDAV is not enabled for this user group');
     }
-    validateDavUri(body.uri);
+    const split = splitDavAccountUri(body.uri);
+    validateDavUri(split.uri);
+    const keyMaterial = ctx.settings.davPasswordKeyMaterial;
     // 密码生成一次，回显给用户；库里存加密后的形态（密钥来自站点 secret_key），
     // 这样设置页的「连接信息」还能把明文显示出来给用户抄，而单拖库解不开
     const plain = randomString(32);
     const account = await ctx.davAccounts.create({
       ownerId: ctx.user.id,
       name: body.name,
-      uri: body.uri,
-      password: await sealDavPassword(ctx.settings.secretKey, plain),
+      uri: split.uri,
+      uriSecret: split.password
+        ? await sealDavPassword(keyMaterial, split.password)
+        : null,
+      password: await sealDavPassword(keyMaterial, plain),
       options: davOptionsFrom(body, ctx.groupPermissions.enabled(GroupPermission.WebDAVProxy)),
     });
     logAudit(ctx, 'webdav_account_create', ctx.user.id, { name: body.name });
     return ok(c, {
-      ...(await davAccountToResponse(ctx.codec, account, ctx.settings.secretKey)),
+      ...(await davAccountToResponse(ctx.codec, account, keyMaterial)),
       password: plain,
     });
   } catch (e) {
@@ -188,15 +207,29 @@ devicesRoutes.patch('/dav/:id', async (c) => {
   try {
     const existing = await ctx.davAccounts.byIdAndUser(id, ctx.user.id);
     if (!existing) throw new AppError(40004, 'Account not exist');
-    validateDavUri(body.uri);
+    const split = splitDavAccountUri(body.uri);
+    validateDavUri(split.uri);
+    const keyMaterial = ctx.settings.davPasswordKeyMaterial;
+    // 分享密码（若有）从 URI 拆出来重新加密封存；请求没带密码但账号原本有
+    // 且仍是同一个分享时沿用旧密文（前端表单拿到的 uri 已还原出密码，
+    // 正常会重新带上；这里兜底旧客户端/手工调用）。
+    let uriSecret: string | null = null;
+    if (split.password) {
+      uriSecret = await sealDavPassword(keyMaterial, split.password);
+    } else if (existing.uri_secret) {
+      const oldId = URI.tryParse(existing.uri)?.id;
+      const newId = URI.tryParse(split.uri)?.id;
+      if (oldId && oldId === newId) uriSecret = existing.uri_secret;
+    }
     // 更新不改密码；proxy 开关更新时沿用创建时的权限校验
     const account = await ctx.davAccounts.update(id, {
       name: body.name,
-      uri: body.uri,
+      uri: split.uri,
+      uriSecret,
       options: davOptionsFrom(body, ctx.groupPermissions.enabled(GroupPermission.WebDAVProxy)),
     });
     logAudit(ctx, 'webdav_account_update', ctx.user.id, { name: body.name });
-    return ok(c, await davAccountToResponse(ctx.codec, account, ctx.settings.secretKey));
+    return ok(c, await davAccountToResponse(ctx.codec, account, keyMaterial));
   } catch (e) {
     return fail(c, e);
   }

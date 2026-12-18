@@ -588,9 +588,29 @@ export class UserService {
     // （root_token_id 进黑名单），新旧两条全部作废，逼攻击者重新登录。
     if (claims.jti) {
       const sessionKv = kvFor(this.ctx.env, 'session');
-      const reuse = await sessionKv.get(`${UsedRefreshPrefix}${claims.jti}`);
-      if (reuse) {
-        const nowSec = Math.floor(Date.now() / 1000);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const ttl = Math.max(60, (claims.exp ?? nowSec + 3600) - nowSec);
+      // S27：已用标记不能靠 KV 的 get-then-put（并发两个刷新请求都读到未使用、
+      // 各自签发一对新 token）。用 DB 主键的 INSERT ... ON CONFLICT DO NOTHING
+      // 做原子首用判定：只有一个请求能插入成功，另一个返回 0 行即视为重放。
+      // 顺带保留旧 KV 标记的读/写：滚动发布期间旧 isolate 还会写它，读它保证
+      // 部署前后已轮换过的旧 token 仍然识别为复用。
+      const legacyReuse = await sessionKv
+        .get(`${UsedRefreshPrefix}${claims.jti}`)
+        .catch(() => null);
+      let inserted: Array<{ jti: string }> = [];
+      try {
+        inserted = (await this.ctx.sql`
+          INSERT INTO used_refresh_tokens (jti, expires_at)
+          VALUES (${claims.jti}, ${new Date((nowSec + ttl) * 1000).toISOString()}::timestamptz)
+          ON CONFLICT (jti) DO NOTHING
+          RETURNING jti
+        `) as Array<{ jti: string }>;
+      } catch (e) {
+        // 判定不可用不能放行：刷新 token 重放等于把它变成长期有效凭证
+        throw new AppError(50005, 'Could not validate refresh token replay state', e);
+      }
+      if (legacyReuse || inserted.length === 0) {
         await sessionKv.put(`${RevokeTokenPrefix}${claims.root_token_id}`, '1', {
           expirationTtl: Math.max(60, (claims.exp ?? nowSec + 3600) - nowSec),
         });
@@ -599,9 +619,9 @@ export class UserService {
         });
         throw new AppError(40020, 'Invalid refresh token');
       }
-      await sessionKv.put(`${UsedRefreshPrefix}${claims.jti}`, '1', {
-        expirationTtl: Math.max(60, (claims.exp ?? Math.floor(Date.now() / 1000)) - Math.floor(Date.now() / 1000)),
-      });
+      await sessionKv
+        .put(`${UsedRefreshPrefix}${claims.jti}`, '1', { expirationTtl: ttl })
+        .catch(() => undefined);
     }
 
     // OAuth 客户端的 refresh token：grant 必须仍然有效（用户/管理员撤销后
