@@ -247,6 +247,8 @@ export const MAX_FILE_NAME_LENGTH = 255;
 export function validateName(name: string): string | null {
   if (!name) return 'File name cannot be empty';
   if (name.includes('\0')) return 'File name cannot contain NUL';
+  // 控制字符（含 \t \r \n）会破坏 WebDAV XML、日志与下游 HTTP 头，一律拒绝。
+  if (/[\x00-\x1f\x7f]/.test(name)) return 'File name cannot contain control characters';
   if (name.length > MAX_FILE_NAME_LENGTH) {
     return `File name is too long, maximum length is ${MAX_FILE_NAME_LENGTH}`;
   }
