@@ -6,7 +6,7 @@ import { GroupPermission } from "../../../../api/user";
 import Boolset from "../../../../util/boolset";
 import SizeInput from "../../../Common/SizeInput";
 import { DenseFilledTextField } from "../../../Common/StyledComponents";
-import SettingForm, { ProChip } from "../../../Pages/Setting/SettingForm";
+import SettingForm from "../../../Pages/Setting/SettingForm";
 import { NoMarginHelperText, SettingSection, SettingSectionContent } from "../../Settings/Settings";
 import { AnonymousGroupID } from "../GroupRow";
 import { GroupSettingContext } from "./GroupSettingWrapper";
@@ -84,6 +84,16 @@ const UploadDownloadSection = () => {
       setGroup((p: GroupEnt) => ({
         ...p,
         permissions: new Boolset(p.permissions).set(GroupPermission.unique_direct_link, !e.target.checked).toString(),
+      }));
+    },
+    [setGroup],
+  );
+
+  const onFolderDirectLinkChange = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      setGroup((p: GroupEnt) => ({
+        ...p,
+        settings: { ...p.settings, folder_direct_link: e.target.checked },
       }));
     },
     [setGroup],
@@ -192,6 +202,20 @@ const UploadDownloadSection = () => {
             </Collapse>
           </>
         )}
+        <SettingForm lgWidth={5}>
+          <FormControl fullWidth>
+            <FormControlLabel
+              control={
+                <Switch
+                  checked={values?.settings?.folder_direct_link ?? false}
+                  onChange={onFolderDirectLinkChange}
+                />
+              }
+              label={t("group.folderDirectLink")}
+            />
+            <NoMarginHelperText>{t("group.folderDirectLinkDes")}</NoMarginHelperText>
+          </FormControl>
+        </SettingForm>
         <SettingForm lgWidth={5} title={t("group.downloadSpeedLimit")}>
           <FormControl fullWidth>
             <SizeInput

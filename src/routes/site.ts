@@ -587,6 +587,9 @@ siteRoutes.get('/config/:section', async (c) => {
       return ok(c, {
         app_promotion: s.getBool('show_app_promotion', false),
         desktop_app_promotion: s.getBool('show_desktop_app_promotion', false),
+        // Pro：App 设置页反馈/论坛链接
+        app_feedback: s.get('app_feedback', ''),
+        app_forum: s.get('app_forum', ''),
       }) as never;
 
     case 'thumb':

@@ -714,10 +714,6 @@ export class DownloadService {
     }
     const entity = await this.ctx.entities.byId(file.primary_entity);
     if (!entity) return { url: '', expires: null };
-    // 加密实体不生成缩略图：存储后端里的密文无法被原生缩略图/Image Resizing 解码。
-    if (entity.enc_meta) {
-      return { url: '', expires: null };
-    }
 
     // 用户主动禁用缩略图（前端「重置/禁用缩略图」写 `thumb:disabled` 元数据，
     // 上游 thumbnail.go:97 同款语义）：禁用后一律回空 —— 前端据 metadata
@@ -747,8 +743,10 @@ export class DownloadService {
       if (!inExtList || !withinSize) return { url: '', expires: null };
     }
 
-    // 驱动自带的原生缩略图（OneDrive 等）优先
-    const native = await driver.thumb(entity.source, 'large').catch(() => null);
+    // 驱动自带的原生缩略图（OneDrive 等）优先；加密实体后端看到的是密文，跳过原生缩略图。
+    const native = entity.enc_meta
+      ? null
+      : await driver.thumb(entity.source, 'large').catch(() => null);
     if (native) return { url: native, expires: null };
 
     const clampDim = (n: number): number =>
@@ -800,14 +798,18 @@ export class DownloadService {
     if (!isImage) return { url: '', expires: null };
 
     const ttl = this.ctx.settings.getInt('entity_url_default_ttl', 3600);
-    const src = await driver
-      .source(entity.source, {
-        expire: Date.now() + ttl * 1000,
-        isDownload: false,
-        displayName: file.name,
-        speed: 0,
-      })
-      .catch(() => null);
+    // 加密实体：用带签名的解密代理地址作为缩略图源，Image Resizing 拿到的是明文；
+    // 否则直接交给驱动签发原始对象地址。
+    const src = entity.enc_meta
+      ? await this.buildProxyUrl(entity.id, file.name, expires, false, 0).catch(() => null)
+      : await driver
+          .source(entity.source, {
+            expire: Date.now() + ttl * 1000,
+            isDownload: false,
+            displayName: file.name,
+            speed: 0,
+          })
+          .catch(() => null);
     if (!src) return { url: '', expires: null };
 
     // 缩略图 URL 原来漏传 expires，sign() 默认 0 = 永久可重放。
@@ -830,6 +832,13 @@ export class DownloadService {
       const file = await this.fs.mustResolve(uri);
       if (file.owner_id !== user.id && !this.ctx.isAdmin) {
         throw new AppError(CodeOwnerOnly, 'Only owner or administrator can perform this action');
+      }
+      // Pro 组级设置 folder_direct_link：允许为目录生成直链。
+      if (file.type === FileType.Folder && !this.ctx.groupSettingBool('folder_direct_link', false)) {
+        throw new AppError(
+          CodeNoPermissionErr,
+          'Folder direct links are not enabled for your group',
+        );
       }
       const link = await this.ctx.directLinks.create(file.id, file.name, speed);
       logAudit(this.ctx, 'get_direct_link', user.id, { name: file.name });
@@ -879,6 +888,100 @@ export class DownloadService {
     const link = await this.ctx.directLinks.byId(id);
     if (!link) throw new AppError(404, 'Direct link not found');
     return this.resolveDirectLinkTarget(link.id, link.file_id, link.speed, method);
+  }
+
+  /**
+   * Pro 目录直链：返回目录浏览 HTML（null = 目标不是目录，调用方按普通文件直链处理）。
+   *
+   * 目录直链忽略文件权限设置（官方 Pro `folderDirectLink`），但属主状态、属主组
+   * `source_batch` 与 `folder_direct_link` 开关仍会校验；子路径用 `?p=a/b` 传递，
+   * 逐段按名字解析，拒绝 `..` / `.` / 路径穿越。
+   */
+  async tryFolderDirectLink(
+    linkHashId: string,
+    relPath = '',
+    method: 'GET' | 'HEAD' = 'GET',
+  ): Promise<string | null> {
+    const id = this.ctx.codec.decodeSourceLinkID(linkHashId);
+    if (id === null) return null;
+    const link = await this.ctx.directLinks.byId(id);
+    if (!link) return null;
+    const root = await this.ctx.files.byId(link.file_id);
+    if (!root) return null;
+    if (root.type !== FileType.Folder) return null;
+    if (root.file_children === null && root.name !== '') {
+      throw new AppError(404, 'Direct link not found');
+    }
+    const owner = root.owner_id ? await this.ctx.users.byId(root.owner_id) : null;
+    if (!owner || owner.status !== 'active') {
+      throw new AppError(404, 'Direct link not found');
+    }
+    const ownerGroup = owner.group_users ? await this.ctx.groups.byId(owner.group_users) : null;
+    if (
+      !ownerGroup ||
+      !ownerGroup.settings ||
+      (ownerGroup.settings.source_batch ?? 0) <= 0 ||
+      ownerGroup.settings.folder_direct_link !== true
+    ) {
+      throw new AppError(404, 'Direct link not found');
+    }
+
+    // 解析子目录路径（逐段按名字向下，拒绝 .. / . / 空段）
+    let current = root;
+    if (relPath) {
+      const segments = relPath.split('/').filter((s) => s.length > 0);
+      for (const seg of segments) {
+        if (seg === '.' || seg === '..') throw new AppError(404, 'Direct link not found');
+        const next = await this.ctx.files.childByName(current.id, seg);
+        if (!next || next.type !== FileType.Folder) {
+          throw new AppError(404, 'Direct link not found');
+        }
+        current = next;
+      }
+    }
+
+    if (method !== 'HEAD') await this.ctx.directLinks.incrementDownloads(id);
+
+    const listed = await this.ctx.files.list({
+      parentId: current.id,
+      ownerId: root.owner_id,
+      page: 0,
+      pageSize: 1000,
+      orderBy: 'name',
+      orderDirection: 'asc',
+    });
+
+    const esc = (s: string): string =>
+      s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const base = this.ctx.settings.siteUrl.replace(/\/+$/, '');
+    const expiresAt = Math.floor(Date.now() / 1000) + 3600;
+    const rows: string[] = [];
+    for (const child of listed.files) {
+      const childPath = relPath ? `${relPath}/${child.name}` : child.name;
+      if (child.type === FileType.Folder) {
+        rows.push(
+          `<li><a href="/f/${encodeURIComponent(linkHashId)}/${encodeURIComponent(child.name)}?p=${encodeURIComponent(childPath)}">${esc(child.name)}/</a></li>`,
+        );
+        continue;
+      }
+      if (!child.primary_entity) {
+        rows.push(`<li>${esc(child.name)}</li>`);
+        continue;
+      }
+      const entity = await this.ctx.entities.byId(child.primary_entity);
+      if (!entity) {
+        rows.push(`<li>${esc(child.name)}</li>`);
+        continue;
+      }
+      const proxy = await this.buildProxyUrl(entity.id, child.name, expiresAt, true, 0);
+      rows.push(
+        `<li><a href="${esc(proxy.replace(base, ''))}">${esc(child.name)}</a> (${Number(child.size ?? 0)} bytes)</li>`,
+      );
+    }
+    return (
+      `<!doctype html><html><head><meta charset="utf-8"><title>${esc(current.name || '/')}</title></head>` +
+      `<body><h1>${esc(current.name || '/')}</h1><ul>${rows.join('')}</ul></body></html>`
+    );
   }
 
   /**

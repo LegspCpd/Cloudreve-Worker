@@ -123,6 +123,8 @@ Cloudreve v4 的后端，用 TypeScript 照着重写，跑在 Cloudflare Workers
 
 **Pro 功能：** 可写分享（访客在分享里上传、改名、删除）、分享访问白名单（按用户/用户组）、分享禁下载与可写转存、付费分享、2FA 敏感操作二次验证、OAuth state 防 CSRF、WOPI 另存为、视频首帧封面、存量文件媒体元数据补扫。
 
+**Pro 组级 / 站点级开关（已对齐官方 Pro）：** 组级 `share_free`（无需购买访问付费分享）、`esclate_anonymity`（允许向匿名访客授予写权限）、`folder_direct_link`（目录直链）、`migrate_policy`（存储策略转移）、`allowed_nodes` / `allow_select_node`（任务可用节点与自选节点）、`default_pinned`（默认固定分享）、`compress_size` / `decompress_size`（压缩/解压大小上限）；站点级 `default_symbolics`（新用户初始分享快捷方式）、`app_feedback` / `app_forum`、公告。自定义属性 `user` 类型、邮件模板、审计事件、SSO、VAS/积分/商品/礼品卡、负载均衡策略等 Pro 入口均已接通。
+
 可写分享和白名单**只有后端和 API**：分享设置里的「允许访客上传与编辑」开关是现成的，但分享页的写按钮被官方前端两处 `owned` 判断挡住；白名单连设置界面都没有。要接界面看 [`patches-optional/`](patches-optional/README.md)，里面写了改哪两行。
 
 **对齐上游 `4.20.0`（2026-12-11，`4ed77c12`）**：4.15 ~ 4.20 的功能与修复全部并入，覆盖上游这一版的 24 个提交。前端基线同步到 `092c1f54`。

@@ -409,10 +409,20 @@ const permLinkHandler = async (c: AppRequest) => {
   const service = new FileSystemService(ctx);
   const download = new DownloadService(ctx, service);
   try {
-    const target = await download.visitDirectLink(
+    const method = c.req.method === 'HEAD' ? 'HEAD' : 'GET';
+    // Pro 目录直链：目标是目录时渲染目录浏览页（null 表示普通文件直链）。
+    const folderHtml = await download.tryFolderDirectLink(
       c.req.param('id') ?? '',
-      c.req.method === 'HEAD' ? 'HEAD' : 'GET',
+      c.req.query('p') ?? '',
+      method,
     );
+    if (folderHtml !== null) {
+      c.header('Cache-Control', 'no-store');
+      if (method === 'HEAD') return c.body(null, 200);
+      c.header('Content-Type', 'text/html; charset=utf-8');
+      return c.body(folderHtml, 200);
+    }
+    const target = await download.visitDirectLink(c.req.param('id') ?? '', method);
     // 上游 PR #3524：禁止客户端缓存重定向。否则属主权限被撤销后，访问过
     // 的浏览器仍可凭缓存的 302 跳到旧签名地址，绕过服务端的重新校验。
     c.header('Cache-Control', 'no-store');

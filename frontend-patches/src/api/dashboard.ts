@@ -63,6 +63,14 @@ export interface GroupSetting {
   redirected_source?: boolean;
   /** 组级 WebDAV 只读（edge 自建，issue #3409） */
   dav_readonly?: boolean;
+  // Pro 组级能力（对齐官方 Pro）
+  share_free?: boolean;
+  esclate_anonymity?: boolean;
+  folder_direct_link?: boolean;
+  migrate_policy?: boolean;
+  allowed_nodes?: number[];
+  allow_select_node?: boolean;
+  default_pinned?: number[];
 }
 
 export interface AdminListGroupResponse {

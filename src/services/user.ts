@@ -11,8 +11,11 @@
 import { AppContext } from './context';
 import { logAudit } from './audit';
 import { warmUserCache } from './userCache';
+import { FileSystemService } from './fs';
+import { URI } from './uri';
+import { MetadataSharedOwner, MetadataSharedRedirect } from '../lib/sysmeta';
 import type { GroupRow, StoragePolicyRow, UserRow, UserWithGroup } from '../db/types';
-import { BooleanSet, GroupPermission } from '../lib/boolset';
+import { BooleanSet, FileType, GroupPermission } from '../lib/boolset';
 import {
   AppError,
   Code2FACodeErr,
@@ -322,7 +325,21 @@ export class UserService {
       res.email = user.email;
       res.status = user.status;
       res.preferred_theme = settings.preferred_theme;
-      res.pined = settings.pined;
+      // Pro 组级设置 default_pinned：用户组默认固定分享（数字 ID 列表）。
+      // 与用户自己固定的分享合并去重；默认项不写入用户 settings，因此用户无法取消。
+      const pinned = [...((settings.pined as { uri: string; name?: string }[] | undefined) ?? [])];
+      const defaultPinned = Array.isArray(g?.settings?.default_pinned) ? g!.settings!.default_pinned! : [];
+      for (const rawId of defaultPinned) {
+        const sid = Number(rawId);
+        if (!Number.isInteger(sid) || sid <= 0) continue;
+        const share = await this.ctx.shares.byId(sid);
+        if (!share) continue;
+        const uri = `cloudreve://${this.ctx.codec.encodeShareID(share.id)}@share`;
+        if (pinned.some((p) => p.uri === uri)) continue;
+        const file = share.file_shares != null ? await this.ctx.files.byId(share.file_shares) : null;
+        pinned.push({ uri, ...(file?.name ? { name: file.name } : {}) });
+      }
+      res.pined = pinned.length ? pinned : undefined;
       res.language = settings.email_language;
       res.disable_view_sync = settings.disable_view_sync;
       res.share_links_in_profile = settings.share_links_in_profile;
@@ -827,6 +844,9 @@ export class UserService {
     // 默认分享（官方 Pro「Default Shares」）：把站点配置的分享挂到新用户的
     // 「分享给我」，注册完就能看到站方推荐的资源。失败不阻断注册。
     await this.seedDefaultShares(user.id);
+    // 默认分享快捷方式（官方 Pro「初始分享快捷方式」default_symbolics）：
+    // 在用户根目录创建指向站点配置分享的符号链接条目。
+    await this.seedDefaultSymbolics(user, group);
 
     logAudit(this.ctx, 'user_signup', user.id, { email: normalized });
     if (needActivation) {
@@ -910,6 +930,57 @@ export class UserService {
     } catch (e) {
       // 与初始文件夹同理：挂载失败不该让注册回滚
       console.error('seedDefaultShares failed', e);
+    }
+  }
+
+  /**
+   * 给新用户创建「默认分享快捷方式」（对标官方 Pro `default_symbolics`）。
+   *
+   * 站点设置 `default_symbolics` 是一组分享数字 ID（或 hashid）。在用户根目录
+   * 为每个分享创建一个符号链接条目：`sys:shared_redirect` 指向分享 URI，
+   * `sys:shared_owner` 记录分享属主 hashid —— 与官方前端「创建快捷方式」
+   * 写入的元数据形状完全一致。重名/已存在跳过，失败不影响注册。
+   */
+  private async seedDefaultSymbolics(user: UserRow, group: GroupRow | null): Promise<void> {
+    const raw = this.ctx.settings.getJson<unknown[]>('default_symbolics', []);
+    if (!Array.isArray(raw) || raw.length === 0 || !group) return;
+    const ids: number[] = [];
+    for (const v of raw) {
+      let id: number | null = null;
+      if (typeof v === 'number') id = Number.isInteger(v) ? v : null;
+      else if (typeof v === 'string') {
+        const t = v.trim();
+        if (/^\d+$/.test(t)) id = Number(t);
+        else id = this.ctx.codec.decodeShareID(t);
+      }
+      if (id && id > 0 && !ids.includes(id)) ids.push(id);
+    }
+    if (ids.length === 0) return;
+    try {
+      const userCtx = this.ctx.withUser({ ...user, group } as UserWithGroup);
+      const fsc = new FileSystemService(userCtx);
+      for (const id of ids) {
+        const share = await this.ctx.shares.byId(id);
+        if (!share || !share.file_shares || !share.user_shares) continue;
+        const file = await this.ctx.files.byId(share.file_shares);
+        if (!file || !file.name) continue;
+        const owner = await this.ctx.users.byId(share.user_shares);
+        if (!owner) continue;
+        const uri = URI.my('/').child(file.name);
+        try {
+          await fsc.create(uri, file.type === FileType.Folder ? 'folder' : 'file', {
+            metadata: {
+              [MetadataSharedRedirect]: `cloudreve://${this.ctx.codec.encodeShareID(share.id)}@share`,
+              [MetadataSharedOwner]: this.ctx.codec.encodeUserID(owner.id),
+            },
+            errOnConflict: true,
+          });
+        } catch {
+          // 同名/已存在：跳过这一条
+        }
+      }
+    } catch (e) {
+      console.error('seedDefaultSymbolics failed', e);
     }
   }
 

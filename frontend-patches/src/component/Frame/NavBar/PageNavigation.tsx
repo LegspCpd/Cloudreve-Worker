@@ -1,14 +1,13 @@
 import { Icon as Iconify } from "@iconify/react";
 import { Box, SvgIconProps, useTheme } from "@mui/material";
 import SvgIcon from "@mui/material/SvgIcon/SvgIcon";
-import { memo, useMemo, useState } from "react";
+import { memo, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { useLocation, useNavigate } from "react-router-dom";
 import { GroupPermission } from "../../../api/user.ts";
 import { useAppSelector } from "../../../redux/hooks.ts";
 import SessionManager from "../../../session";
 import { GroupBS } from "../../../session/utils.ts";
-import ProDialog from "../../Admin/Common/ProDialog.tsx";
 import BoxMultiple from "../../Icons/BoxMultiple.tsx";
 import BoxMultipleFilled from "../../Icons/BoxMultipleFilled.tsx";
 import CloudDownload from "../../Icons/CloudDownload.tsx";
@@ -45,7 +44,6 @@ import StorageOutlined from "../../Icons/StorageOutlined.tsx";
 import Warning from "../../Icons/Warning.tsx";
 import WarningOutlined from "../../Icons/WarningOutlined.tsx";
 import WrenchSettings from "../../Icons/WrenchSettings.tsx";
-import { ProChip } from "../../Pages/Setting/SettingForm.tsx";
 import NavIconTransition from "./NavIconTransition.tsx";
 import SideNavItem from "./SideNavItem.tsx";
 
@@ -105,7 +103,6 @@ export const SideNavItemComponent = ({ item }: { item: NavigationItem }) => {
   const navigate = useNavigate();
   const location = useLocation();
   const theme = useTheme();
-  const [proOpen, setProOpen] = useState(false);
   // labelText 优先。交给 t() 的只有真正的 i18n key。
   const labelText = item.labelText ?? t(item.label);
   const active = useMemo(() => {
@@ -113,30 +110,10 @@ export const SideNavItemComponent = ({ item }: { item: NavigationItem }) => {
   }, [location.pathname, item.path]);
   return (
     <>
-      {item.pro && <ProDialog open={proOpen} onClose={() => setProOpen(false)} />}
       <SideNavItem
         key={item.label}
-        onClick={() =>
-          item.pro ? setProOpen(true) : item.iconifyName ? window.open(item.path, "_blank") : navigate(item.path)
-        }
-        label={
-          item.pro ? (
-            <Box sx={{ display: "flex", alignItems: "center" }}>
-              {labelText}
-              <ProChip
-                sx={{
-                  height: "16px",
-                  fontSize: (t) => t.typography.caption.fontSize,
-                }}
-                label="Pro"
-                color="primary"
-                size="small"
-              />
-            </Box>
-          ) : (
-            labelText
-          )
-        }
+        onClick={() => (item.iconifyName ? window.open(item.path, "_blank") : navigate(item.path))}
+        label={labelText}
         active={active}
         icon={
           !item.icon ? (
@@ -256,7 +233,6 @@ export const AdminPageNavigation = memo(() => {
       <SideNavItemComponent key={AdminNavigationItems[0].label} item={AdminNavigationItems[0]} />
       <Box>
         {AdminNavigationItems.slice(1)
-          .filter((item) => !item.pro)
           .map((item) => (
             <SideNavItemComponent key={item.label} item={item} />
           ))}

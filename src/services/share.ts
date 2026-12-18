@@ -174,6 +174,15 @@ export class ShareService {
     const note = sanitizeShareNote(params.note);
     if (note === null) throw Err.param('Note must be at most 100 characters');
 
+    // Pro 组级设置 esclate_anonymity：关闭后用户最高只能赋予匿名访客只读权限。
+    // 未设置时按 true 处理，保持既有可写分享行为。
+    if (params.writable === true && !this.ctx.groupSettingBool('esclate_anonymity', true)) {
+      throw new AppError(
+        CodeNoPermissionErr,
+        'Your group cannot grant write permission to anonymous visitors',
+      );
+    }
+
     const acl = normalizeShareAcl(this.decodeAclIds(params.acl));
     const share = await this.ctx.shares.create({
       fileId: file.id,
@@ -281,6 +290,19 @@ export class ShareService {
     if (params.disable_download !== undefined) {
       nextProps.disable_download = params.disable_download === true;
     }
+    // Pro 组级设置 esclate_anonymity：显式设为 false 时禁止把分享改成可写。
+    // 已经可写的存量分享（prev.writable）继续保留，符合官方「更改此设置
+    // 不会影响已设置的分享链接或文件」的语义。
+    if (
+      params.writable === true &&
+      !prev.writable &&
+      !this.ctx.groupSettingBool('esclate_anonymity', true)
+    ) {
+      throw new AppError(
+        CodeNoPermissionErr,
+        'Your group cannot grant write permission to anonymous visitors',
+      );
+    }
     if (params.writable !== undefined) nextProps.writable = params.writable === true;
     // acl 传了才动：空数组 / 不合法 = 显式清空，没传 = 保持原样。
     if (params.acl !== undefined) {
@@ -346,7 +368,9 @@ export class ShareService {
     // 其余登录用户按购买记录判定，未登录视为未购买。
     let purchased: boolean | undefined = share.score > 0 ? false : undefined;
     if (share.score > 0) {
-      purchased = isOwner
+      // Pro 组级设置 share_free：组内用户无需购买即可访问所有付费分享链接。
+      const freeByGroup = this.ctx.groupSettingBool('share_free', false);
+      purchased = isOwner || freeByGroup
         ? true
         : requester
           ? await this.ctx.shares.hasPurchased(share.id, requester.id)
@@ -426,6 +450,8 @@ export class ShareService {
     const score = share.score;
     if (score <= 0) return; // 免费分享无需购买
     if (share.user_shares === user.id) return; // 属主自己无需购买
+    // Pro 组级设置 share_free：组内用户无需购买即可访问付费分享，直接放行不扣分。
+    if (this.ctx.groupSettingBool('share_free', false)) return;
     // 已经买过直接放行（防御并发下的重复入口）
     if (await this.ctx.shares.hasPurchased(shareId, user.id)) return;
 
@@ -862,7 +888,8 @@ export class ShareService {
     // 付费分享的「转存」同样要走购买闸门（与下载一致）：owner 免购；匿名先登录；
     // 已登录未购则拒绝。否则付费分享可被「转存到我的网盘」免费搬走。
     const isOwner = this.ctx.user !== undefined && this.ctx.user.id === share.user_shares;
-    if (share.score > 0 && !isOwner) {
+    // Pro 组级设置 share_free：组内用户无需购买即可转存付费分享。
+    if (share.score > 0 && !isOwner && !this.ctx.groupSettingBool('share_free', false)) {
       if (this.ctx.isAnonymous || !this.ctx.user) {
         throw new AppError(CodePurchaseRequired, 'Login required to purchase this share');
       }

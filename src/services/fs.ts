@@ -94,6 +94,7 @@ import { whitelist } from '../db/repo';
 import {
   MetadataExpectedCollectTime,
   MetadataRestoreUri,
+  MetadataSharedOwner,
   MetadataSharedRedirect,
   MetadataUploadSessionID,
 } from '../lib/sysmeta';
@@ -536,7 +537,9 @@ export class FileSystemService {
     // 付费分享下载闸门：owner 免购；匿名必须先登录再购买；已登录但未购买则拒绝。
     // 注意 share.ts:info() 走独立路径（不被此处拦截），以便分享页正常展示价格与购买按钮。
     // 匿名与未购都返回 40083（而非 401），避免前端全局 401 处理把访客强制登出/跳转。
-    if (share.score > 0 && !isOwner) {
+    //
+    // Pro 组级设置 share_free：组内用户无需购买即可访问所有付费分享链接（官方 Pro）。
+    if (share.score > 0 && !isOwner && !this.ctx.groupSettingBool('share_free', false)) {
       if (this.ctx.isAnonymous || !this.ctx.user) {
         throw new AppError(CodePurchaseRequired, 'Login required to purchase this share');
       }
@@ -1450,10 +1453,14 @@ export class FileSystemService {
     // 我的网盘」用 create 建符号目录，见下方 isSymbolic）。在建行之前校验，
     // 避免抛错时留下半成品文件行。
     if (options.metadata) {
+      const hasRedirect = Object.prototype.hasOwnProperty.call(options.metadata, MetadataSharedRedirect);
       for (const k of Object.keys(options.metadata)) {
-        if (k.startsWith('sys:') && k !== MetadataSharedRedirect) {
-          throw Err.param('Reserved metadata keys cannot be modified');
-        }
+        if (!k.startsWith('sys:')) continue;
+        // 官方前端的「创建分享快捷方式」同时写入 sys:shared_redirect 与
+        // sys:shared_owner（owner hashid，用于图标/跳转）；两者成对出现才放行。
+        if (k === MetadataSharedRedirect) continue;
+        if (k === MetadataSharedOwner && hasRedirect) continue;
+        throw Err.param('Reserved metadata keys cannot be modified');
       }
     }
 
@@ -1862,6 +1869,11 @@ export class FileSystemService {
    */
   async transferPolicy(uris: URI[], policyId: number): Promise<void> {
     const user = this.ctx.requireUser();
+    // Pro 组级设置 migrate_policy：是否允许该组用户创建存储策略转移任务。
+    // 未设置时按允许处理，保持既有行为；管理员在用户组里显式关掉即生效。
+    if (!this.ctx.groupSettingBool('migrate_policy', true)) {
+      throw new AppError(CodeGroupNotAllowed, 'Storage policy migration is not allowed for your group');
+    }
     const newPolicy = await this.ctx.assertPolicyAllowed(policyId);
 
     for (const uri of uris) {
