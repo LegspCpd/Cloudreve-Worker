@@ -1,0 +1,129 @@
+/**
+ * Read-only diagnostic for missing user avatars.
+ *
+ * Runs inside GitHub Actions, where DATABASE_URL / CLOUDFLARE_API_TOKEN /
+ * CLOUDFLARE_ACCOUNT_ID are available as repository secrets. Never writes to
+ * the database or to R2; it only reports where the avatar bytes are and what
+ * users.avatar currently points at.
+ */
+import postgres from 'postgres';
+
+const databaseUrl = process.env.DATABASE_URL;
+const token = process.env.CLOUDFLARE_API_TOKEN;
+const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
+const bucket = process.env.R2_BUCKET || 'cloudreve-worker';
+
+for (const [name, value] of [
+  ['DATABASE_URL', databaseUrl],
+  ['CLOUDFLARE_API_TOKEN', token],
+  ['CLOUDFLARE_ACCOUNT_ID', accountId],
+]) {
+  if (!value) throw new Error(`${name} is not set`);
+}
+
+/** avatar 引用 → R2 对象 key。外链 / gravatar 返回 null。 */
+function keyFromAvatar(avatar) {
+  if (!avatar) return null;
+  if (avatar.startsWith('r2://')) return avatar.slice('r2://'.length);
+  const m = /^policy:\/\/(\d+)\/(.+)$/.exec(avatar);
+  if (m) return m[2];
+  return null;
+}
+
+async function listAvatarObjects() {
+  const keys = [];
+  let cursor = '';
+  do {
+    const qs = new URLSearchParams({ prefix: 'avatar/', per_page: '1000' });
+    if (cursor) qs.set('cursor', cursor);
+    const url =
+      `https://api.cloudflare.com/client/v4/accounts/${accountId}/r2/buckets/${bucket}/objects?${qs}`;
+    const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+    const body = await res.json();
+    if (!body.success) {
+      throw new Error(`R2 list failed: ${(body.errors || []).map((e) => e.message).join('; ')}`);
+    }
+    keys.push(...(body.result?.objects || []).map((o) => o.key));
+    cursor = body.result?.cursor || '';
+  } while (cursor && keys.length < 5000);
+  return keys;
+}
+
+const sql = postgres(databaseUrl, { ssl: 'require', max: 1, connect_timeout: 30 });
+try {
+  const users = await sql`
+    SELECT id, nick, avatar, status, deleted_at
+    FROM users
+    ORDER BY id
+  `;
+  const policies = await sql`
+    SELECT id, name, type, bucket_name, deleted_at
+    FROM storage_policies
+    ORDER BY id
+  `;
+  const r2Keys = await listAvatarObjects();
+
+  const withAvatar = users.filter((u) => Boolean(u.avatar));
+  const emptyAvatar = users.filter((u) => !u.avatar);
+
+  console.log('=== DATABASE ===');
+  console.log(`users total=${users.length} with avatar=${withAvatar.length} empty=${emptyAvatar.length}`);
+  for (const u of withAvatar) {
+    console.log(
+      `  uid=${u.id} nick=${JSON.stringify(u.nick)} status=${u.status} ` +
+        `deleted=${u.deleted_at ? 'yes' : 'no'} avatar=${JSON.stringify(u.avatar)}`,
+    );
+  }
+  console.log(`empty-avatar uids: ${emptyAvatar.slice(0, 40).map((u) => u.id).join(',')}`);
+
+  console.log('\n=== STORAGE POLICIES ===');
+  for (const p of policies) {
+    console.log(
+      `  id=${p.id} name=${JSON.stringify(p.name)} type=${p.type} ` +
+        `bucket=${JSON.stringify(p.bucket_name)} deleted=${p.deleted_at ? 'yes' : 'no'}`,
+    );
+  }
+
+  console.log('\n=== R2 ===');
+  console.log(`bucket=${bucket} avatar objects=${r2Keys.length}`);
+  for (const key of r2Keys.slice(0, 300)) console.log(`  ${key}`);
+  if (r2Keys.length > 300) console.log(`  ... ${r2Keys.length - 300} more`);
+
+  console.log('\n=== CROSS CHECK ===');
+  const byUid = new Map();
+  for (const key of r2Keys) {
+    const m = /^avatar\/(\d+)\//.exec(key);
+    if (!m) continue;
+    const uid = Number(m[1]);
+    if (!byUid.has(uid)) byUid.set(uid, []);
+    byUid.get(uid).push(key);
+  }
+
+  const interesting = new Set(withAvatar.map((u) => u.id));
+  for (const u of emptyAvatar) {
+    if (byUid.has(u.id)) interesting.add(u.id);
+  }
+  for (const uid of [...interesting].sort((a, b) => a - b)) {
+    const u = users.find((x) => x.id === uid);
+    const key = keyFromAvatar(u?.avatar);
+    const dirKeys = byUid.get(uid) || [];
+    const exact = key ? r2Keys.includes(key) : false;
+    let verdict;
+    if (!u?.avatar) verdict = dirKeys.length ? 'EMPTY_REF_BUT_R2_HAS_OBJECT' : 'EMPTY_REF_AND_NO_R2_OBJECT';
+    else if (!key) verdict = 'EXTERNAL_OR_GRAVATAR_REF';
+    else if (exact) verdict = 'EXACT_KEY_PRESENT_IN_R2';
+    else if (dirKeys.length) verdict = 'REF_KEY_MISSING_BUT_DIR_HAS_OTHER_OBJECT';
+    else verdict = 'REF_KEY_MISSING_AND_NO_DIR_OBJECT';
+    console.log(
+      `  uid=${uid} nick=${JSON.stringify(u?.nick ?? '')} avatar=${JSON.stringify(u?.avatar ?? null)}\n` +
+        `    ref_key=${JSON.stringify(key)} exact=${exact} r2_dir_keys=${JSON.stringify(dirKeys)}\n` +
+        `    verdict=${verdict}`,
+    );
+  }
+  console.log('\n=== R2 DIRECTORIES WITHOUT DB USER ===');
+  for (const uid of byUid.keys()) {
+    if (!users.some((u) => u.id === uid)) console.log(`  uid=${uid} keys=${JSON.stringify(byUid.get(uid))}`);
+  }
+} finally {
+  await sql.end({ timeout: 5 });
+}
