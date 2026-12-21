@@ -395,7 +395,8 @@ siteRoutes.get('/archive-status', async (c) => {
   }
 
   // 只读探测：列几页，确认读写真的通（绑定存在但权限/状态异常时也能发现）。
-  let archiveCountNum: { count: number; capped: boolean } = { count: 0, capped: false };
+  // 赋值只发生在 try 内；catch 会提前 return，故此处无需初始值。
+  let archiveCountNum!: { count: number; capped: boolean };
   let unfinished: unknown[] = [];
   try {
     archiveCountNum = await archiveCount(env);

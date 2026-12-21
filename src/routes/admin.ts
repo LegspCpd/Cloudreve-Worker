@@ -485,7 +485,7 @@ adminRoutes.patch('/settings', async (c) => {
     changed = Object.entries(saved).filter(([k, v]) => oldValues.get(k) !== v) as [string, string][];
     if (changed.length) {
       const { archivePut } = await import('../services/archive');
-      for (const [key, newValue] of changed) {
+      for (const [key] of changed) {
         // 归档存的是「被覆盖前的旧值」。payment / smtpPass / 各 OAuth secret
         // 这些密钥键的旧值不能落进 KV 归档（S37）：每轮换一次就在归档里多留
         // 一份旧凭据。只记一条占位，审计里仍能看到「这个键被改过」。

@@ -51,7 +51,8 @@ for (const unit of [100, 1000, 10000]) {
 check('money 不再写死 toFixed(2)',
   svc.includes('money: minorToGatewayMoney(priceFen, unit)') && !svc.includes("(priceFen / unit).toFixed(2)"));
 check('回调 money 正则随订单 unit 放行小数位',
-  svc.includes('new RegExp(`^\\\\d{1,10}(\\\\.\\\\d{1,${moneyDecimals(orderUnit)}})?$`)'));
+  svc.includes('/^\\d{1,10}(\\.\\d{1,6})?$/') &&
+  svc.includes('decimalPlaces > moneyDecimals(orderUnit)'));
 
 // --- 2. 交易成功状态 + 关闭取消 ---
 check('TRADE_FINISHED 视为成功',

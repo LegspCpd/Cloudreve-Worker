@@ -149,8 +149,6 @@ const SUPPORTED_LOCK_XML =
 
 /** 账号选项位号（与上游 `types.DavAccountOption` iota 顺序一致，见 devices.ts）。 */
 const DAV_OPT_READONLY = 0;
-/** 已弃用：本实现的 DAV 本来就全程由 Worker 代理（不会 302 到存储直链）。 */
-const DAV_OPT_PROXY = 1;
 /** 阻止通过 DAV 上传系统文件（`.` 开头的文件，如 `._foo` / `.DS_Store`）。 */
 const DAV_OPT_DISABLE_SYS_FILES = 2;
 

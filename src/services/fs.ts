@@ -16,7 +16,7 @@ import type { EntityRow, ExplorerView, FileRow, MetadataRow, StoragePolicyRow } 
 import { BooleanSet, EntityType, FileType, GroupPermission, PolicyType } from '../lib/boolset';
 import { walkForDelete, type DeleteNodeRow } from '../lib/deleteWalker';
 import { isPolicyTypeSupported } from '../storage';
-import { generateSavePath, extOf } from './savepath';
+import { generateSavePath } from './savepath';
 import { mimeByExt } from '../lib/mime';
 import { timingSafeEqual } from '../lib/crypto';
 import {

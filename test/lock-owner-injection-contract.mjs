@@ -65,7 +65,7 @@ function parseOwner(xml) {
 
 // --- 3. href 内容本身也要转义 ---
 {
-  const e = parseOwner('<D:owner><D:href>a<b>c</D:href></D:owner>'.replace('</D:owner>','</D:owner>'));
+  const e = parseOwner('<D:owner><D:href>a<b>c</D:href></D:owner>');
   check('href 文本里的尖括号被转义', !/[^&]lt;|<[a-z]/.test(e.replace('&lt;','').replace('&gt;','')) || e.includes('&'), e);
 }
 

@@ -134,7 +134,6 @@ async function waitForServer(url, timeoutMs = 15000) {
 async function main() {
   const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'cr-agent-archive-'));
   const outDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'cr-agent-build-'));
-  const outFiles = []; // savePath → Buffer（假主站记录 statelessUpload 产物）
 
   // --- 假主站 ---
   const sessions = new Map(); // sessionId → { savePath, uri, size, completed }

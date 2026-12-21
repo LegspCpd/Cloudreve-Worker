@@ -47,7 +47,7 @@ import {
 } from '../lib/errors';
 import { randomString, timingSafeEqual, uuidv4 } from '../lib/crypto';
 import {
-  encryptStream, newEncryptMetadata, randomEncryptMetadata, resolveFileKey,
+  encryptStream, newEncryptMetadata, resolveFileKey,
   deriveFileMasterKey, wrapEncryptMetadata,
 } from '../lib/encCrypto';
 import { AEAD_CHUNK_SIZE, aeadCipherLength, encryptAeadStream } from '../lib/encAead';

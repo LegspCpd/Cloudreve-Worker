@@ -615,8 +615,12 @@ export class SearchService {
     try {
       return await this.indexFileInner(file);
     } catch (e) {
+      // 用占位符而非字符串拼接：file.name 是用户可控的，若含 %s/%d 等
+      // 格式符，拼进第一个参数会让 console 把它当格式串，伪造日志内容。
       console.error(
-        'FTS index failed for file ' + file.id + ' (' + file.name + ')',
+        'FTS index failed for file %s (%s): %s',
+        file.id,
+        file.name,
         e instanceof Error ? e.message : String(e),
       );
       return false;

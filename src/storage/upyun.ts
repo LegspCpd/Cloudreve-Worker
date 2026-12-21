@@ -34,7 +34,6 @@ import {
   type UploadRequest,
   type UploadSession,
   type UploadedPart,
-  alignChunkSize,
 } from './types';
 
 const encoder = new TextEncoder();

@@ -10,7 +10,6 @@
 //   T7     空组件 ProChip/ProDialog 仍在，兼容尚未改写的文件的 import
 //
 // 跑法：node test/pro-unlock-contract.mjs（Actions 里由 test-all.mjs 统一发现）
-import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';

@@ -35,7 +35,6 @@ import {
   CodeRateLimited,
   CodeEntityNotExist,
   CodeEncryptError,
-  CodeGroupNotAllowed,
   CodeInvalidSign,
   CodeNoPermissionErr,
   CodeOwnerOnly,

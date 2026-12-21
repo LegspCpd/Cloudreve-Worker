@@ -81,11 +81,6 @@ for (let i = 0; i < 3 && info.mergeable === null; i += 1) {
   info = await apiJson(`/repos/${repoName}/pulls/${prNumber}`);
 }
 
-// Read labels from the live API object, never from the workflow event payload:
-// rerun-failed-jobs replays the original snapshot, so a label added between
-// runs would otherwise stay invisible.
-const labels = new Set((info.labels ?? pr.labels ?? []).map((l) => l.name));
-
 const files = await apiList(`/repos/${repoName}/pulls/${prNumber}/files`);
 const touched = files.map((f) => f.filename);
 const headRepo = pr.head?.repo?.full_name ?? repoName;

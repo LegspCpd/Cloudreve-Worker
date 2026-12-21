@@ -113,7 +113,7 @@ function fakeKv({ keyCount, listComplete }) {
   check('只发了 20 次 get（子请求预算）', gets.n === 20, 'gets=' + gets.n);
 }
 {
-  const { kv, gets } = fakeKv({ keyCount: 5, listComplete: true });
+  const { kv } = fakeKv({ keyCount: 5, listComplete: true });
   const r = await M.archiveList({ ARCHIVE_KV: kv }, 'x', 1, 3);
   check('limit=3 原样生效', r.length === 3, 'got ' + r.length);
 }

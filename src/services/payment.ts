@@ -332,8 +332,11 @@ export class PaymentService {
     const orderUnit = Number.isFinite(orderUnitRaw) && orderUnitRaw > 0 ? orderUnitRaw : 100;
     // money 的小数位跟随订单快照的 unit：unit=1000 时网关回传 "1.234"（3 位），
     // 固定两位小数的正则会把它当成非法金额直接拒收。
-    const moneyRe = new RegExp(`^\\d{1,10}(\\.\\d{1,${moneyDecimals(orderUnit)}})?$`);
-    if (!moneyRe.test(money)) throw Err.param('Invalid money format');
+    // 用静态正则 + 单独的小数位校验，避免把 orderUnit 拼进 RegExp 构造式
+    // （Semgrep 的动态正则告警）；moneyDecimals 只返回 2-6，语义完全等价。
+    if (!/^\d{1,10}(\.\d{1,6})?$/.test(money)) throw Err.param('Invalid money format');
+    const decimalPlaces = money.includes('.') ? money.length - money.indexOf('.') - 1 : 0;
+    if (decimalPlaces > moneyDecimals(orderUnit)) throw Err.param('Invalid money format');
     if (!Number.isFinite(Number(money)) || Number(money) <= 0) {
       throw Err.param('Invalid money amount');
     }

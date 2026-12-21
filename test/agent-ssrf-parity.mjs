@@ -14,7 +14,7 @@
 //
 // 跑法：`node test/agent-ssrf-parity.mjs`（CI 的 for f in test/*.mjs 自动收录）
 import { build } from 'esbuild';
-import { mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -209,8 +209,16 @@ const redirectAgent = (fakeFetch) => {
 };
 
 const fakeRedirect = async (url) => {
+  // 用 URL 解析 hostname 做精确比较，而非子串匹配（后者会把
+  // evil-public.example.com.attacker.tld 之类也当成命中，CodeQL 会告警）。
   const target = String(url);
-  if (target.includes('public.example.com')) {
+  let host = '';
+  try {
+    host = new URL(target).hostname;
+  } catch {
+    /* 非绝对 URL，按未命中处理 */
+  }
+  if (host === 'public.example.com') {
     return new Response(null, {
       status: 302,
       headers: { Location: 'http://169.254.169.254/latest/meta-data/' },

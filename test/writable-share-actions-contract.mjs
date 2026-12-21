@@ -87,7 +87,6 @@ check(
 // --- 后端：activeShare 唯一写入点 + 写操作闸门 ---
 const writePoints = fsSrc.match(/this\.activeShare\s*=/g) || [];
 check('activeShare 只有一个写入点', writePoints.length === 1, `found ${writePoints.length}`);
-const resolveShareBody = fsSrc.slice(shareStart - 400, shareStart);
 check(
   'writable 来自 share.props.writable',
   /writable:\s*share\.props\?\.writable\s*===\s*true/.test(fsSrc),
