@@ -74,10 +74,19 @@ try {
     // than from the GitHub secret. Plain vars are readable through the API;
     // secrets are not. Only the var names are logged.
     const scriptRes = await fetch(
-      `https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/scripts/cloudreve-worker`,
+      `https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/services/cloudreve-worker/environments/production`,
       { headers: { Authorization: `Bearer ${token}` } },
     );
-    const scriptBody = await scriptRes.json();
+    const scriptText = await scriptRes.text();
+    let scriptBody;
+    try {
+      scriptBody = JSON.parse(scriptText);
+    } catch {
+      scriptBody = {
+        success: false,
+        errors: [{ message: `non-JSON response: ${scriptText.slice(0, 80)}` }],
+      };
+    }
     console.log('\n=== WORKER CONFIG ===');
     if (scriptBody.success) {
       const vars = scriptBody.result?.vars || {};
