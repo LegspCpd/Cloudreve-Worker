@@ -69,6 +69,45 @@ try {
   const userSchema = tables.find((t) => t.table_name === 'users')?.table_schema;
   if (!userSchema) {
     console.warn('[warn] no users table in DATABASE_URL; falling back to R2-only inspection');
+
+    // The Worker may get its connection string from Cloudflare itself rather
+    // than from the GitHub secret. Plain vars are readable through the API;
+    // secrets are not. Only the var names are logged.
+    const scriptRes = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/scripts/cloudreve-worker`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    );
+    const scriptBody = await scriptRes.json();
+    console.log('\n=== WORKER CONFIG ===');
+    if (scriptBody.success) {
+      const vars = scriptBody.result?.vars || {};
+      console.log(`var names=${Object.keys(vars).join(',') || '(none)'}`);
+      console.log(
+        `bindings=${(scriptBody.result?.bindings || []).map((b) => `${b.name}:${b.type}`).join(',')}`,
+      );
+      const workerDbUrl = vars.DATABASE_URL;
+      if (workerDbUrl) {
+        console.log('[info] Worker exposes DATABASE_URL as a plain var; querying it');
+        const workerDb = postgres(workerDbUrl, { ssl: 'require', max: 1, connect_timeout: 30 });
+        try {
+          const rows = await workerDb`
+            SELECT id, nick, avatar, status, deleted_at FROM users ORDER BY id
+          `;
+          console.log(`=== WORKER DB USERS (${rows.length}) ===`);
+          for (const u of rows) {
+            console.log(
+              `  uid=${u.id} nick=${JSON.stringify(u.nick)} status=${u.status} ` +
+                `deleted=${u.deleted_at ? 'yes' : 'no'} avatar=${JSON.stringify(u.avatar)}`,
+            );
+          }
+        } finally {
+          await workerDb.end({ timeout: 5 });
+        }
+      }
+    } else {
+      console.log(`worker metadata unavailable: ${(scriptBody.errors || []).map((e) => e.message).join('; ')}`);
+    }
+
     const bucketsRes = await fetch(
       `https://api.cloudflare.com/client/v4/accounts/${accountId}/r2/buckets`,
       { headers: { Authorization: `Bearer ${token}` } },
