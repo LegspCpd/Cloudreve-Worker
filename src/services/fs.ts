@@ -15,7 +15,6 @@ import { FileSystemType, SearchQueryKeys, URI, validateName } from './uri';
 import type { EntityRow, ExplorerView, FileRow, MetadataRow, StoragePolicyRow } from '../db/types';
 import { BooleanSet, EntityType, FileType, GroupPermission, PolicyType } from '../lib/boolset';
 import { walkForDelete, type DeleteNodeRow } from '../lib/deleteWalker';
-import { isPolicyTypeSupported } from '../storage';
 import { generateSavePath } from './savepath';
 import { mimeByExt } from '../lib/mime';
 import { timingSafeEqual } from '../lib/crypto';
