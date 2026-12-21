@@ -51,6 +51,30 @@ async function listAvatarObjects() {
 
 const sql = postgres(databaseUrl, { ssl: 'require', max: 1, connect_timeout: 30 });
 try {
+  const meta = await sql`SELECT current_database() AS db, current_schema() AS schema`;
+  console.log('=== CONNECTION ===');
+  console.log(`database=${meta[0]?.db} current_schema=${meta[0]?.schema}`);
+
+  const tables = await sql`
+    SELECT table_schema, table_name
+    FROM information_schema.tables
+    WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+    ORDER BY table_schema, table_name
+    LIMIT 500
+  `;
+  console.log(`tables visible=${tables.length}`);
+  for (const t of tables.slice(0, 100)) console.log(`  ${t.table_schema}.${t.table_name}`);
+
+  const userSchema = tables.find((t) => t.table_name === 'users')?.table_schema;
+  if (!userSchema) {
+    throw new Error('No users table found in any visible schema; DATABASE_URL does not point at the app database');
+  }
+  if (userSchema !== meta[0]?.schema) {
+    const safe = userSchema.replace(/"/g, '""');
+    await sql.unsafe(`SET search_path TO "${safe}"`);
+    console.log(`search_path switched to ${userSchema}`);
+  }
+
   const users = await sql`
     SELECT id, nick, avatar, status, deleted_at
     FROM users
