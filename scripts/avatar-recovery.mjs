@@ -67,7 +67,25 @@ try {
 
   const userSchema = tables.find((t) => t.table_name === 'users')?.table_schema;
   if (!userSchema) {
-    throw new Error('No users table found in any visible schema; DATABASE_URL does not point at the app database');
+    console.warn('[warn] no users table in DATABASE_URL; falling back to R2-only inspection');
+    const r2Only = await listAvatarObjects();
+    console.log('\n=== R2 (DB unavailable) ===');
+    console.log(`bucket=${bucket} avatar objects=${r2Only.length}`);
+    for (const key of r2Only.slice(0, 1000)) console.log(`  ${key}`);
+    const dirs = new Map();
+    for (const key of r2Only) {
+      const m = /^avatar\/(\d+)\//.exec(key);
+      if (!m) continue;
+      const uid = Number(m[1]);
+      if (!dirs.has(uid)) dirs.set(uid, []);
+      dirs.get(uid).push(key);
+    }
+    console.log(`avatar directories=${dirs.size}`);
+    for (const [uid, keys] of [...dirs].sort((a, b) => a[0] - b[0])) {
+      console.log(`  uid=${uid} keys=${JSON.stringify(keys)}`);
+    }
+    await sql.end({ timeout: 5 });
+    process.exit(0);
   }
   if (userSchema !== meta[0]?.schema) {
     const safe = userSchema.replace(/"/g, '""');
