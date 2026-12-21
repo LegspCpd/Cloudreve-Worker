@@ -30,14 +30,15 @@ function keyFromAvatar(avatar) {
   return null;
 }
 
-async function listAvatarObjects() {
+async function listObjects(prefix, bucketName = bucket) {
   const keys = [];
   let cursor = '';
   do {
-    const qs = new URLSearchParams({ prefix: 'avatar/', per_page: '1000' });
+    const qs = new URLSearchParams({ per_page: '1000' });
+    if (prefix) qs.set('prefix', prefix);
     if (cursor) qs.set('cursor', cursor);
     const url =
-      `https://api.cloudflare.com/client/v4/accounts/${accountId}/r2/buckets/${bucket}/objects?${qs}`;
+      `https://api.cloudflare.com/client/v4/accounts/${accountId}/r2/buckets/${bucketName}/objects?${qs}`;
     const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
     const body = await res.json();
     if (!body.success) {
@@ -68,21 +69,26 @@ try {
   const userSchema = tables.find((t) => t.table_name === 'users')?.table_schema;
   if (!userSchema) {
     console.warn('[warn] no users table in DATABASE_URL; falling back to R2-only inspection');
-    const r2Only = await listAvatarObjects();
-    console.log('\n=== R2 (DB unavailable) ===');
-    console.log(`bucket=${bucket} avatar objects=${r2Only.length}`);
-    for (const key of r2Only.slice(0, 1000)) console.log(`  ${key}`);
-    const dirs = new Map();
-    for (const key of r2Only) {
-      const m = /^avatar\/(\d+)\//.exec(key);
-      if (!m) continue;
-      const uid = Number(m[1]);
-      if (!dirs.has(uid)) dirs.set(uid, []);
-      dirs.get(uid).push(key);
+    const bucketsRes = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${accountId}/r2/buckets`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    );
+    const bucketsBody = await bucketsRes.json();
+    if (!bucketsBody.success) {
+      throw new Error(`R2 bucket list failed: ${(bucketsBody.errors || []).map((e) => e.message).join('; ')}`);
     }
-    console.log(`avatar directories=${dirs.size}`);
-    for (const [uid, keys] of [...dirs].sort((a, b) => a[0] - b[0])) {
-      console.log(`  uid=${uid} keys=${JSON.stringify(keys)}`);
+    const allBuckets = bucketsBody.result?.buckets || [];
+    console.log(`\n=== R2 BUCKETS (${allBuckets.length}) ===`);
+    for (const b of allBuckets) {
+      const keys = await listObjects('', b.name).catch((e) => [`ERROR: ${e.message}`]);
+      const prefixes = new Map();
+      for (const key of keys) {
+        const p = key.split('/').slice(0, 2).join('/');
+        prefixes.set(p, (prefixes.get(p) || 0) + 1);
+      }
+      console.log(`bucket=${b.name} objects=${keys.length}`);
+      console.log(`  prefixes=${JSON.stringify([...prefixes].slice(0, 30))}`);
+      for (const key of keys.slice(0, 60)) console.log(`  ${key}`);
     }
     await sql.end({ timeout: 5 });
     process.exit(0);
@@ -103,7 +109,7 @@ try {
     FROM storage_policies
     ORDER BY id
   `;
-  const r2Keys = await listAvatarObjects();
+  const r2Keys = await listObjects('avatar/');
 
   const withAvatar = users.filter((u) => Boolean(u.avatar));
   const emptyAvatar = users.filter((u) => !u.avatar);
