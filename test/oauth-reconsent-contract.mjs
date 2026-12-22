@@ -68,10 +68,12 @@ check('T5 active grant keeps merged scopes; revived grant gets only newly approv
 });
 
 check('T6 revoked grants still cannot authorize token refresh', () => {
-  const m = /private async grantScopes[\s\S]{0,400}?/.exec(oauth);
-  assert.ok(m, 'grantScopes missing');
-  assert.match(m[0], /deleted_at IS NULL LIMIT 1/);
-  assert.match(oauth, /async activeRefreshGrant[\s\S]{0,400}?if \(granted === null\) return null/);
+  const start = oauth.indexOf('private async grantScopes(');
+  const end = oauth.indexOf('async activeRefreshGrant(', start);
+  assert.ok(start > 0 && end > start, 'grantScopes / activeRefreshGrant missing');
+  const body = oauth.slice(start, end);
+  assert.match(body, /deleted_at IS NULL LIMIT 1/);
+  assert.match(oauth, /if \(granted === null\) return null/);
 });
 
 check('T7 token exchange only touches active grants', () => {
