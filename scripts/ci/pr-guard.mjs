@@ -296,22 +296,18 @@ if (messy.length) {
 // ---------------------------------------------------------------------------
 // warn (advisory): what the change itself looks wrong about
 //
-// The rules above are mechanical. This one reads the diff and asks a model to
-// point at concrete defects ("this throws before the await", "this deletes the
-// row the loop still uses"). Findings are warnings, never errors: a model is
-// not the merge gate, and a false positive must not block a correct PR. The
-// diff text is the only PR content used - nothing from the branch is executed.
+// The rules above are mechanical. This one reads ONLY the lines the PR changed
+// (see lib/diff-context.mjs) and asks a model to point at concrete defects
+// ("this throws before the await", "this deletes the row the loop still uses").
+// Findings are warnings, never errors: a model is not the merge gate, and a
+// false positive must not block a correct PR. Unchanged repository content is
+// never sent, and nothing from the branch is executed.
 // ---------------------------------------------------------------------------
-const AI_TEXT_CAP = 6000;
-const AI_SKIP = /^(package-lock\.json|frontend\/|cloud-functions\/|.*\.map$|.*\.min\.js$)/;
-const aiPatch = files
-  .filter((f) => !AI_SKIP.test(f.filename))
-  .map((f) => `--- ${f.filename} (${f.status}, +${f.additions}/-${f.deletions})\n${(f.patch ?? '').slice(0, 1500)}`)
-  .join('\n\n')
-  .slice(0, AI_TEXT_CAP);
-
+const { buildPrDiffContext } = await import('./lib/diff-context.mjs');
 const { askJson, aiConfigured } = await import('./lib/ai.mjs');
-if (aiPatch.length > 200 && aiConfigured()) {
+const diffContext = buildPrDiffContext(files);
+if (diffContext.stats.files > 0 && aiConfigured()) {
+  console.log(`AI review input: ${diffContext.stats.files} file(s), ${diffContext.stats.chars} chars`);
   const verdict = await askJson(
     [
       'You review a pull request diff for a Cloudflare Workers codebase (TypeScript, Hono, Postgres).',
@@ -322,7 +318,7 @@ if (aiPatch.length > 200 && aiConfigured()) {
       'JSON only: {"issues":[{"file":"<path>","line":"<new line number or ?>",',
       '"severity":"high|medium|low","problem":"<=20 words","fix":"<=12 words"}]}',
     ].join(' '),
-    `PR title: ${pr.title}\n\nDiff:\n${aiPatch}`,
+    `PR title: ${pr.title}\n\nChanged lines only:\n${diffContext.text}`,
     { maxTokens: 900 },
   );
   if (!verdict.ok) {

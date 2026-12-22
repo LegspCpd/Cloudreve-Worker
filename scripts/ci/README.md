@@ -13,6 +13,9 @@ Used by `.github/workflows/checks.yml` (one workflow, jobs split by event type).
 | `lib/github.mjs` | — | minimal REST client (fetch + backoff retry + pagination) |
 | `lib/workflow-audit.mjs` | — | pure privilege review of a workflow's contents; used by `pr-guard.mjs` on the PR's own copy so workflow edits need no manual label |
 | `lib/ai.mjs` | — | one JSON answer from any OpenAI-compatible API (`AI_API_KEY`, optional `AI_BASE_URL` / `AI_MODEL`) |
+| `lib/diff-context.mjs` | — | compact PR-only review context: changed lines (`+`/`-` + hunk headers), budgeted to keep token spend proportional to the diff |
+| `../test/ai-compat-contract.mjs` | `checks.yml` job `tests` | contract tests for self-hosted endpoints, error sanitising and model discovery |
+| `../test/pr-diff-context.mjs` | `checks.yml` job `tests` | contract tests for diff-only scope and token budget |
 | `../test/workflow-audit.mjs` | `checks.yml` job `tests` (via `for f in test/*.mjs`) | contract tests for the automatic workflow review (escalation patterns caught, clean edits pass) |
 
 The PR guard is two-step because GitHub blocks `pull_request_target` on public
@@ -48,7 +51,12 @@ Failure is always `{ ok: false }`, and both callers treat that as "no verdict":
   costs more than silence, and the step summary records the failure;
 - the guard drops the advisory section and keeps judging by rules.
 
-Only the diff / report text is sent; nothing from a branch is executed.
+Nothing from a branch is executed. `issue-verify` reads only the source files
+named by the reporter (<= 7,000 chars). `pr-guard` uses `lib/diff-context.mjs`:
+only `+`/`-` lines and hunk headers of the PR's own diff, no unchanged context,
+no full-repo tree; generated bundles, lockfiles and build artifacts are skipped,
+source files come before docs, capped at 6 files / 3,600 chars (~900 tokens) of
+input. It reports defects only, as advisory `warn` rows.
 
 ## Run locally
 
