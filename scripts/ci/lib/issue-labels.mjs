@@ -42,7 +42,10 @@ export function sectionsOf(md) {
 }
 
 export function isBlank(v) {
-  return !v || /^_no response_$/i.test(v) || v.replace(/[#>*_`\-\s\d.]/g, '').length < 3;
+  const s = String(v ?? '').trim();
+  if (!s || /^_no response_$/i.test(s)) return true;
+  // Version strings such as "4.20.0" are valid answers, not blank placeholders.
+  return s.replace(/[#>*_`\-\s]/g, '').length < 3;
 }
 
 /** Objective signals from the current body, shared by the model prompt and the fallback. */
