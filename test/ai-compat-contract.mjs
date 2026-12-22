@@ -220,10 +220,11 @@ await check('retry floor is at least 20 and cannot be lowered below it', () => {
   assert.equal(resolveAiConfig().retries, 20);
   setEnv({ AI_API_KEY: KEY, AI_MAX_RETRIES: '40' });
   assert.equal(resolveAiConfig().retries, 40);
+  setEnv({ AI_API_KEY: KEY });
 });
 
 await check('429 rate limit is retried until the free model answers', async () => {
-  setEnv({ AI_API_KEY: KEY, AI_BASE_URL: 'https://pan.example.top/v1' });
+  setEnv({ AI_API_KEY: KEY, AI_BASE_URL: 'https://pan.example.top/v1', AI_MAX_RETRIES: '20' });
   const responses = Array.from({ length: 19 }, () => rateLimited('2'));
   responses.push(message('{"real":true}'));
   const calls = mockFetch(responses);
@@ -238,7 +239,7 @@ await check('429 rate limit is retried until the free model answers', async () =
 });
 
 await check('persistent 429 exhausts at least 20 retries', async () => {
-  setEnv({ AI_API_KEY: KEY, AI_BASE_URL: 'https://pan.example.top/v1' });
+  setEnv({ AI_API_KEY: KEY, AI_BASE_URL: 'https://pan.example.top/v1', AI_MAX_RETRIES: '20' });
   const calls = mockRepeat(() => rateLimited(), 40);
   try {
     const got = await askJson('sys', 'user', { retryDelayMs: 0 });
