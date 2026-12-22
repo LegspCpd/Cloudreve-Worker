@@ -15,6 +15,7 @@
 import type { Env } from '../env';
 import { getSql, type Sql } from '../db';
 import { AppError, CodeCredentialInvalid, CodeNoPermissionErr, CodeNotFound, CodeParamErr, CodeUserNotFound } from '../lib/errors';
+import { safeJsonParse } from '../lib/safeJson';
 import { validateScopes } from '../lib/jwt';
 import { randomString, timingSafeEqual } from '../lib/crypto';
 import { AppContext } from './context';
@@ -487,7 +488,10 @@ export class OAuthService {
     const raw = await kvFor(this.ctx.env, 'session').get(`${AUTH_CODE_PREFIX}${args.code}`);
     if (!raw) throw new AppError(CodeCredentialInvalid, 'Invalid or expired authorization code');
     await kvFor(this.ctx.env, 'session').delete(`${AUTH_CODE_PREFIX}${args.code}`);
-    const authCode = JSON.parse(raw) as AuthorizationCode;
+    // KV 里的值可能是跨版本残留 / 被截断：解析失败按「授权码失效」处理，
+    // 别让 SyntaxError 冒成 500（这条路径删完 code 就回不去了，重试也没用）。
+    const authCode = safeJsonParse<AuthorizationCode>(raw);
+    if (!authCode) throw new AppError(CodeCredentialInvalid, 'Invalid or expired authorization code');
 
     if (authCode.client_id !== args.client_id) {
       throw new AppError(CodeCredentialInvalid, 'Client ID mismatch');

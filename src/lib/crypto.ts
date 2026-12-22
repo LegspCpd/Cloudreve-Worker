@@ -1,22 +1,37 @@
 /**
  * 密码摘要、随机串与摘要工具。
  *
- * 密码存储格式对应 Cloudreve v4 `inventory/user.go` 的 `digestPassword`：
- *   `<32位随机salt>:<sha256hex(password + salt)>`
- * 校验时按冒号切分；第二段长度为 64 视为 sha256（v4），否则按 sha1 处理（v3 兼容）。
+ * 密码存储格式有四种，`checkPassword` 全部认：
+ *   - `pbkdf2:<iter>:<salt>:<hex>` —— 本实现写入的新格式（PBKDF2-SHA256）；
+ *   - `<32位salt>:<sha256hex(password + salt)>` —— 上游 v4 格式（仍可读，
+ *     校验通过后**惰性升级**成 pbkdf2）；
+ *   - `<salt>:<sha1hex(password + salt)>` —— v3 遗留；
+ *   - `md5:<hash>:<salt>` —— v2 遗留。
+ * 段数不同，所以按前缀/段数分流，不会互相误判。
  */
 
 import { md5 } from './md5';
 
 const ALPHABET = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
 
-/** 生成指定长度的随机串，取自密码学安全随机源。 */
+/**
+ * 生成指定长度的随机串，取自密码学安全随机源。
+ *
+ * 用拒绝采样而不是 `bytes[i] % 62`：256 不是 62 的整数倍（余 8），直接取模会让
+ * 前 8 个字母的概率高出 25%，每字符少 0.14 bit 熵。对盐和会话 ID 影响可以
+ * 忽略，但拒绝采样没有成本，就不留这个尾巴。
+ */
 export function randomString(length: number): string {
-  const bytes = new Uint8Array(length);
-  crypto.getRandomValues(bytes);
+  const limit = 256 - (256 % ALPHABET.length);
   let out = '';
-  for (let i = 0; i < length; i++) {
-    out += ALPHABET[bytes[i]! % ALPHABET.length];
+  while (out.length < length) {
+    const bytes = new Uint8Array(Math.max(16, length - out.length));
+    crypto.getRandomValues(bytes);
+    for (const b of bytes) {
+      if (b >= limit) continue;
+      out += ALPHABET[b % ALPHABET.length];
+      if (out.length === length) break;
+    }
   }
   return out;
 }
@@ -65,11 +80,38 @@ export function timingSafeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-/** 生成密码摘要：`<salt>:<sha256hex(password+salt)>`。 */
+/**
+ * PBKDF2 迭代次数。
+ *
+ * 上游用的是单轮 sha256，库一旦泄露，GPU 上每秒能试几十亿次，8 位以内的
+ * 弱口令几分钟就出来了。100k 次在 Workers 上约几十毫秒（Web Crypto 原生
+ * 实现，不占 JS 栈），足够把离线爆破拖到不划算，又不会让登录明显变慢。
+ * 迭代次数写在摘要串里，以后要调高不影响老库。
+ */
+const PBKDF2_ITERATIONS = 100_000;
+const PBKDF2_PREFIX = 'pbkdf2';
+
+async function pbkdf2Hex(password: string, salt: string, iterations: number): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits'],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: encoder.encode(salt), iterations, hash: 'SHA-256' },
+    key,
+    256,
+  );
+  return toHex(new Uint8Array(bits));
+}
+
+/** 生成密码摘要：`pbkdf2:<iter>:<salt>:<hex>`。 */
 export async function digestPassword(password: string): Promise<string> {
   const salt = randomString(32);
-  const digest = await sha256Hex(password + salt);
-  return `${salt}:${digest}`;
+  const digest = await pbkdf2Hex(password, salt, PBKDF2_ITERATIONS);
+  return `${PBKDF2_PREFIX}:${PBKDF2_ITERATIONS}:${salt}:${digest}`;
 }
 
 /**
@@ -94,6 +136,18 @@ export async function checkPassword(
   password: string,
 ): Promise<PasswordCheckResult> {
   if (!stored) return { ok: false };
+
+  // 本实现写入的格式：`pbkdf2:<iter>:<salt>:<hex>`
+  if (stored.startsWith(`${PBKDF2_PREFIX}:`)) {
+    const [, iterRaw, salt, expected] = stored.split(':');
+    const iterations = Number(iterRaw);
+    if (!salt || !expected || !Number.isInteger(iterations) || iterations <= 0) {
+      return { ok: false };
+    }
+    const actual = await pbkdf2Hex(password, salt, iterations);
+    return { ok: timingSafeEqual(actual, expected) };
+  }
+
   const parts = stored.split(':');
   if (parts.length !== 2 && parts.length !== 3) return { ok: false };
 
@@ -118,7 +172,10 @@ export async function checkPassword(
   const [salt, expected] = parts as [string, string];
   const hasher = expected.length === 64 ? sha256Hex : sha1Hex;
   const actual = await hasher(password + salt);
-  return { ok: timingSafeEqual(actual, expected) };
+  if (!timingSafeEqual(actual, expected)) return { ok: false };
+  // 老格式（单轮 sha256 / sha1）校验通过就地升级：调用方会把 upgradeToV4 写回库，
+  // 用户下次登录起就是 pbkdf2，不需要强制改密。
+  return { ok: true, upgradeToV4: await digestPassword(password) };
 }
 
 /** 生成 RFC4122 v4 UUID。 */

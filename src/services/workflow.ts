@@ -57,8 +57,8 @@ import {
   walkTar,
 } from '../lib/tar';
 import { openSevenZip } from '../lib/sevenzip';
-import { extractXz } from '../lib/xz';
-import { extractBzip2 } from '../lib/bzip2';
+import { extractXz, MAX_XZ_EXTRACT_BYTES } from '../lib/xz';
+import { extractBzip2, MAX_BZ2_EXTRACT_BYTES } from '../lib/bzip2';
 import { joinUnder, URI, validateName } from './uri';
 import { dispatchRemoteDownload, dispatchTranscode, dispatchArchiveTask, markDispatched } from './nodeTasks';
 import { probeAndStore } from './media/indexer';
@@ -108,8 +108,26 @@ export const MAX_EXTRACT_ZIP_BYTES = 80 * 1024 * 1024;
  */
 export const MAX_EXTRACT_ENCRYPTED_ZIP_BYTES = 32 * 1024 * 1024;
 
-/** 单个条目解压后的上限（防 zip bomb 的硬闸门）。 */
-const MAX_EXTRACT_ENTRY_BYTES = 100 * 1024 * 1024;
+/**
+ * 必须整段进内存的压缩包（xz / bz2）上限。
+ *
+ * 这两种格式不支持随机访问：压缩包本体和解压结果**同时**驻留内存。原来
+ * 输入按 80 MiB、输出按 64 MiB 各自封顶，加起来 144 MiB，已经超过 isolate
+ * 的 128 MiB —— 一个 80 MiB 的 `.tar.xz` 就能把请求打成 1102。输入收到
+ * 32 MiB，输出再按剩余预算收紧（见解压分支里的 budget）。
+ */
+export const MAX_EXTRACT_BUFFERED_BYTES = 32 * 1024 * 1024;
+
+/**
+ * 单个条目解压后的上限（防 zip bomb 的硬闸门）。
+ *
+ * 100 MiB 等于「压缩数据 + 解压缓冲 + 落库 Blob 拷贝」三份贴着 128 MiB 上限，
+ * 正常网盘场景里单文件超过 32 MiB 的压缩包很少，收紧到 32 MiB。
+ */
+const MAX_EXTRACT_ENTRY_BYTES = 32 * 1024 * 1024;
+
+/** 单次解压请求允许占用的总内存预算（isolate 128 MiB 的保守值）。 */
+const EXTRACT_MEMORY_BUDGET = 96 * 1024 * 1024;
 
 /** 解压 / 导入任务的条目数上限（条目录、目录创建都是逐条 DB 写）。 */
 const MAX_WORKFLOW_ENTRIES = 1000;
@@ -677,8 +695,14 @@ export class WorkflowService {
       }
 
       // 加密压缩包要先把整段密文解成明文才能随机读 central directory，
-      // 内存峰值是「密文 + 明文」两份，所以上限比明文包低一档。
-      const limit = entity.enc_meta ? MAX_EXTRACT_ENCRYPTED_ZIP_BYTES : MAX_EXTRACT_ZIP_BYTES;
+      // 内存峰值是「密文 + 明文」两份，所以上限比明文包低一档；xz / bz2 同样
+      // 整段进内存（输入 + 输出并存），也按低档算。
+      const buffered = fmt === 'tar.xz' || fmt === 'xz' || fmt === 'tar.bz2' || fmt === 'bz2';
+      const limit = entity.enc_meta
+        ? MAX_EXTRACT_ENCRYPTED_ZIP_BYTES
+        : buffered
+          ? MAX_EXTRACT_BUFFERED_BYTES
+          : MAX_EXTRACT_ZIP_BYTES;
       if (entity.size > limit) {
         throw new AppError(
           CodeFeatureNotEnabled,
@@ -811,12 +835,15 @@ export class WorkflowService {
         await extractEntries(entries, (e) => readTarEntry(read, e as Parameters<typeof readTarEntry>[1]));
       } else if (fmt === 'tar.xz' || fmt === 'xz' || fmt === 'tar.bz2' || fmt === 'bz2') {
         // xz / bz2 不支持随机访问：整包读进来解一层。解出来的 tar / 文件都在
-        // 内存，上限由各自的 MAX_*_EXTRACT_BYTES 卡住（64 MiB）。
+        // 内存，所以输出上限必须从**剩余**预算里算，不能各自按 64 MiB 给 ——
+        // 那样输入 32 MiB + 输出 64 MiB 又顶到 96 MiB，叠上 tar 解析缓冲
+        // 与落库拷贝就会超 128 MiB。
         const compressed = await drain(await source.openFull());
+        const outBudget = Math.max(0, EXTRACT_MEMORY_BUDGET - compressed.length);
         const plain =
           fmt === 'tar.xz' || fmt === 'xz'
-            ? extractXz(compressed)
-            : extractBzip2(compressed);
+            ? extractXz(compressed, Math.min(MAX_XZ_EXTRACT_BYTES, outBudget))
+            : extractBzip2(compressed, Math.min(MAX_BZ2_EXTRACT_BYTES, outBudget));
         const memRead = async (s: number, e: number) => plain.slice(s, e + 1);
 
         if (fmt === 'xz' || fmt === 'bz2') {

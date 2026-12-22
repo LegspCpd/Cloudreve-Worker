@@ -3,7 +3,10 @@
 // SSRF 解析后校验、迁移账本、文档一致性。
 // 跑法：node test/security-fixes.mjs
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import fsLib from 'node:fs';
+import { pbkdf2Sync } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as esbuild from 'esbuild';
@@ -322,6 +325,116 @@ check('S2 放行站内相对回调', !rejectsRedirect('/callback/desktop'));
 check('S2 放行 loopback', !rejectsRedirect('http://127.0.0.1/callback'));
 check('S2 默认仍拒外部 https', rejectsRedirect('https://evil.com/cb'));
 check('S2 显式放行时才接受外部 https', !rejectsRedirect('https://example.com/cb', true));
+
+// ---------------------------------------------------------------------------
+// 第四轮（10 项）：口令 KDF、解压内存预算、DAV 类型、prepare 限速、强制解锁、
+// KV 脏数据、OG 页脚本、WOPI 比较、agent 路径、随机串取模
+// ---------------------------------------------------------------------------
+
+const cryptoOut = path.join(tmp, 'crypto.mjs');
+await esbuild.build({
+  entryPoints: [path.join(ROOT, 'src/lib/crypto.ts')],
+  bundle: true, format: 'esm', platform: 'node', target: 'node22', outfile: cryptoOut, logLevel: 'silent',
+});
+const crypto = await import(`file://${cryptoOut}?v=${Date.now()}`);
+
+const pbkdf2Hash = await crypto.digestPassword('correct horse');
+check('K1 新摘要带 pbkdf2 前缀与迭代次数', /^pbkdf2:\d+:/.test(pbkdf2Hash), pbkdf2Hash.slice(0, 24));
+check('K1 正确口令通过', (await crypto.checkPassword(pbkdf2Hash, 'correct horse')).ok);
+check('K1 错误口令拒绝', !(await crypto.checkPassword(pbkdf2Hash, 'wrong')).ok);
+check('K1 摘要里没有明文', !pbkdf2Hash.includes('correct horse'));
+check('K1 每次盐不同', (await crypto.digestPassword('correct horse')) !== pbkdf2Hash);
+
+// 上游 v4 格式（单轮 sha256）必须还能登录，并在校验通过时给出升级摘要
+const legacySalt = crypto.randomString(32);
+const legacyHash = `${legacySalt}:${await crypto.sha256Hex('hunter2' + legacySalt)}`;
+const legacyOk = await crypto.checkPassword(legacyHash, 'hunter2');
+check('K2 老格式仍可登录', legacyOk.ok);
+check('K2 老格式校验后给出升级摘要', typeof legacyOk.upgradeToV4 === 'string' && legacyOk.upgradeToV4.startsWith('pbkdf2:'));
+check('K2 升级摘要可用同一口令验证', (await crypto.checkPassword(legacyOk.upgradeToV4, 'hunter2')).ok);
+check('K2 老格式错误口令不给升级串', !(await crypto.checkPassword(legacyHash, 'nope')).upgradeToV4);
+check('K2 登录路径会把升级摘要写回库', userSvcSrc.includes('pwCheck.upgradeToV4'));
+// scripts/seed.mjs 是 Node 侧的另一份实现，两边摘要必须能互相校验
+const seedSalt = 'abcdefghijklmnopqrstuvwxyz012345';
+const seedHash = `pbkdf2:100000:${seedSalt}:${pbkdf2Sync('seed-pass', seedSalt, 100000, 32, 'sha256').toString('hex')}`;
+check('K3 seed 写的摘要 Worker 能校验', (await crypto.checkPassword(seedHash, 'seed-pass')).ok);
+check('K3 seed 用的迭代次数与 Worker 一致', read('scripts/seed.mjs').includes('const PBKDF2_ITERATIONS = 100_000;'));
+check('K2 空摘要不通过', !(await crypto.checkPassword('', 'x')).ok && !(await crypto.checkPassword(null, 'x')).ok);
+
+// 随机串：拒绝采样后长度与字符集不变
+const rs = crypto.randomString(64);
+check('R 随机串长度与字符集', rs.length === 64 && /^[A-Za-z0-9]+$/.test(rs));
+check('R 用拒绝采样而不是取模', read('src/lib/crypto.ts').includes('if (b >= limit) continue;'));
+
+// 解压内存预算：xz / bz2 是「输入 + 输出」同时驻留，不能各自按 80/64 MiB 算
+const wfSrc = read('src/services/workflow.ts');
+check('E1 xz/bz2 整包上限 32 MiB', /MAX_EXTRACT_BUFFERED_BYTES = 32 \* 1024 \* 1024/.test(wfSrc));
+check('E1 单条目上限收到 32 MiB', /MAX_EXTRACT_ENTRY_BYTES = 32 \* 1024 \* 1024/.test(wfSrc));
+check('E1 输出按剩余预算收紧', wfSrc.includes('EXTRACT_MEMORY_BUDGET - compressed.length'));
+check('E1 预算给到 isolate 内', /EXTRACT_MEMORY_BUDGET = 96 \* 1024 \* 1024/.test(wfSrc));
+check('E1 整包格式走低档上限', wfSrc.includes("fmt === 'tar.xz' || fmt === 'xz' || fmt === 'tar.bz2' || fmt === 'bz2'"));
+
+// DAV 分发面：存储侧声明的类型不能直接回显
+check('D1 DAV GET 走 safeContentType', davSrc.includes("safeContentType(content.contentType ?? undefined, file.name ?? '')"));
+check('D1 DAV 不再直接回显存储类型', !davSrc.includes("c.header('Content-Type', content.contentType ?? 'application/octet-stream')"));
+
+// /session/prepare：匿名探测端点要限速
+check('P1 prepare 有限速桶', read('src/lib/rateLimit.ts').includes("prepareByIp: { bucket: 'session:prepare:ip'"));
+check('P1 prepare 路由真的调用', /sessionRoutes\.get\('\/prepare'[\s\S]{0,400}RATE_LIMITS\.prepareByIp/.test(read('src/routes/session.ts')));
+
+// 强制解锁是管理动作
+check('L1 强制解锁要求管理员', /fileRoutes\.delete\('\/lock'[\s\S]{0,500}ctx\.isAdmin/.test(fileSrc));
+check('L1 强制解锁回 adminRequired', /fileRoutes\.delete\('\/lock'[\s\S]{0,500}Err\.adminRequired\(\)/.test(fileSrc));
+
+// KV 脏数据：解析失败按「失效」处理，不要 500
+const safeJsonOut = path.join(tmp, 'safejson.mjs');
+await esbuild.build({
+  entryPoints: [path.join(ROOT, 'src/lib/safeJson.ts')],
+  bundle: true, format: 'esm', platform: 'node', target: 'node22', outfile: safeJsonOut, logLevel: 'silent',
+});
+const { safeJsonParse } = await import(`file://${safeJsonOut}?v=${Date.now()}`);
+check('J1 非法 JSON 返回 null', safeJsonParse('{oops') === null);
+check('J1 空值返回 null', safeJsonParse(null) === null && safeJsonParse('') === null);
+check('J1 正常值原样返回', safeJsonParse('{"a":1}')?.a === 1);
+check('J1 授权码解析走 safeJsonParse', read('src/services/oauth.ts').includes('safeJsonParse<AuthorizationCode>(raw)'));
+check('J1 passkey 会话解析走 safeJsonParse', read('src/services/passkey.ts').includes('safeJsonParse<AuthnSession>(raw)'));
+check('J1 上传会话不再用 get(..., json)', !read('src/services/upload.ts').includes(".get(`${SESSION_PREFIX}${sessionId}`, 'json')"));
+
+// 分享 OG 页：脚本内联不能用 HTML 转义
+const ogSrc = read('src/services/share-preview.ts');
+check('O1 脚本不再复用 HTML 转义', !ogSrc.includes('window.location.href = "${e(d.redirectUrl)}"'));
+check('O1 脚本用 jsString 序列化', ogSrc.includes('window.location.href = ${jsString(d.redirectUrl)}'));
+check('O1 < 被转义防止提前闭合', ogSrc.includes("replace(/</g, '\\\\u003c')"));
+
+// WOPI token 常量时间比较
+check('W1 WOPI token 用 timingSafeEqual', fileSrc.includes('timingSafeEqual(session.token, accessToken)'));
+
+// agent：符号链接不能逃出根目录，递归要有深度上限
+const agentSrc = read('agent/cloudreve-node-agent.mjs');
+check('A1 agent 用 realpath 二次校验', agentSrc.includes('fs.realpathSync(probe)'));
+check('A1 agent 递归有深度上限', agentSrc.includes('MAX_WALK_DEPTH') && agentSrc.includes('walk(abs, rel, depth + 1)'));
+{
+  // 直接把 agent 源码里的这几个函数切出来跑：agent 必须保持单文件零依赖，
+  // 不能为了测试改成 ESM 导出，所以这里用源码切片 + new Function。
+  const start = agentSrc.indexOf('let realRootCache = null;');
+  const end = agentSrc.indexOf('function decodeSrc(');
+  const slice = agentSrc.slice(start, end);
+  const factory = new Function('path', 'fs', 'ROOT', `${slice}\nreturn { resolveInRoot };`);
+  const rootDir = mkdtempSync(path.join(tmpdir(), 'agent-root-'));
+  const outside = mkdtempSync(path.join(tmpdir(), 'agent-out-'));
+  writeFileSync(path.join(outside, 'secret.txt'), 'x');
+  mkdirSync(path.join(rootDir, 'sub'));
+  writeFileSync(path.join(rootDir, 'sub', 'ok.txt'), 'x');
+  symlinkSync(outside, path.join(rootDir, 'escape'));
+  symlinkSync(path.join(rootDir, 'sub'), path.join(rootDir, 'alias'));
+  const { resolveInRoot } = factory(path, fsLib, rootDir);
+  const throws = (fn) => { try { fn(); return false; } catch { return true; } };
+  check('A2 根内路径放行', resolveInRoot('sub/ok.txt').startsWith(rootDir));
+  check('A2 ../ 逃逸被拒', throws(() => resolveInRoot('../etc/passwd')));
+  check('A2 符号链接逃出根目录被拒', throws(() => resolveInRoot('escape/secret.txt')));
+  check('A2 根内符号链接仍可用', resolveInRoot('alias/ok.txt').startsWith(rootDir));
+  check('A2 新建文件按父目录校验后放行', resolveInRoot('sub/new.txt').startsWith(rootDir));
+}
 
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);

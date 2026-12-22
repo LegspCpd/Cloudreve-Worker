@@ -19,6 +19,7 @@
  */
 import type { Env } from '../env';
 import { kvFor } from '../lib/kvRouter';
+import { safeJsonParse } from '../lib/safeJson';
 import type { HashIDCodec } from '../lib/hashid';
 import { AppError, CodeInternalSetting, CodeNotFound, CodeParamErr, CodeWebAuthnCredentialError } from '../lib/errors';
 import {
@@ -111,7 +112,8 @@ export class PasskeyService {
     const raw = await kvFor(this.env, 'session').get(key);
     if (!raw) return null;
     await kvFor(this.env, 'session').delete(key);
-    return JSON.parse(raw) as AuthnSession;
+    // 解析失败等同于「会话不存在」，调用方按 CodeWebAuthnSessionExpired 处理
+    return safeJsonParse<AuthnSession>(raw);
   }
 
   // -----------------------------------------------------------------------

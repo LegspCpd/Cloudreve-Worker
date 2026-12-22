@@ -12,7 +12,7 @@
  *   3 = 匿名组（IsAnonymous，游客访问分享时使用）
  */
 import { readFileSync, existsSync } from 'node:fs';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, pbkdf2Sync, randomBytes, randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { neon } from '@neondatabase/serverless';
@@ -97,11 +97,17 @@ function encodePermissions(bits) {
   return `\\x${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
 }
 
-/** 与 Worker 端一致的密码摘要：`<salt>:<sha256hex(password+salt)>` */
+/**
+ * 与 Worker 端一致的密码摘要：`pbkdf2:<iter>:<salt>:<hex>`。
+ *
+ * 迭代次数必须和 src/lib/crypto.ts 的 PBKDF2_ITERATIONS 一致 —— 两边写出来的
+ * 摘要要能互相校验（Worker 按串里的 iter 值算，所以改了也不会读不出旧库）。
+ */
+const PBKDF2_ITERATIONS = 100_000;
 function digestPassword(password) {
   const salt = randomBytes(24).toString('hex').slice(0, 32);
-  const digest = createHash('sha256').update(password + salt).digest('hex');
-  return `${salt}:${digest}`;
+  const digest = pbkdf2Sync(password, salt, PBKDF2_ITERATIONS, 32, 'sha256').toString('hex');
+  return `pbkdf2:${PBKDF2_ITERATIONS}:${salt}:${digest}`;
 }
 
 // 权限位号取自 inventory/types/types.go 的 GroupPermission

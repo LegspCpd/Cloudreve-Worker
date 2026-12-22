@@ -43,6 +43,7 @@ import { revealDavPassword } from '../lib/davPassword';
 import { joinDavAccountUri } from '../lib/davAccountUri';
 import { coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
 import { sha256Hex } from '../lib/crypto';
+import { attachmentDisposition, safeContentType } from '../lib/disposition';
 import { RATE_LIMITS, clientIp, clientIpTrusted, hitRateLimit } from '../lib/rateLimit';
 import {
   CodeFileNotFound,
@@ -985,7 +986,13 @@ davRoutes.on(['GET', 'HEAD'], '*', async (c) => {
   const content = await openEntityStream(ctx, file, c.req.header('Range') ?? null, c.req.method === 'HEAD');
   if (!content) return c.body(null, 404);
 
-  c.header('Content-Type', content.contentType ?? 'application/octet-stream');
+  // 存储侧的 Content-Type 是上传时声明的，不能直接回显：`/api/v4/file/content`
+  // 早就统一走 safeContentType（HTML/JS/XML 降级成附件、SVG 加 sandbox），
+  // 只有 DAV 这条分发面漏了 —— 同一个文件换个协议就能拿回可执行的类型。
+  const safe = safeContentType(content.contentType ?? undefined, file.name ?? '');
+  c.header('Content-Type', safe.contentType);
+  for (const [hk, hv] of Object.entries(safe.extraHeaders)) c.header(hk, hv);
+  if (safe.forceAttachment) c.header('Content-Disposition', attachmentDisposition(file.name ?? 'download'));
   c.header('Accept-Ranges', 'bytes');
   c.header('Last-Modified', httpDate(file.updated_at ?? new Date()));
   c.header('ETag', `"${Number(file.size ?? 0)}-${Math.floor((file.updated_at ?? new Date()).getTime() / 1000)}"`);

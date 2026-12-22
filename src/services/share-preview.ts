@@ -66,6 +66,18 @@ interface OgData {
   redirectUrl: string;
 }
 
+/**
+ * 内联脚本里的字符串字面量。
+ *
+ * `<script>` 是 raw text 元素：里面写 `&amp;` 不会被解码成 `&`，跳转地址
+ * 里只要有两个以上查询参数就会变成 `...&amp;foo=bar`（参数名成了 `amp;foo`），
+ * 爬虫抓到的预览页跳过去是坏的。所以脚本内联**不能**复用 HTML 转义，
+ * 要用 JS 自己的序列化，并把 `<` 转掉以杜绝 `</script>` 提前闭合。
+ */
+function jsString(value: string): string {
+  return JSON.stringify(value).replace(/</g, '\\u003c');
+}
+
 function renderOgHtml(d: OgData): string {
   const e = escapeHtml;
   return `<!DOCTYPE html>
@@ -85,7 +97,7 @@ function renderOgHtml(d: OgData): string {
     <title>${e(d.title)} - ${e(d.siteName)}</title>
 </head>
 <body>
-    <script>window.location.href = "${e(d.redirectUrl)}";</script>
+    <script>window.location.href = ${jsString(d.redirectUrl)};</script>
     <noscript><a href="${e(d.redirectUrl)}">${e(d.title)}</a></noscript>
 </body>
 </html>`;
