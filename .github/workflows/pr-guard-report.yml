@@ -52,6 +52,10 @@ jobs:
           node-version: '24.24.0'
 
       - name: Download verdict
+        # If the guard job crashed before uploading an artifact (or Checks
+        # failed for another reason), let the reporter exit cleanly instead of
+        # adding a second red check on top of the real failure.
+        continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8 (cross-run download)
         with:
           run-id: ${{ github.event.workflow_run.id }}

@@ -63,15 +63,11 @@ on:
         type: boolean
         default: false
 
-# Fork pull_request runs get a read-only token regardless of what is declared
-# here, so the broad set is safe: only jobs on trusted events (push, schedule,
-# issues, workflow_run) actually use the write grants.
+# Least privilege at the workflow level: jobs that execute code from a
+# pull_request inherit only contents: read. Write scopes are granted at job
+# level for trusted events (SARIF upload, issue triage, stale sweep, pin sync).
 permissions:
   contents: read
-  issues: write
-  pull-requests: write
-  security-events: write
-  actions: read
 
 concurrency:
   group: >-
@@ -349,7 +345,8 @@ jobs:
     name: Issue triage
     if: github.event_name == 'issues'
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    # Two AI calls, each with a 5-minute total retry budget.
+    timeout-minutes: 12
     permissions:
       contents: read
       issues: write
@@ -430,8 +427,10 @@ jobs:
           persist-credentials: false
 
       - name: actionlint
+        # Pin the installer script to a release tag: downloading from `main`
+        # executes whatever happens to be at that URL at run time.
         run: |
-          bash <(curl -sSf https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
+          bash <(curl -sSf https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash)
           ./actionlint -color
 
       - name: zizmor
@@ -527,6 +526,8 @@ jobs:
     if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      security-events: write
     steps:
       # Scheduled runs fire every day; only spend the ~20 min scan on Mondays.
       # Job-level `if` cannot read the calendar, so the gate lives here.
@@ -852,6 +853,9 @@ jobs:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      issues: write
+      pull-requests: write
     steps:
       # Deliberately generous: 45 days to warn, 15 more to close. Most issues
       # here are deployment troubles that solve themselves within weeks, and a
@@ -885,19 +889,20 @@ jobs:
   # Upstream frontend sync (schedule: every 3rd day / dispatch)
   #
   # Every 3 days, compare the pinned cloudreve/frontend commit with master.
-  # Same pin → no-op (the common case, zero cost). New commit → bump the pin,
-  # commit with [skip ci], dispatch ci.yml.
-  #
-  # Why [skip ci]: a pin-only commit triggering ci.yml would race the bundle
-  # build — ci would try to download a bundle that does not exist yet, fall
-  # back to a source build and waste 2-3 minutes. Build Frontend finishes,
-  # then dispatches ci.yml explicitly, at which point the fast path works.
+  # Same pin -> no-op (the common case, zero cost). New commit -> bump the pin
+  # and push to main. The push triggers ci.yml, whose first job is "Ensure
+  # frontend bundle" (build-frontend.yml): it builds any missing bundle before
+  # the downstream build and deploy run.
+  # Do NOT use [skip ci]: it leaves no Checks run for the pushed SHA, so
+  # ci.yml's checks-gate fails closed after waiting for one.
   # -------------------------------------------------------------------------
   sync-frontend:
     name: Sync upstream frontend
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.sync_frontend == true)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
       # Job-level `if` cannot read the calendar; the gate lives here.
       - name: Every 3rd day?
@@ -936,8 +941,8 @@ jobs:
             -H "Authorization: Bearer $GH_TOKEN" \
             "https://api.github.com/repos/cloudreve/frontend/commits/master" \
             | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{const j=JSON.parse(s);console.log(j.sha||'')}catch(e){console.log('')}})")
-          if [ -z "$SHA" ]; then
-            echo "::warning::Could not fetch upstream commit (rate limit or network) - skipping this run"
+          if ! printf '%s' "$SHA" | grep -qE '^[0-9a-f]{40}$'; then
+            echo "::warning::Could not fetch a valid upstream commit (rate limit or network) - skipping this run"
             echo "sha=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -980,20 +985,9 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add scripts/fetch-frontend.mjs
-          git commit -q -m "chore: sync upstream frontend ${OLD:0:7} → ${NEW:0:7} [skip ci]"
+          git commit -q -m "chore: sync upstream frontend ${OLD:0:7} -> ${NEW:0:7}"
           git push origin main
-          echo "✅ New pin committed"
-
-      - name: Trigger the build
-        if: steps.decide.outputs.update == 'true' && inputs.sync_dry_run != true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          # ci.yml's first job is "Ensure frontend bundle" (calls build-frontend);
-          # the build-check job waits on it via `needs`. One dispatch covers
-          # bundle, build, test and deploy — no separate Build Frontend run needed.
-          gh workflow run ci.yml --ref main
-          echo "✅ Dispatched ci.yml (ensures frontend bundle first, then build/test/deploy)"
+          echo "New pin committed; the push triggers ci.yml and Checks"
 
       - name: Result
         if: steps.when.outputs.run != 'false'

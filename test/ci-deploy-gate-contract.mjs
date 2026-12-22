@@ -72,8 +72,37 @@ for (const name of ['deploy-cloudflare', 'deploy-edgeone']) {
 check('T6 dispatch on a non-main ref cannot build or write back an artifact', () => {
   const fe = job('frontend');
   const art = job('artifact');
-  assert.match(fe, /github\.event_name == 'push' \|\| \(github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/main'\)/);
-  assert.match(art, /github\.event_name == 'pull_request' \|\| github\.ref == 'refs\/heads\/main'/);
+  const mainOnly = /github\.event_name == 'push' \|\| \(github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/main'\)/;
+  assert.match(fe, mainOnly);
+  assert.match(art, mainOnly);
+});
+
+check('T7 PR artifact check is read-only and cannot push to main', () => {
+  const artPr = job('artifact-pr');
+  assert.match(artPr, /if: github\.event_name == 'pull_request'/);
+  assert.match(artPr, /permissions:\s*\n\s*contents: read/);
+  assert.match(artPr, /persist-credentials: false/);
+  assert.doesNotMatch(artPr, /git push|contents: write/);
+  const build = job('build');
+  assert.match(build, /needs: \[artifact, artifact-pr\]/);
+  assert.match(build, /needs\.artifact\.outputs\.sha \|\| needs\.artifact-pr\.outputs\.sha/);
+});
+
+check('T8 gate polling window outlasts a queued Checks run', () => {
+  const g = job('checks-gate');
+  assert.match(g, /for i in \$\(seq 1 100\)/);
+  assert.match(g, /timeout-minutes: 30/);
+});
+
+check('T9 frontend pin sync never uses [skip ci] (keeps a Checks run for the gate)', () => {
+  const checks = readFileSync(path.join(ROOT, '.github/workflows/checks.yml'), 'utf8');
+  const starts = [...checks.matchAll(/^  ([a-z][a-z0-9-]*):\s*$/gm)];
+  const i = starts.findIndex((m) => m[1] === 'sync-frontend');
+  assert.ok(i >= 0, 'job sync-frontend missing');
+  const end = i + 1 < starts.length ? starts[i + 1].index : checks.length;
+  const live = checks.slice(starts[i].index, end)
+    .split('\n').filter((l) => !l.trim().startsWith('#')).join('\n');
+  assert.doesNotMatch(live, /\[skip ci\]/);
 });
 
 console.log(`\n${pass} passed, ${fail} failed`);
