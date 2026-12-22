@@ -257,5 +257,71 @@ check(
     read('src/env.ts').includes('ALLOW_INSECURE_OIDC?: string'),
 );
 
+// ---------------------------------------------------------------------------
+// 第三轮审计（2 项）：头像 SVG 同源 XSS + redirect_uri 反斜杠绕过
+// ---------------------------------------------------------------------------
+
+// 头像：白名单按位图收，读路径把历史 svg 降级。跑真实代码，不是文本断言。
+const avatarOut = path.join(tmp, 'avatar-type.mjs');
+await esbuild.build({
+  entryPoints: [path.join(ROOT, 'src/lib/avatarType.ts')],
+  bundle: true, format: 'esm', platform: 'node', target: 'node22', outfile: avatarOut, logLevel: 'silent',
+});
+const avatar = await import(`file://${avatarOut}?v=${Date.now()}`);
+check(
+  'S1 头像放行四种位图',
+  ['image/jpeg', 'image/png', 'image/webp', 'image/gif'].every((t) => avatar.avatarContentType(t) === t),
+);
+check('S1 头像拒绝 svg', avatar.avatarContentType('image/svg+xml') === null);
+check('S1 头像拒绝带参数的 svg', avatar.avatarContentType('image/svg+xml; charset=utf-8') === null);
+check('S1 头像拒绝 html 伪装', avatar.avatarContentType('text/html') === null);
+check('S1 大小写与参数归一', avatar.avatarContentType('IMAGE/PNG; q=1') === 'image/png');
+check('S1 历史数据里的 svg 读出来是 jpeg', avatar.storedAvatarContentType('image/svg+xml') === 'image/jpeg');
+check('S1 扩展名按归一后的类型取', avatar.avatarExtension('image/webp') === '.webp');
+const userSvcSrc = read('src/services/user.ts');
+check('S1 上传路径按白名单校验', userSvcSrc.includes('const normalizedType = avatarContentType(contentType)'));
+check('S1 落盘元数据用归一后的类型', !userSvcSrc.includes('mimeType: contentType,'));
+check('S1 读路径不再用 image/ 前缀', !userSvcSrc.includes("ct.toLowerCase().startsWith('image/')"));
+const userRouteSrc = read('src/routes/user.ts');
+check('S1 路由层同样按白名单校验', userRouteSrc.includes('if (!avatarContentType(contentType))'));
+// 换存储时不能把 svg 降级成「jpeg 元数据 + svg 内容」，直接不搬
+check('S1 迁移路径跳过非白名单类型', userSvcSrc.includes('if (!normalizedType) return null;'));
+check('S1 迁移路径不再降级后落盘', !userSvcSrc.includes('storedAvatarContentType(contentType)'));
+// 四个响应分支（外链 302 / 流式 / gravatar 302 / 内置 svg）都要带安全头
+check(
+  'S1 四个头像分支都带 nosniff + CSP',
+  (userRouteSrc.match(/\.\.\.AVATAR_SECURITY_HEADERS/g) ?? []).length === 4 &&
+    userRouteSrc.includes("'X-Content-Type-Options': 'nosniff'") &&
+    userRouteSrc.includes("'Content-Security-Policy': \"sandbox; default-src 'none'\""),
+);
+
+// redirect_uri：`/\host` 与 `//host` 在 WHATWG 解析下等价，都得拒。
+const oauthOut = path.join(tmp, 'oauth-redirect.mjs');
+await esbuild.build({
+  entryPoints: [path.join(ROOT, 'src/services/oauth.ts')],
+  bundle: true, format: 'esm', platform: 'node', target: 'node22', outfile: oauthOut, logLevel: 'silent',
+});
+const { assertSafeRedirectUri } = await import(`file://${oauthOut}?v=${Date.now()}`);
+const rejectsRedirect = (uri, allowExternal) => {
+  try {
+    assertSafeRedirectUri(uri, allowExternal);
+    return false;
+  } catch {
+    return true;
+  }
+};
+check('S2 拒绝 //host', rejectsRedirect('//evil.com'));
+check('S2 拒绝 /\\host', rejectsRedirect('/\\evil.com'));
+check('S2 拒绝 /\\/host', rejectsRedirect('/\\/evil.com'));
+// WHATWG 解析前会删掉 ASCII tab/LF/CR：tab 正好占住 uri[1]，只看字符会漏
+check('S2 拒绝 /<TAB>\\host', rejectsRedirect('/\t\\evil.com'));
+check('S2 拒绝 /<LF>\\host', rejectsRedirect('/\n\\evil.com'));
+check('S2 拒绝 /<CR>\\host', rejectsRedirect('/\r\\evil.com'));
+check('S2 拒绝 /<TAB>//host', rejectsRedirect('/\t//evil.com'));
+check('S2 放行站内相对回调', !rejectsRedirect('/callback/desktop'));
+check('S2 放行 loopback', !rejectsRedirect('http://127.0.0.1/callback'));
+check('S2 默认仍拒外部 https', rejectsRedirect('https://evil.com/cb'));
+check('S2 显式放行时才接受外部 https', !rejectsRedirect('https://example.com/cb', true));
+
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);

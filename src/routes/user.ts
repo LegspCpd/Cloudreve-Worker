@@ -32,6 +32,7 @@ import { AppError, CodeEmailSent, CodeNotFullySuccess, CodeRateLimited, Err } fr
 import { RATE_LIMITS, clientIp, clientIpTrusted, hitRateLimit } from '../lib/rateLimit';
 import { readBytesLimited, readJsonLimited } from '../lib/bodyLimit';
 import { avatarInitial, defaultAvatarSvg } from '../lib/defaultAvatar';
+import { avatarContentType } from '../lib/avatarType';
 
 // 注册/找回密码这些匿名端点的限速排在读 body 之后，必须先在受限字节上解析；
 // 头像单独设上限，避免把 100MB 请求体读进 128MB 的 isolate。
@@ -136,6 +137,19 @@ userRoutes.get('/capacity', async (c) => {
 });
 
 /** 头像 */
+/**
+ * 头像响应统一带的安全头。
+ *
+ * `nosniff`：别让浏览器把响应嗅探成别的类型（历史上头像可能是任意 `image/*`）。
+ * `CSP: sandbox`：万一响应是 svg（内置默认头像就是），直接导航打开时脚本也
+ * 拿不到本站上下文。302 分支上的 CSP 不会作用于跳转目标（真正兜住 svg 的是
+ * 文件端点的 `safeContentType`），放在这里只是让四个分支的头一致。
+ */
+const AVATAR_SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'Content-Security-Policy': "sandbox; default-src 'none'",
+} as const;
+
 userRoutes.get('/avatar/:id', async (c) => {
   const ctx = ctxOf(c);
   const avatar = await new UserService(ctx).getAvatar(c.req.param('id'));
@@ -157,7 +171,7 @@ userRoutes.get('/avatar/:id', async (c) => {
     // 这个接口，所以这里必须把请求转过去，否则这些用户的头像永远不显示。
     return new Response(null, {
       status: 302,
-      headers: { Location: avatar.url, 'Cache-Control': cacheControl },
+      headers: { Location: avatar.url, 'Cache-Control': cacheControl, ...AVATAR_SECURITY_HEADERS },
     });
   }
 
@@ -166,6 +180,7 @@ userRoutes.get('/avatar/:id', async (c) => {
       headers: {
         'Content-Type': avatar.contentType,
         'Cache-Control': cacheControl,
+        ...AVATAR_SECURITY_HEADERS,
         // 出图用的是哪个后端（r2 / policy:<id> / 兜底恢复后的那个）。排查
         // 「头像突然读不出来」时不用登录后台就能看出来源。
         ...(avatar.source ? { 'X-Avatar-Source': avatar.source } : {}),
@@ -184,11 +199,19 @@ userRoutes.get('/avatar/:id', async (c) => {
     // 管理员显式打开了 gravatar 兜底（见 settings/avatar_gravatar_enabled）。
     return new Response(null, {
       status: 302,
-      headers: { Location: await service.buildGravatarUrl(user), 'Cache-Control': cacheControl },
+      headers: {
+        Location: await service.buildGravatarUrl(user),
+        'Cache-Control': cacheControl,
+        ...AVATAR_SECURITY_HEADERS,
+      },
     });
   }
   return new Response(defaultAvatarSvg(String(user.id), avatarInitial(user.nick, user.email)), {
-    headers: { 'Content-Type': 'image/svg+xml; charset=utf-8', 'Cache-Control': cacheControl },
+    headers: {
+      'Content-Type': 'image/svg+xml; charset=utf-8',
+      'Cache-Control': cacheControl,
+      ...AVATAR_SECURITY_HEADERS,
+    },
   });
 });
 
@@ -370,8 +393,10 @@ userRoutes.put('/setting/avatar', async (c) => {
       return fail(c, e);
     }
   }
-  if (!contentType.startsWith('image/')) {
-    return fail(c, Err.param('Avatar must be an image'));
+  // 只收位图：image/svg+xml 也满足 `image/` 前缀，但它是可执行文档，
+  // 这个接口又是匿名可访问的（见 lib/avatarType.ts）。
+  if (!avatarContentType(contentType)) {
+    return fail(c, Err.param('Avatar must be a JPEG, PNG, WebP or GIF image'));
   }
   try {
     const avatar = await new UserService(ctx).uploadAvatar(body.buffer as ArrayBuffer, contentType);
