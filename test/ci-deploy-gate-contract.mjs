@@ -105,5 +105,13 @@ check('T9 frontend pin sync never uses [skip ci] (keeps a Checks run for the gat
   assert.doesNotMatch(live, /\[skip ci\]/);
 });
 
+check('T10 checks.yml keeps least-privilege defaults at workflow level', () => {
+  const checks = readFileSync(path.join(ROOT, '.github/workflows/checks.yml'), 'utf8');
+  const block = /^permissions:\n((?:  .*\n)+)/m.exec(checks);
+  assert.ok(block, 'top-level permissions missing');
+  assert.equal(block[1].trim(), 'contents: read');
+  assert.match(checks, /^  sync-frontend:[\s\S]*?^    permissions:\n      contents: write/m);
+});
+
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);
