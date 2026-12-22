@@ -133,6 +133,16 @@ sessionRoutes.delete('/token', async (c) => {
 
 sessionRoutes.get('/prepare', async (c) => {
   const ctx = ctxOf(c);
+  // 匿名端点 + 按邮箱回 404/200，等于「该邮箱是否注册」的探测器，先过限速。
+  const gate = await hitRateLimit(c.env, {
+    ...RATE_LIMITS.prepareByIp,
+    id: clientIp(c, c.env),
+    ipTrusted: clientIpTrusted(c, c.env),
+  });
+  if (!gate.ok) {
+    c.header('Retry-After', String(gate.retryAfter));
+    return fail(c, new AppError(CodeRateLimited, `Too many requests, retry in ${gate.retryAfter}s`));
+  }
   const email = c.req.query('email');
   if (!email) {
     return fail(c, Err.param('email is required'));

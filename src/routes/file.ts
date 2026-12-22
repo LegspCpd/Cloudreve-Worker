@@ -72,6 +72,7 @@ import {
 } from '../lib/errors';
 import { attachmentDisposition, safeContentType } from '../lib/disposition';
 import { checkEmojiPatch } from '../lib/emojiPresets';
+import { timingSafeEqual } from '../lib/crypto';
 import { acquireLock, forceReleaseLocks, readLock, releaseLock } from '../lib/atomicLock';
 import { throttleStream } from '../lib/throttle';
 import { sseClientId } from '../lib/sse';
@@ -948,10 +949,15 @@ fileRoutes.delete('/trash', async (c) => {
 /**
  * 强制解锁（上游 UnlockFileService）。管理端传 tokens[]，不检查持有者直接删。
  * edge 的锁在 key_values 里（DAV + WOPI 两套），之前这里是空操作，按钮点了没效果。
+ *
+ * 「不检查持有者」意味着它是**管理动作**：只给 Files.Write 的话，任何登录
+ * 用户只要拿到别人的锁 token 就能替人解锁。锁 token 由编辑器随机生成、不可猜，
+ * 但权限模型该严的地方不能靠「猜不到」。
  */
 fileRoutes.delete('/lock', async (c) => {
   const ctx = ctxOf(c);
   if (!ctx.user) return fail(c, Err.loginRequired());
+  if (!ctx.isAdmin) return fail(c, Err.adminRequired());
   if (!ctx.hasScopes(['Files.Write'])) return fail(c, Err.scopeInsufficient('Files.Write'));
   const body = (await c.req.json().catch(() => ({}))) as { tokens?: unknown };
   const tokens = Array.isArray(body.tokens)
@@ -1823,7 +1829,9 @@ async function wopiSessionOf(
   } catch {
     return null;
   }
-  if (session.token !== accessToken) return null;
+  // 常量时间比较：token 是高熵随机串，网络侧计时攻击不现实，但仓库里其它
+  // 密钥比对（回调密钥、分享密码、cron secret）都用 timingSafeEqual，保持一致。
+  if (!timingSafeEqual(session.token, accessToken)) return null;
   const fileId = ctx.codec.decodeFileID(fileIdRaw);
   if (fileId === null || fileId !== session.fileId) return null;
   const file = await ctx.files.byId(fileId);

@@ -254,6 +254,15 @@ export const RATE_LIMITS = {
    */
   socialCallbackByIp: { bucket: 'social:cb:ip', limit: 60, windowSec: 60 },
   /**
+   * 匿名登录方式探测（GET /session/prepare?email=）：30 次 / 分钟。
+   *
+   * 这个端点按上游语义会对不存在的邮箱回 404、对存在的回 `{webauthn_enabled,
+   * password_enabled}`，等于一个「某邮箱是否注册过」的探测器；每次还要一次
+   * DB 往返。其它匿名入口（register / reset / oauth app / dav auth）都有限速，
+   * 只有它漏了。30/分钟对正常登录（一次）绰绰有余。
+   */
+  prepareByIp: { bucket: 'session:prepare:ip', limit: 30, windowSec: 60 },
+  /**
    * 匿名 OAuth 应用信息查询（GET /session/oauth/app/:app_id）：120 次 / 分钟。
    * 该端点对未知的 UUID 形态 client_id 会自动插入 oauth_clients 行（S28），
    * 无限速时是无认证可放大的写库入口。

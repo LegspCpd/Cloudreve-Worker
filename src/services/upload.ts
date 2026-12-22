@@ -25,6 +25,7 @@ import {
   type UserWithGroup,
 } from '../db/types';
 import { EntityType, FileType, PolicyType } from '../lib/boolset';
+import { safeJsonParse } from '../lib/safeJson';
 import {
   AppError,
   CodeCredentialInvalid,
@@ -1150,7 +1151,7 @@ export class UploadService {
     const list = await kvFor(this.ctx.env, 'upload').list({ prefix: SESSION_PREFIX, limit: 1000 });
     const out: string[] = [];
     for (const key of list.keys) {
-      const session = (await kvFor(this.ctx.env, 'upload').get(key.name, 'json')) as UploadSession | null;
+      const session = safeJsonParse<UploadSession>(await kvFor(this.ctx.env, 'upload').get(key.name));
       if (session?.uid === userId) out.push(session.id);
     }
     return out;
@@ -1187,8 +1188,9 @@ export class UploadService {
    * HMAC 密钥，所以不能再走 requireUser 的属主校验。
    */
   async loadSession(sessionId: string): Promise<UploadSession | null> {
-    const raw = await kvFor(this.ctx.env, 'upload').get(`${SESSION_PREFIX}${sessionId}`, 'json');
-    return (raw as UploadSession | null) ?? null;
+    // `get(key, 'json')` 对非法 JSON 会抛，脏值应该按「会话不存在」处理
+    const raw = await kvFor(this.ctx.env, 'upload').get(`${SESSION_PREFIX}${sessionId}`);
+    return safeJsonParse<UploadSession>(raw);
   }
 
   /**

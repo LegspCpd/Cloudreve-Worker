@@ -194,7 +194,45 @@ function decodePath(pathname) {
 // 文件工具
 // ---------------------------------------------------------------------------
 
-/** 相对路径 → 绝对路径，并做 containment 校验（不许 ../ 逃出 ROOT）。 */
+let realRootCache = null;
+
+/** ROOT 解开符号链接后的真实路径（缓存一次）。 */
+function realRoot() {
+  if (realRootCache === null) realRootCache = fs.realpathSync(ROOT);
+  return realRootCache;
+}
+
+/**
+ * 把符号链接解开后再做一次 containment 校验。
+ *
+ * 字符串前缀检查挡不住「根目录里有个指向 /etc 的符号链接」：`link/passwd`
+ * 解析出来是 `ROOT/link/passwd`，前缀对得上，真实文件却在根外。目标还不存在
+ * 时（新建文件）逐级退到最近的已存在父目录再校验。
+ */
+function assertRealInRoot(abs) {
+  let probe = abs;
+  const tail = [];
+  for (;;) {
+    let real;
+    try {
+      real = path.join(fs.realpathSync(probe), ...tail.reverse());
+    } catch (e) {
+      if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') throw e;
+      const parent = path.dirname(probe);
+      if (parent === probe) throw new Error('path escapes node root');
+      tail.push(path.basename(probe));
+      probe = parent;
+      continue;
+    }
+    const root = realRoot();
+    if (real !== root && !real.startsWith(root + path.sep)) {
+      throw new Error('path escapes node root');
+    }
+    return;
+  }
+}
+
+/** 相对路径 → 绝对路径，并做 containment 校验（不许 ../ 或符号链接逃出 ROOT）。 */
 function resolveInRoot(rel) {
   const clean = String(rel ?? '').replace(/^\/+/, '');
   const abs = path.resolve(ROOT, clean);
@@ -202,6 +240,7 @@ function resolveInRoot(rel) {
   if (abs !== ROOT && !abs.startsWith(base)) {
     throw new Error('path escapes node root');
   }
+  assertRealInRoot(abs);
   return abs;
 }
 
@@ -1394,7 +1433,13 @@ async function handle(req, res) {
     }
     // 官方从机这里返回 gob 编码，主站用 GobDecode 解；本 agent 直接回 JSON
     const items = [];
-    async function walk(dir, relBase) {
+    // 递归列举必须有上限：存储根里出现环（bind mount / 自引用链接）时
+    // 无限递归会把这个节点的 agent 打死，节点上所有用户一起不可用。
+    // readdir(withFileTypes) 对符号链接报的是 symlink 而不是 directory，
+    // 所以不会顺着链接进目录；深度上限挡的是真实目录嵌套与环。
+    const MAX_WALK_DEPTH = 64;
+    async function walk(dir, relBase, depth = 0) {
+      if (depth >= MAX_WALK_DEPTH) throw new Error('directory nesting is too deep');
       const entries = await fsp.readdir(dir, { withFileTypes: true });
       for (const entry of entries) {
         const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
@@ -1408,7 +1453,7 @@ async function handle(req, res) {
           IsDir: entry.isDirectory(),
           LastModify: new Date(stat.mtimeMs).toISOString(),
         });
-        if (entry.isDirectory() && recursive) await walk(abs, rel);
+        if (entry.isDirectory() && recursive) await walk(abs, rel, depth + 1);
       }
     }
     try {
