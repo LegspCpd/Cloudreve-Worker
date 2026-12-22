@@ -14,6 +14,7 @@ import { warmUserCache } from './userCache';
 import { FileSystemService } from './fs';
 import { URI } from './uri';
 import { MetadataSharedOwner, MetadataSharedRedirect } from '../lib/sysmeta';
+import { avatarContentType, avatarExtension, storedAvatarContentType } from '../lib/avatarType';
 import type { GroupRow, StoragePolicyRow, UserRow, UserWithGroup } from '../db/types';
 import { BooleanSet, FileType, GroupPermission } from '../lib/boolset';
 import {
@@ -201,9 +202,14 @@ function isAvatarKeyForUser(key: string, uid: number): boolean {
   return key.startsWith(prefix) && key.length > prefix.length;
 }
 
-/** 只放行 image/*，其余统一按 jpeg（绝不能把 text/html 当图片回给浏览器）。 */
+/**
+ * 读路径的头像类型：只发白名单里的位图，其余统一按 jpeg。
+ *
+ * 以前这里是 `startsWith('image/')`，于是 `image/svg+xml` 会被原样发回浏览器 ——
+ * 头像接口匿名可访问，SVG 里的脚本在站点源里执行。见 lib/avatarType.ts。
+ */
 function imageContentType(ct: string | null | undefined): string {
-  return ct && ct.toLowerCase().startsWith('image/') ? ct : 'image/jpeg';
+  return storedAvatarContentType(ct);
 }
 
 /**
@@ -1432,20 +1438,15 @@ export class UserService {
     if (body.byteLength > maxSize) {
       throw new AppError(40049, `Avatar size exceeds ${maxSize} bytes`);
     }
-    if (!contentType.startsWith('image/')) {
-      throw new AppError(40049, 'Avatar must be an image');
+    const normalizedType = avatarContentType(contentType);
+    if (!normalizedType) {
+      throw new AppError(40049, 'Avatar must be a JPEG, PNG, WebP or GIF image');
     }
 
     // 版本化 key：老实现固定写 `avatar/<id>` 且响应带 `max-age=86400`，
     // 换头像后浏览器/CDN 还会拿旧图好几天，用户看到的就是「上传了但还是默认头像」。
     // key 带时间戳之后 URL 变了，长缓存不再是问题，旧对象顺手删掉。
-    const ext = contentType.includes('png')
-      ? '.png'
-      : contentType.includes('webp')
-        ? '.webp'
-        : contentType.includes('gif')
-          ? '.gif'
-          : '.jpg';
+    const ext = avatarExtension(normalizedType);
     const key = `avatar/${user.id}/${Date.now()}${ext}`;
 
     let policy: StoragePolicyRow | null = null;
@@ -1468,7 +1469,7 @@ export class UserService {
           savePath: key,
           fileName: key.slice(key.lastIndexOf('/') + 1),
           size: body.byteLength,
-          mimeType: contentType,
+          mimeType: normalizedType,
           overwrite: false,
         },
         new Response(body).body!,
@@ -1476,7 +1477,7 @@ export class UserService {
       );
       ref = `${AVATAR_POLICY_PREFIX}${policy.id}/${key}`;
     } else if (this.ctx.env.R2) {
-      await this.ctx.env.R2.put(key, body, { httpMetadata: { contentType } });
+      await this.ctx.env.R2.put(key, body, { httpMetadata: { contentType: normalizedType } });
       ref = `${AVATAR_R2_PREFIX}${key}`;
     } else {
       // 只配了数据库、既没绑 R2 也没有任何可用策略的新站：注册、登录都正常，
@@ -1732,6 +1733,11 @@ export class UserService {
     contentType: string,
     sourceLabel: string,
   ): Promise<string | null> {
+    // 历史对象可能还是 svg（现在已不允许上传）。搬过去只会在新后端留一份
+    // 「jpeg 元数据 + svg 内容」的对象：元数据和内容对不上，读回来仍会被当
+    // svg 渲染。这种对象不搬，让调用方继续引用源后端（读路径照样降级）。
+    const normalizedType = avatarContentType(contentType);
+    if (!normalizedType) return null;
     let target: StoragePolicyRow | null = null;
     try {
       target = await this.ctx.preferredPolicy(user);
@@ -1743,13 +1749,7 @@ export class UserService {
     if (!target) return null;
     // 源就是目标策略：不用复制，保持原引用即可。
     if (sourceLabel === `policy:${target.id}`) return null;
-    const ext = contentType.includes('png')
-      ? '.png'
-      : contentType.includes('webp')
-        ? '.webp'
-        : contentType.includes('gif')
-          ? '.gif'
-          : '.jpg';
+    const ext = avatarExtension(normalizedType);
     const key = `avatar/${user.id}/${Date.now()}${ext}`;
     try {
       await this.ctx.driverFor(target).put(
@@ -1757,7 +1757,7 @@ export class UserService {
           savePath: key,
           fileName: key.slice(key.lastIndexOf('/') + 1),
           size: bytes.size,
-          mimeType: contentType,
+          mimeType: normalizedType,
           overwrite: false,
         },
         new Response(bytes).body!,

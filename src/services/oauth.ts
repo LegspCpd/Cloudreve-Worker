@@ -52,11 +52,30 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
  * 明显危险的 scheme（管理面板被 XSS 时少一条路）。
  */
 export function assertSafeRedirectUri(uri: string, allowExternal = false): void {
-  // 同源相对路径：永远跳不出本站，比任何绝对 URL 都安全。
-  if (uri.startsWith('/') && !uri.startsWith('//')) return;
   // `//host/path` 协议相对：会跳到别的主机（且可能是明文 http），明确拒绝。
   if (uri.startsWith('//')) {
     throw new AppError(CodeParamErr, 'Protocol-relative redirect URI is not allowed');
+  }
+  // 同源相对路径：永远跳不出本站，比任何绝对 URL 都安全。
+  //
+  // ⚠️ 必须真解析一次，不能靠字符串判断。WHATWG 解析器在解析前会**删掉**输入
+  // 里的 ASCII tab / LF / CR，又在 special scheme 下把 `\` 当成 `/`，于是下面
+  // 几种写法解析出来都是 `https://evil.com/`：
+  //   `/\evil.com`、`/\/evil.com`、`/\t\evil.com`
+  // 最后一种的 tab 正好占住 `uri[1]`，任何「看第 N 个字符」的判断都会漏。
+  // 用哨兵 origin 解析，origin 变了就拒。
+  if (uri.startsWith('/')) {
+    const sentinel = 'https://redirect.invalid';
+    let relative: URL;
+    try {
+      relative = new URL(uri, sentinel);
+    } catch {
+      throw new AppError(CodeParamErr, 'Invalid redirect URI');
+    }
+    if (relative.origin !== sentinel) {
+      throw new AppError(CodeParamErr, 'Relative redirect URI must stay on this site');
+    }
+    return;
   }
   let u: URL;
   try {
