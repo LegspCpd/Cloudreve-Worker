@@ -81,7 +81,7 @@ export function fallbackTargetLabels(signal, currentLabels = []) {
   const current = new Set(currentLabels);
   const target = new Set([...current].filter((l) => TRIAGE_LABEL_NAMES.has(l)));
   const existingKind = [...target].filter((l) => l.startsWith('kind/'));
-  if (!existingKind.length) target.add(signal.kindGuess);
+  if (!existingKind.length) target.add(signal.kindGuess[0]);
 
   const needInfo = signal.missing.length > 0 || signal.tooThin;
   if (needInfo) {
@@ -146,7 +146,7 @@ export function normalizeTargetLabels(raw, signal, currentLabels = []) {
   const kinds = [...target].filter((l) => l.startsWith('kind/'));
   if (!kinds.length) {
     const existingKind = currentLabels.find((l) => l.startsWith('kind/'));
-    target.add(existingKind || signal.kindGuess);
+    target.add(existingKind || signal.kindGuess[0]);
   } else if (kinds.length > 1) {
     for (const k of kinds.slice(1)) target.delete(k);
   }

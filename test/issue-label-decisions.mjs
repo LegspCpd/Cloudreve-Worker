@@ -76,7 +76,7 @@ await check('thin untemplated bodies keep needs-template and gain needs-info', (
   assert.equal(signal.usedTemplate, false);
   assert.equal(signal.tooThin, true);
   const diff = labelDiff(fallbackTargetLabels(signal, current), current);
-  assert.deepEqual(diff.toAdd, ['needs-template', 'needs-info']);
+  assert.deepEqual(diff.toAdd.sort(), ['needs-info', 'needs-template']);
   assert.deepEqual(diff.toRemove, ['triage/ready']);
 });
 
