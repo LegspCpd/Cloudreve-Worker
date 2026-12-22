@@ -319,15 +319,16 @@ jobs:
 
       # Advisory diff review only, and only when AI_API_KEY is set. The job
       # never checks out the PR head: file contents come from the REST API and
-      # nothing from the branch is executed.
+      # nothing from the branch is executed. AI_BASE_URL / AI_MODEL accept a
+      # repository variable or a secret, so a self-hosted endpoint is usable.
       - name: Evaluate rules
         run: node scripts/ci/pr-guard.mjs --emit pr-guard-verdict
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_RUN_ID: ${{ github.run_id }}
-          AI_API_KEY: ${{ secrets.AI_API_KEY }}
-          AI_BASE_URL: ${{ vars.AI_BASE_URL }}
-          AI_MODEL: ${{ vars.AI_MODEL }}
+          AI_API_KEY: ${{ secrets.AI_API_KEY || secrets.OPENAI_API_KEY }}
+          AI_BASE_URL: ${{ vars.AI_BASE_URL || secrets.AI_BASE_URL || vars.OPENAI_BASE_URL || secrets.OPENAI_BASE_URL }}
+          AI_MODEL: ${{ vars.AI_MODEL || secrets.AI_MODEL || vars.OPENAI_MODEL || secrets.OPENAI_MODEL }}
 
       # Always upload: a failed verdict still has to reach the reporter, or the
       # PR would only show a bare red X with no explanation.
@@ -369,12 +370,14 @@ jobs:
       # Second opinion on the report itself: read the source it names, decide
       # yes/no, answer in one short comment. Without AI_API_KEY the step does
       # nothing at all - an unverified "confirmed" is worse than no answer.
+      # AI_BASE_URL / AI_MODEL accept a variable or a secret; the key is sent
+      # only to that endpoint, never to api.openai.com by default.
       - name: Verify the claim against the source
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          AI_API_KEY: ${{ secrets.AI_API_KEY }}
-          AI_BASE_URL: ${{ vars.AI_BASE_URL }}
-          AI_MODEL: ${{ vars.AI_MODEL }}
+          AI_API_KEY: ${{ secrets.AI_API_KEY || secrets.OPENAI_API_KEY }}
+          AI_BASE_URL: ${{ vars.AI_BASE_URL || secrets.AI_BASE_URL || vars.OPENAI_BASE_URL || secrets.OPENAI_BASE_URL }}
+          AI_MODEL: ${{ vars.AI_MODEL || secrets.AI_MODEL || vars.OPENAI_MODEL || secrets.OPENAI_MODEL }}
         run: node scripts/ci/issue-verify.mjs
 
   # -------------------------------------------------------------------------

@@ -50,8 +50,9 @@ if (!aiConfigured()) {
     '',
     '`AI_API_KEY` is not set for this repository. The triage job still labels the',
     'issue, but nobody checked the claim against the source, so no comment was posted.',
-    'Add the secret (any OpenAI-compatible key, plus optional `AI_BASE_URL` /',
-    '`AI_MODEL` variables) to turn this on.',
+    'Add the `AI_API_KEY` secret (any OpenAI-compatible key). `AI_BASE_URL` and',
+    '`AI_MODEL` may be repository variables or secrets - a self-hosted endpoint',
+    'works as long as the key was issued by that endpoint.',
   ]);
   process.exit(0);
 }

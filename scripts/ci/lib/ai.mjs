@@ -1,73 +1,166 @@
 /**
  * One JSON answer from an OpenAI-compatible chat API.
  *
- * GitHub Models was retired on 2026-07-30 (the endpoint now answers a
- * `text/plain: OK` tombstone), so this talks to whatever compatible endpoint is
- * configured instead:
+ * This talks to whatever endpoint is configured - OpenAI, a self-hosted
+ * gateway, or any provider exposing /v1/chat/completions. Nothing here is
+ * hard-wired to api.openai.com except the default when AI_BASE_URL is unset.
  *
- *   AI_API_KEY   required - any OpenAI-compatible key, set as a repo secret
+ *   AI_API_KEY   required - key issued by that endpoint (also accepts OPENAI_API_KEY)
  *   AI_BASE_URL  optional - default https://api.openai.com/v1
+ *                accepts a bare host, a trailing slash, or a full
+ *                .../chat/completions URL
  *   AI_MODEL     optional - default gpt-4o-mini
  *
  * With no key the callers skip their AI section entirely: silence is better
  * than a confident answer nobody verified. Every failure returns `{ ok: false }`
  * rather than throwing, because "the model did not answer" must never be read
- * as "no problem found".
+ * as "no problem found". Upstream error text is sanitised before it reaches
+ * a log or an issue comment - in particular, provider docs links and key
+ * fragments are never echoed back.
  */
 
-const BASE = (process.env.AI_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/, '');
-const MODEL = process.env.AI_MODEL || 'gpt-4o-mini';
+const DEFAULT_BASE = 'https://api.openai.com/v1';
 
-export const aiConfigured = () =>
-  Boolean((process.env.AI_API_KEY || process.env.OPENAI_API_KEY || '').trim());
+function first(...values) {
+  for (const v of values) {
+    const s = typeof v === 'string' ? v.trim() : '';
+    if (s) return s;
+  }
+  return '';
+}
+
+export function normalizeBase(raw) {
+  let s = String(raw ?? '').trim().replace(/\/+$/, '');
+  if (!s) return DEFAULT_BASE;
+  if (!/^https?:\/\//i.test(s)) s = `https://${s}`;
+  return s;
+}
+
+/** Accept both a base URL and a full chat endpoint without double-appending. */
+export function buildEndpoint(base) {
+  const b = normalizeBase(base);
+  return /\/chat\/completions$/.test(b) ? b : `${b}/chat/completions`;
+}
+
+export function resolveAiConfig() {
+  const key = first(process.env.AI_API_KEY, process.env.OPENAI_API_KEY);
+  const baseRaw = first(
+    process.env.AI_BASE_URL,
+    process.env.AI_API_BASE_URL,
+    process.env.OPENAI_BASE_URL,
+    process.env.OPENAI_API_BASE,
+  );
+  const model = first(process.env.AI_MODEL, process.env.OPENAI_MODEL) || 'gpt-4o-mini';
+  const base = normalizeBase(baseRaw || DEFAULT_BASE);
+  return { key, base, endpoint: buildEndpoint(base), model, customBase: Boolean(baseRaw) };
+}
+
+export const aiConfigured = () => Boolean(resolveAiConfig().key);
+
+/** Strip provider documentation links and key material from upstream errors. */
+export function scrubUpstream(text) {
+  return String(text ?? '')
+    .replace(/https?:\/\/(?:platform\.)?openai\.com[^\s"'<>)]*/gi, '[upstream link omitted]')
+    .replace(/(Incorrect API key provided:\s*)[^\s,.]+/gi, '$1[redacted]')
+    .replace(/\b(?:sk|sk-proj|sk-ant|freellma)[A-Za-z0-9_-]{4,}/gi, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 240);
+}
+
+function safeHost(endpoint) {
+  try {
+    return new URL(endpoint).host;
+  } catch {
+    return 'configured endpoint';
+  }
+}
+
+function describeHttp(status, text, endpoint) {
+  const host = safeHost(endpoint);
+  if (status === 401 || status === 403) {
+    return `HTTP ${status} from ${host}: credentials rejected. Check that AI_API_KEY belongs to AI_BASE_URL; api.openai.com is used only when AI_BASE_URL is unset.`;
+  }
+  return `HTTP ${status} from ${host}: ${scrubUpstream(text)}`;
+}
+
+async function postChat(endpoint, key, payload, signal) {
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    signal,
+    headers: {
+      Authorization: `Bearer ${key}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+  return { res, text: await res.text(), ctype: res.headers.get('content-type') ?? '' };
+}
+
+/** Many self-hosted gateways reject response_format / sampling knobs. Retry minimal. */
+function needsMinimalRetry(status, text) {
+  return status === 400 && /response_format|json_object|unknown (?:field|parameter)|unsupported parameter|max_tokens|temperature/i.test(text);
+}
+
+function parseAnswer(content) {
+  const cleaned = stripFence(String(content));
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    // Some compatible models prepend a sentence before the JSON object.
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(cleaned.slice(start, end + 1));
+      } catch { /* fall through to the explicit failure */ }
+    }
+    throw new Error(`not JSON: ${cleaned.slice(0, 120)}`);
+  }
+}
 
 /** Ask for a strict JSON object. Returns { ok, data } or { ok: false, error }. */
 export async function askJson(system, user, { maxTokens = 800, timeoutMs = 60_000 } = {}) {
-  const key = (process.env.AI_API_KEY || process.env.OPENAI_API_KEY || '').trim();
-  if (!key) return { ok: false, error: 'AI_API_KEY is not configured' };
+  const cfg = resolveAiConfig();
+  if (!cfg.key) return { ok: false, error: 'AI_API_KEY is not configured' };
+
+  const messages = [
+    { role: 'system', content: system },
+    { role: 'user', content: user },
+  ];
+  const full = {
+    model: cfg.model,
+    temperature: 0,
+    max_tokens: maxTokens,
+    response_format: { type: 'json_object' },
+    messages,
+  };
 
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(`${BASE}/chat/completions`, {
-      method: 'POST',
-      signal: ctrl.signal,
-      headers: {
-        Authorization: `Bearer ${key}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify({
-        model: MODEL,
-        temperature: 0,
-        max_tokens: maxTokens,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: system },
-          { role: 'user', content: user },
-        ],
-      }),
-    });
-    const text = await res.text();
-    const ctype = res.headers.get('content-type') ?? '';
-    if (!res.ok) {
-      return { ok: false, error: `HTTP ${res.status}: ${text.slice(0, 200)}` };
+    let result = await postChat(cfg.endpoint, cfg.key, full, ctrl.signal);
+    if (needsMinimalRetry(result.res.status, result.text)) {
+      result = await postChat(cfg.endpoint, cfg.key, { model: cfg.model, messages }, ctrl.signal);
     }
-    if (!ctype.includes('json')) {
+
+    if (!result.res.ok) {
+      return { ok: false, error: describeHttp(result.res.status, result.text, cfg.endpoint) };
+    }
+    if (!result.ctype.includes('json')) {
       // Something that is not the API answered (proxy, wrong base URL). Say
       // what, so the job log is diagnosable instead of "invalid JSON".
-      return { ok: false, error: `HTTP ${res.status} ${ctype || '(no content-type)'}: ${text.slice(0, 120)}` };
+      const detail = scrubUpstream(result.text).slice(0, 120);
+      return { ok: false, error: `HTTP ${result.res.status} ${result.ctype || '(no content-type)'} from ${safeHost(cfg.endpoint)}: ${detail}` };
     }
-    const body = JSON.parse(text);
+
+    const body = JSON.parse(result.text);
     const content = body?.choices?.[0]?.message?.content;
     if (!content) return { ok: false, error: 'empty completion' };
-    try {
-      return { ok: true, data: JSON.parse(stripFence(content)) };
-    } catch {
-      return { ok: false, error: `not JSON: ${String(content).slice(0, 120)}` };
-    }
+    return { ok: true, data: parseAnswer(content) };
   } catch (e) {
-    return { ok: false, error: (e && e.message) || String(e) };
+    return { ok: false, error: scrubUpstream((e && e.message) || String(e)) };
   } finally {
     clearTimeout(timer);
   }

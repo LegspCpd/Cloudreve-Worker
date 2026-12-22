@@ -29,9 +29,15 @@ take effect on the **base branch**: merge to main first.
 
 | Name | Kind | Meaning |
 | --- | --- | --- |
-| `AI_API_KEY` | secret | any OpenAI-compatible key. Unset = the AI parts switch themselves off |
-| `AI_BASE_URL` | variable | default `https://api.openai.com/v1` |
-| `AI_MODEL` | variable | default `gpt-4o-mini` |
+| `AI_API_KEY` | secret | key issued by the configured endpoint (`OPENAI_API_KEY` also accepted). Unset = the AI parts switch themselves off |
+| `AI_BASE_URL` | variable **or** secret | default `https://api.openai.com/v1`. Accepts `https://host/v1`, a bare host, or a full `.../chat/completions` URL |
+| `AI_MODEL` | variable **or** secret | default `gpt-4o-mini`; set it to the model id your gateway actually serves |
+
+Both `AI_BASE_URL` and `AI_MODEL` are read from Variables first, then Secrets,
+so either storage location works. A self-hosted gateway only needs its own key
+and URL — the workflow never sends that key to `api.openai.com` when a base URL
+is configured. If a gateway rejects `response_format` or sampling parameters,
+the client retries once with a minimal OpenAI-compatible request.
 
 (GitHub Models was retired on 2026-07-30, so the workflow token alone is not
 enough any more — the old endpoint now answers a `text/plain: OK` tombstone.)
