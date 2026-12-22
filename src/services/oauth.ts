@@ -416,20 +416,26 @@ export class OAuthService {
       throw new AppError(CodeParamErr, 'openid scope required');
     }
 
-    // Upsert grant：已授权则扩充 scope
+    // Upsert grant atomically: extend scopes on an active grant, or revive the
+    // soft-deleted row on re-consent. The unique index (user_id, client_id)
+    // covers revoked rows too, so a plain INSERT after deleteGrant collides.
+    // A revived grant only carries the scopes approved in this consent —
+    // previously revoked permissions are not silently restored.
     const existing = await this.grantScopes(user.id, app.id);
-    const merged = Array.from(new Set([...(existing ?? []), ...requestedScopes]));
-    if (existing) {
-      await this.sql`
-        UPDATE oauth_grants SET scopes = ${JSON.stringify(merged)}::jsonb, updated_at = now()
-        WHERE user_id = ${user.id} AND client_id = ${app.id}
-      `;
-    } else {
-      await this.sql`
-        INSERT INTO oauth_grants (user_id, client_id, scopes)
-        VALUES (${user.id}, ${app.id}, ${JSON.stringify(requestedScopes)}::jsonb)
-      `;
-    }
+    const activeScopes = JSON.stringify(
+      existing ? Array.from(new Set([...existing, ...requestedScopes])) : requestedScopes,
+    );
+    const freshScopes = JSON.stringify(requestedScopes);
+    await this.sql`
+      INSERT INTO oauth_grants (user_id, client_id, scopes)
+      VALUES (${user.id}, ${app.id}, ${freshScopes}::jsonb)
+      ON CONFLICT (user_id, client_id) DO UPDATE SET
+        scopes = CASE WHEN oauth_grants.deleted_at IS NULL THEN ${activeScopes}::jsonb
+                      ELSE ${freshScopes}::jsonb END,
+        deleted_at = NULL,
+        last_used_at = CASE WHEN oauth_grants.deleted_at IS NULL THEN oauth_grants.last_used_at ELSE NULL END,
+        updated_at = now()
+    `;
 
     const code = randomString(128);
     const authCode: AuthorizationCode = {
@@ -522,7 +528,7 @@ export class OAuthService {
 
     await this.sql`
       UPDATE oauth_grants SET last_used_at = now(), updated_at = now()
-      WHERE user_id = ${user.id} AND client_id = ${app.id}
+      WHERE user_id = ${user.id} AND client_id = ${app.id} AND deleted_at IS NULL
     `;
 
     const expiresIn = Math.max(
