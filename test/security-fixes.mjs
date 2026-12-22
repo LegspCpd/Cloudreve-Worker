@@ -2,7 +2,6 @@
 // 覆盖：支付状态机与回调校验、AEAD、CI 权限、备份加密、OIDC、部署清理、
 // SSRF 解析后校验、迁移账本、文档一致性。
 // 跑法：node test/security-fixes.mjs
-import assert from 'node:assert/strict';
 import fsLib from 'node:fs';
 import { pbkdf2Sync } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
