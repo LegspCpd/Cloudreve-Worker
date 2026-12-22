@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  aiConfigured, askJson, buildEndpoint, normalizeBase, resolveAiConfig, scrubUpstream,
+  aiConfigured, askJson, buildEndpoint, discoverModels, normalizeBase, resolveAiConfig, scrubUpstream,
 } from '../scripts/ci/lib/ai.mjs';
 
 const ENV_KEYS = [
@@ -26,7 +26,7 @@ function setEnv(values = {}) {
 function mockFetch(responses) {
   const calls = [];
   globalThis.fetch = async (url, init) => {
-    calls.push({ url, init, body: JSON.parse(init.body) });
+    calls.push({ url, init, body: init.body ? JSON.parse(init.body) : null });
     const next = responses.shift();
     if (typeof next === 'function') return next();
     return next;
@@ -167,10 +167,40 @@ await check('JSON with leading prose is still parsed', async () => {
   }
 });
 
+await check('model discovery reads the endpoint model list', async () => {
+  const calls = mockFetch([reply({ data: [{ id: 'gpt-4o-mini' }, { id: 'my-model-x' }, { id: 'qwen-plus' }] })]);
+  try {
+    const models = await discoverModels('https://pan.example.top/v1/chat/completions', KEY);
+    assert.deepEqual(models, ['gpt-4o-mini', 'qwen-plus', 'my-model-x']);
+    assert.equal(calls[0].url, 'https://pan.example.top/v1/models');
+    assert.equal(calls[0].init.headers.Authorization, `Bearer ${KEY}`);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+await check('503 with no provider key auto-discovers a served model', async () => {
+  setEnv({ AI_API_KEY: KEY, AI_BASE_URL: 'https://pan.example.top/v1' });
+  const calls = mockFetch([
+    reply({ error: { message: 'No provider key is set up for any provider that has this model.', code: 'no_providers_configured' } }, 503),
+    reply({ data: [{ id: 'gpt-4o-mini' }, { id: 'deepseek-chat' }] }),
+    message('{"real":true}'),
+  ]);
+  try {
+    const got = await askJson('sys', 'user');
+    assert.equal(got.ok, true);
+    assert.equal(calls.length, 3);
+    assert.equal(calls[1].url, 'https://pan.example.top/v1/models');
+    assert.equal(calls[2].body.model, 'deepseek-chat');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 for (const k of ENV_KEYS) {
   if (savedEnv[k] === undefined) delete process.env[k];
   else process.env[k] = savedEnv[k];
 }
 globalThis.fetch = originalFetch;
 
-console.log(`\n${passed}/11 AI compatibility checks passed`);
+console.log(`\n${passed}/13 AI compatibility checks passed`);

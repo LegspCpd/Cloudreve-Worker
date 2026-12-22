@@ -31,7 +31,7 @@ take effect on the **base branch**: merge to main first.
 | --- | --- | --- |
 | `AI_API_KEY` | secret | key issued by the configured endpoint (`OPENAI_API_KEY` also accepted). Unset = the AI parts switch themselves off |
 | `AI_BASE_URL` | variable **or** secret | default `https://api.openai.com/v1`. Accepts `https://host/v1`, a bare host, or a full `.../chat/completions` URL |
-| `AI_MODEL` | variable **or** secret | default `gpt-4o-mini`; set it to the model id your gateway actually serves |
+| `AI_MODEL` | variable **or** secret | optional; default `gpt-4o-mini`. If it is not served, the client queries `GET /models` and tries an advertised model; set it to pin one |
 
 Both `AI_BASE_URL` and `AI_MODEL` are read from Variables first, then Secrets,
 so either storage location works. A self-hosted gateway only needs its own key

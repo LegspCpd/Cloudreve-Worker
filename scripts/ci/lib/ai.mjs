@@ -50,9 +50,13 @@ export function resolveAiConfig() {
     process.env.OPENAI_BASE_URL,
     process.env.OPENAI_API_BASE,
   );
-  const model = first(process.env.AI_MODEL, process.env.OPENAI_MODEL) || 'gpt-4o-mini';
+  const modelRaw = first(process.env.AI_MODEL, process.env.OPENAI_MODEL);
+  const model = modelRaw || 'gpt-4o-mini';
   const base = normalizeBase(baseRaw || DEFAULT_BASE);
-  return { key, base, endpoint: buildEndpoint(base), model, customBase: Boolean(baseRaw) };
+  return {
+    key, base, endpoint: buildEndpoint(base), model,
+    modelExplicit: Boolean(modelRaw), customBase: Boolean(baseRaw),
+  };
 }
 
 export const aiConfigured = () => Boolean(resolveAiConfig().key);
@@ -103,6 +107,38 @@ function needsMinimalRetry(status, text) {
   return status === 400 && /response_format|json_object|unknown (?:field|parameter)|unsupported parameter|max_tokens|temperature/i.test(text);
 }
 
+function isModelUnavailable(status, text) {
+  return (status === 400 || status === 404 || status === 503) &&
+    /model|provider|no_providers_configured/i.test(text);
+}
+
+/**
+ * Gateways such as New API expose the models they actually serve at GET /models.
+ * Use that list when the default model has no provider key configured - the
+ * user supplied a URL and a key, so a model id should not be another prerequisite.
+ */
+export async function discoverModels(endpoint, key, signal) {
+  const url = `${endpoint.replace(/\/chat\/completions$/, '')}/models`;
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      signal,
+      headers: { Authorization: `Bearer ${key}`, Accept: 'application/json' },
+    });
+    if (!res.ok) return [];
+    const body = JSON.parse(await res.text());
+    const ids = Array.isArray(body?.data)
+      ? body.data.map((m) => m?.id).filter((id) => typeof id === 'string' && id.trim())
+      : [];
+    const preferred = /gpt-4o-mini|gpt-4o|gpt-3\.5|deepseek|qwen|claude|gemini|glm|kimi|llama/i;
+    return [...new Set(ids)]
+      .sort((a, b) => Number(preferred.test(b)) - Number(preferred.test(a)))
+      .slice(0, 8);
+  } catch {
+    return [];
+  }
+}
+
 function parseAnswer(content) {
   const cleaned = stripFence(String(content));
   try {
@@ -140,13 +176,29 @@ export async function askJson(system, user, { maxTokens = 800, timeoutMs = 60_00
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
+    let currentModel = cfg.model;
     let result = await postChat(cfg.endpoint, cfg.key, full, ctrl.signal);
+
+    // A self-hosted gateway may not serve the default model id. Try the models
+    // it advertises before giving up - the URL and key should be enough.
+    if (!result.res.ok && !cfg.modelExplicit && isModelUnavailable(result.res.status, result.text)) {
+      const candidates = await discoverModels(cfg.endpoint, cfg.key, ctrl.signal);
+      for (const model of candidates.filter((m) => m !== cfg.model).slice(0, 3)) {
+        currentModel = model;
+        result = await postChat(cfg.endpoint, cfg.key, { ...full, model }, ctrl.signal);
+        if (result.res.ok) break;
+      }
+    }
+
     if (needsMinimalRetry(result.res.status, result.text)) {
-      result = await postChat(cfg.endpoint, cfg.key, { model: cfg.model, messages }, ctrl.signal);
+      result = await postChat(cfg.endpoint, cfg.key, { model: currentModel, messages }, ctrl.signal);
     }
 
     if (!result.res.ok) {
-      return { ok: false, error: describeHttp(result.res.status, result.text, cfg.endpoint) };
+      const hint = isModelUnavailable(result.res.status, result.text) && !cfg.modelExplicit
+        ? ` Model ${currentModel} is not served by this endpoint; set AI_MODEL to one it serves.`
+        : '';
+      return { ok: false, error: describeHttp(result.res.status, result.text, cfg.endpoint) + hint };
     }
     if (!result.ctype.includes('json')) {
       // Something that is not the API answered (proxy, wrong base URL). Say
