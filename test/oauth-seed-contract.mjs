@@ -73,9 +73,11 @@ check(
 
 // —— scheme 闸门 ——
 check(
-  'T9 拒绝协议相对 //host',
-  /uri\.startsWith\('\/'\) && !uri\.startsWith\('\/\/'\)/.test(oauth) &&
-    /uri\.startsWith\('\/\/'\)/.test(oauth),
+  'T9 拒绝协议相对 //host 与反斜杠/控制字符绕过',
+  /uri\.startsWith\('\/\/'\)/.test(oauth) &&
+    /const sentinel = 'https:\/\/redirect\.invalid'/.test(oauth) &&
+    /new URL\(uri,\s*sentinel\)/.test(oauth) &&
+    /relative\.origin !== sentinel/.test(oauth),
 );
 check(
   'T10 明文 http 只允许 loopback',

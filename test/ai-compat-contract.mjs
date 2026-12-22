@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  aiConfigured, askJson, buildEndpoint, discoverModels, normalizeBase, resolveAiConfig, scrubUpstream,
+  MIN_AI_RETRIES, aiConfigured, askJson, buildEndpoint, discoverModels, normalizeBase, resolveAiConfig, scrubUpstream,
 } from '../scripts/ci/lib/ai.mjs';
 
 const ENV_KEYS = [
@@ -43,6 +43,23 @@ function reply(body, status = 200, ctype = 'application/json') {
 
 function message(content) {
   return reply({ choices: [{ message: { content } }] });
+}
+
+function rateLimited(retryAfter) {
+  return new Response(JSON.stringify({ error: { message: 'Rate limit reached for free tier' } }), {
+    status: 429,
+    headers: { 'content-type': 'application/json', ...(retryAfter ? { 'retry-after': retryAfter } : {}) },
+  });
+}
+
+function mockRepeat(fn, maxCalls = 100) {
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    if (calls.length >= maxCalls) throw new Error('call limit exceeded');
+    calls.push({ url, init, body: init.body ? JSON.parse(init.body) : null });
+    return fn(calls.length);
+  };
+  return calls;
 }
 
 let passed = 0;
@@ -197,10 +214,77 @@ await check('503 with no provider key auto-discovers a served model', async () =
   }
 });
 
+await check('retry floor is at least 20 and cannot be lowered below it', () => {
+  assert.equal(MIN_AI_RETRIES, 20);
+  setEnv({ AI_API_KEY: KEY, AI_MAX_RETRIES: '3' });
+  assert.equal(resolveAiConfig().retries, 20);
+  setEnv({ AI_API_KEY: KEY, AI_MAX_RETRIES: '40' });
+  assert.equal(resolveAiConfig().retries, 40);
+});
+
+await check('429 rate limit is retried until the free model answers', async () => {
+  setEnv({ AI_API_KEY: KEY, AI_BASE_URL: 'https://pan.example.top/v1' });
+  const responses = Array.from({ length: 19 }, () => rateLimited('2'));
+  responses.push(message('{"real":true}'));
+  const calls = mockFetch(responses);
+  try {
+    const got = await askJson('sys', 'user', { retryDelayMs: 0 });
+    assert.equal(got.ok, true);
+    assert.equal(got.data.real, true);
+    assert.equal(calls.length, 20);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+await check('persistent 429 exhausts at least 20 retries', async () => {
+  setEnv({ AI_API_KEY: KEY, AI_BASE_URL: 'https://pan.example.top/v1' });
+  const calls = mockRepeat(() => rateLimited(), 40);
+  try {
+    const got = await askJson('sys', 'user', { retryDelayMs: 0 });
+    assert.equal(got.ok, false);
+    assert.equal(calls.length, 21);
+    assert.match(got.error, /429/);
+    assert.match(got.error, /21 attempts/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+await check('401 fails fast without burning retries', async () => {
+  setEnv({ AI_API_KEY: KEY, AI_BASE_URL: 'https://pan.example.top/v1' });
+  const calls = mockRepeat(() => reply({ error: { message: 'Invalid key' } }, 401), 40);
+  try {
+    const got = await askJson('sys', 'user', { retryDelayMs: 0 });
+    assert.equal(got.ok, false);
+    assert.match(got.error, /credentials rejected/);
+    assert.equal(calls.length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+await check('malformed completion is retried', async () => {
+  setEnv({ AI_API_KEY: KEY, AI_BASE_URL: 'https://pan.example.top/v1' });
+  const calls = mockFetch([
+    message('sorry, I cannot do that'),
+    reply({ choices: [{ message: { content: '' } }] }),
+    message('{"issues":[]}'),
+  ]);
+  try {
+    const got = await askJson('sys', 'user', { retryDelayMs: 0 });
+    assert.equal(got.ok, true);
+    assert.deepEqual(got.data, { issues: [] });
+    assert.equal(calls.length, 3);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 for (const k of ENV_KEYS) {
   if (savedEnv[k] === undefined) delete process.env[k];
   else process.env[k] = savedEnv[k];
 }
 globalThis.fetch = originalFetch;
 
-console.log(`\n${passed}/13 AI compatibility checks passed`);
+console.log(`\n${passed} AI compatibility checks passed`);
