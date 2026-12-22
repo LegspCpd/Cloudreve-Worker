@@ -62,7 +62,9 @@ for (const name of ['deploy-cloudflare', 'deploy-edgeone']) {
     const cond = /if: >-([\s\S]*?)\n    env:/.exec(d);
     assert.ok(cond, `${name} missing folded if condition`);
     const expr = cond[1].replace(/\s+/g, ' ').trim();
-    assert.match(expr, /^\(github\.event_name == 'push' \|\| \(github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/main'\)\)/);
+    // always() is required so a skipped PR-only artifact job cannot propagate
+    // a skip through the needs graph; the result checks below stay fail-closed.
+    assert.match(expr, /^always\(\) && \(github\.event_name == 'push' \|\| \(github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/main'\)\)/);
     assert.match(expr, /&& needs\.artifact\.result == 'success'/);
     assert.match(expr, /&& needs\.build\.result == 'success'/);
     assert.match(expr, /&& needs\.checks-gate\.result == 'success'/);
