@@ -35,6 +35,55 @@ concurrency:
 
 jobs:
   # ---------------------------------------------------------------------------
+  # 0. Checks gate (production deploy only)
+  #
+  # `checks.yml` is a separate workflow, so `needs:` cannot express the
+  # dependency. Deploy jobs instead require a completed successful Checks run
+  # for the exact commit that triggered this pipeline. Fail closed on missing,
+  # cancelled or failed Checks: a broken build must never reach production.
+  # ---------------------------------------------------------------------------
+  checks-gate:
+    name: Gate on Checks
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      HEAD_SHA: ${{ github.sha }}
+    steps:
+      - name: Require a successful Checks run for this commit
+        run: |
+          set -euo pipefail
+          api="https://api.github.com/repos/${REPO}/actions/workflows/checks.yml/runs?head_sha=${HEAD_SHA}&per_page=30"
+          for i in $(seq 1 60); do
+            resp=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "$api")
+            total=$(printf '%s' "$resp" | jq '.total_count')
+            if [ "$total" = "0" ]; then
+              echo "Checks run for ${HEAD_SHA} not created yet ($i/60)"
+              sleep 15
+              continue
+            fi
+            status=$(printf '%s' "$resp" | jq -r '.workflow_runs[0].status')
+            conclusion=$(printf '%s' "$resp" | jq -r '.workflow_runs[0].conclusion // "-"')
+            run_id=$(printf '%s' "$resp" | jq -r '.workflow_runs[0].id')
+            echo "Checks run ${run_id}: ${status} / ${conclusion} ($i/60)"
+            if [ "$status" = "completed" ]; then
+              if [ "$conclusion" = "success" ]; then
+                echo "Checks passed - deployment allowed"
+                exit 0
+              fi
+              echo "::error::Checks concluded '${conclusion}' for ${HEAD_SHA}; refusing to deploy"
+              exit 1
+            fi
+            sleep 15
+          done
+          echo "::error::Timed out waiting for Checks on ${HEAD_SHA}; refusing to deploy"
+          exit 1
+
+  # ---------------------------------------------------------------------------
   # 1. Frontend bundle readiness
   #
   # build-frontend's check job only compares "is the bundle for the current patch
@@ -51,7 +100,7 @@ jobs:
     # PRs do not build here: a fork PR has no write permission, and for same-repo
     # PRs it is cleaner to publish assets once after the merge. A PR that cannot
     # download the bundle falls back to a source build - slower, but correct.
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     uses: ./.github/workflows/build-frontend.yml
     secrets: inherit
 
@@ -71,7 +120,9 @@ jobs:
   artifact:
     name: Sync EdgeOne artifact
     needs: frontend
-    if: always() && (needs.frontend.result == 'success' || needs.frontend.result == 'skipped')
+    if: >-
+      always() && (needs.frontend.result == 'success' || needs.frontend.result == 'skipped')
+      && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -212,8 +263,13 @@ jobs:
   deploy-cloudflare:
     name: Deploy to Cloudflare
     runs-on: ubuntu-latest
-    needs: [artifact, build]
-    if: github.event_name != 'pull_request'
+    needs: [artifact, build, checks-gate]
+    if: >-
+      (github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) &&
+      needs.artifact.result == 'success' &&
+      needs.build.result == 'success' &&
+      needs.checks-gate.result == 'success'
     env:
       OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -280,8 +336,13 @@ jobs:
   deploy-edgeone:
     name: Deploy to EdgeOne
     runs-on: ubuntu-latest
-    needs: [artifact, build]
-    if: github.event_name != 'pull_request'
+    needs: [artifact, build, checks-gate]
+    if: >-
+      (github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) &&
+      needs.artifact.result == 'success' &&
+      needs.build.result == 'success' &&
+      needs.checks-gate.result == 'success'
     env:
       OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
       EO_ID: ${{ secrets.EO_ID }}

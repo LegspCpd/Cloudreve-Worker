@@ -1,0 +1,80 @@
+// Issue #28: production deploy must wait for the separate Checks workflow and
+// workflow_dispatch must never deploy a non-main ref. Text-level contract so
+// the gate cannot be silently dropped without failing CI.
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const ci = readFileSync(path.join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+
+const starts = [...ci.matchAll(/^  ([a-z][a-z0-9-]*):\s*$/gm)];
+function job(name) {
+  const i = starts.findIndex((m) => m[1] === name);
+  assert.ok(i >= 0, `job ${name} missing`);
+  const start = starts[i].index;
+  const end = i + 1 < starts.length ? starts[i + 1].index : ci.length;
+  return ci.slice(start, end);
+}
+
+let pass = 0;
+let fail = 0;
+function check(name, fn) {
+  try {
+    fn();
+    pass += 1;
+    console.log(`ok   ${name}`);
+  } catch (e) {
+    fail += 1;
+    console.log(`FAIL ${name} — ${e.message}`);
+  }
+}
+
+check('T1 checks-gate exists with read-only token and main-only dispatch', () => {
+  const g = job('checks-gate');
+  assert.match(g, /permissions:\s*\n\s*actions: read/);
+  assert.match(g, /if: github\.event_name == 'push' \|\| \(github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/main'\)/);
+});
+
+check('T2 gate queries the Checks workflow for the triggering commit', () => {
+  const g = job('checks-gate');
+  assert.match(g, /actions\/workflows\/checks\.yml\/runs\?head_sha=\$\{HEAD_SHA\}/);
+  assert.match(g, /HEAD_SHA: \$\{\{ github\.sha \}\}/);
+});
+
+check('T3 gate passes only on completed success and fails closed otherwise', () => {
+  const g = job('checks-gate');
+  assert.match(g, /if \[ "\$status" = "completed" \]/);
+  assert.match(g, /if \[ "\$conclusion" = "success" \]; then[\s\S]{0,200}?exit 0/);
+  assert.match(g, /refusing to deploy/);
+  assert.match(g, /Timed out waiting for Checks/);
+});
+
+for (const name of ['deploy-cloudflare', 'deploy-edgeone']) {
+  check(`T4 ${name} depends on checks-gate, artifact and build`, () => {
+    const d = job(name);
+    assert.match(d, /needs: \[artifact, build, checks-gate\]/);
+  });
+
+  check(`T5 ${name} requires main ref and successful gate/build`, () => {
+    const d = job(name);
+    const cond = /if: >-([\s\S]*?)\n    env:/.exec(d);
+    assert.ok(cond, `${name} missing folded if condition`);
+    const expr = cond[1].replace(/\s+/g, ' ').trim();
+    assert.match(expr, /^\(github\.event_name == 'push' \|\| \(github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/main'\)\)/);
+    assert.match(expr, /&& needs\.artifact\.result == 'success'/);
+    assert.match(expr, /&& needs\.build\.result == 'success'/);
+    assert.match(expr, /&& needs\.checks-gate\.result == 'success'/);
+  });
+}
+
+check('T6 dispatch on a non-main ref cannot build or write back an artifact', () => {
+  const fe = job('frontend');
+  const art = job('artifact');
+  assert.match(fe, /github\.event_name == 'push' \|\| \(github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/main'\)/);
+  assert.match(art, /github\.event_name == 'pull_request' \|\| github\.ref == 'refs\/heads\/main'/);
+});
+
+console.log(`\n${pass} passed, ${fail} failed`);
+if (fail > 0) process.exit(1);
