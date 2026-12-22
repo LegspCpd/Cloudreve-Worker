@@ -12,7 +12,7 @@
  *   3 = 匿名组（IsAnonymous，游客访问分享时使用）
  */
 import { readFileSync, existsSync } from 'node:fs';
-import { createHash, pbkdf2Sync, randomBytes, randomUUID } from 'node:crypto';
+import { pbkdf2Sync, randomBytes, randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { neon } from '@neondatabase/serverless';
