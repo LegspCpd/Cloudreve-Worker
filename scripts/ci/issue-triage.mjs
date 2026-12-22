@@ -1,18 +1,20 @@
 #!/usr/bin/env node
-// Issue triage: fill labels, check template completeness, find near-duplicates.
+// Issue triage: decide labels from the LATEST body, check template completeness
+// and find near-duplicates.
 //
-// Three things, deliberately boring:
-//   1. fill `kind/*` from content (labels already set by a template are kept)
-//   2. flag `needs-info` when required template sections are empty, with one
-//      sticky comment — the label flips back once the fields are filled
-//   3. suggest possible duplicates by title similarity, **never auto-close**
+// Runs on opened / edited / reopened. Every run recomputes the full target set
+// of managed labels and diffs it against the current labels, so editing an issue
+// into shape flips the labels back (`needs-template` is removed, `needs-info`
+// clears, `triage/ready` is added). The model chooses the target set when
+// configured; the mechanical rules are the fallback when it is not.
 //
-// No intent guessing, no "did you mean X": the only evidence is body structure
-// and labels.
+// Only managed labels are ever added or removed, and issues are never auto-closed.
 import {
   HttpError,
-  apiJson,
   addLabels,
+  annotate,
+  apiJson,
+  deleteStickyComment,
   ensureLabel,
   readEvent,
   removeLabel,
@@ -20,27 +22,17 @@ import {
   stickyComment,
   stepSummary,
 } from './lib/github.mjs';
+import { askJson, aiConfigured } from './lib/ai.mjs';
+import {
+  TRIAGE_LABELS,
+  analyzeIssue,
+  buildLabelReview,
+  fallbackTargetLabels,
+  labelDiff,
+  normalizeTargetLabels,
+} from './lib/issue-labels.mjs';
 
 const MARKER = '<!-- issue-triage -->';
-
-// Section labels required by each template. Keep in sync with
-// .github/ISSUE_TEMPLATE/*.yml — change both together.
-const REQUIRED = {
-  bug: ['Deployment platform', 'Project version', 'Steps to reproduce', 'Expected behavior', 'Describe the bug'],
-  feature: ['Describe the solution you\'d like'],
-};
-
-const LABELS = [
-  ['kind/bug', 'd73a4a', 'Bug report'],
-  ['kind/feature', 'a2eeef', 'Feature request'],
-  ['kind/question', 'd876e3', 'Usage question'],
-  ['kind/docs', '0075ca', 'Documentation'],
-  ['kind/untriaged', 'ededed', 'Needs categorization'],
-  ['needs-info', 'fbca04', 'Missing reproduction info'],
-  ['needs-template', 'fef2c0', 'Not filed via a template'],
-  ['triage/ready', '0e8a16', 'Complete and actionable'],
-  ['possible-duplicate', 'd4c5f9', 'Possibly a duplicate'],
-];
 
 const event = readEvent();
 const issue = event.issue;
@@ -57,49 +49,9 @@ const number = issue.number;
 const labels = new Set((issue.labels ?? []).map((l) => l.name));
 const title = (issue.title ?? '').trim();
 const body = (issue.body ?? '').trim();
+const currentLabels = [...labels];
 
-for (const [name, color, desc] of LABELS) await ensureLabel(name, color, desc);
-
-// ---------------------------------------------------------------------------
-// Categorize: template-provided kind/* labels are never overwritten
-// ---------------------------------------------------------------------------
-const kindLabels = [...labels].filter((l) => l.startsWith('kind/'));
-if (!kindLabels.length) {
-  const text = `${title}\n${body}`.toLowerCase();
-  const guess = [];
-  if (/bug|error|crash|exception|traceback|failure|broken|inconsisten|lost data/.test(text)) guess.push('kind/bug');
-  if (/feat|suggest|would like|could you|enhancement|any plan|support for/.test(text)) guess.push('kind/feature');
-  if (/how (do|to)|is there a way|question|asking/.test(text)) guess.push('kind/question');
-  if (/docs|readme|documentation|typo|translation/.test(text)) guess.push('kind/docs');
-  await addLabels(number, guess.length ? guess : ['kind/untriaged']);
-  if (guess.length) console.log(`labels → ${guess.join(', ')}`);
-}
-
-// ---------------------------------------------------------------------------
-// Section parsing: a rendered issue form is literally `### Field\n\ncontent`
-// ---------------------------------------------------------------------------
-function sectionsOf(md) {
-  const marks = [...md.matchAll(/^###\s+(.+?)\s*$/gm)];
-  const out = new Map();
-  for (let i = 0; i < marks.length; i += 1) {
-    const start = marks[i].index + marks[i][0].length;
-    const end = i + 1 < marks.length ? marks[i + 1].index : md.length;
-    out.set(marks[i][1].trim(), md.slice(start, end).trim());
-  }
-  return out;
-}
-
-const isBlank = (v) => !v || /^_no response_$/i.test(v) || v.replace(/[#>*_`\-\s\d.]/g, '').length < 3;
-
-const sections = sectionsOf(body);
-const usedTemplate = sections.size >= 3;
-const kind = labels.has('kind/feature') || labels.has('enhancement') ? 'feature' : 'bug';
-const required = REQUIRED[kind];
-const missing = usedTemplate ? required.filter((f) => isBlank(sections.get(f))) : [];
-
-// Not filed via a template and very thin → assume insufficient info. Length
-// only, no semantic guessing.
-const tooThin = !usedTemplate && body.replace(/\s/g, '').length < 120;
+for (const [name, color, desc] of TRIAGE_LABELS) await ensureLabel(name, color, desc);
 
 // ---------------------------------------------------------------------------
 // Possible duplicates: search old issues by title keywords, then compare
@@ -149,32 +101,46 @@ if (terms.length) {
 }
 
 // ---------------------------------------------------------------------------
-// Labels
+// Label decision: AI on the current body, rules as fallback
 // ---------------------------------------------------------------------------
-const needInfo = missing.length > 0 || tooThin;
-if (needInfo) {
-  await addLabels(number, ['needs-info']);
-  await removeLabel(number, 'triage/ready');
-} else if (usedTemplate) {
-  await removeLabel(number, 'needs-info');
-  await addLabels(number, ['triage/ready']);
+const signal = analyzeIssue({ title, body, currentLabels, duplicate });
+let target = fallbackTargetLabels(signal, currentLabels);
+let source = 'rules';
+
+if (aiConfigured()) {
+  const review = buildLabelReview(signal, { number, title, body, currentLabels });
+  const verdict = await askJson(review.system, review.user, { maxTokens: 200 });
+  if (!verdict.ok) {
+    console.log(`AI label review skipped: ${verdict.error}`);
+    annotate('warning', `AI label review skipped: ${verdict.error}`);
+  } else {
+    const parsed = normalizeTargetLabels(verdict.data, signal, currentLabels);
+    if (parsed) {
+      target = parsed;
+      source = 'AI';
+    } else {
+      console.log('AI label review returned no usable labels; falling back to rules');
+    }
+  }
 }
-if (!usedTemplate) await addLabels(number, ['needs-template']);
-if (duplicate) await addLabels(number, ['possible-duplicate']);
-else await removeLabel(number, 'possible-duplicate');
+
+const { toAdd, toRemove } = labelDiff(target, currentLabels);
+for (const name of toRemove) await removeLabel(number, name);
+if (toAdd.length) await addLabels(number, toAdd);
+console.log(`labels (${source}) +${toAdd.join(',') || '-'} -${toRemove.join(',') || '-'}`);
 
 // ---------------------------------------------------------------------------
 // Sticky comment
 // ---------------------------------------------------------------------------
 const lines = [MARKER];
-if (missing.length) {
+if (signal.missing.length) {
   lines.push(`These required sections are still empty. Fill them in and this comment updates automatically:`, '');
-  for (const f of missing) lines.push(`- \`${f}\``);
+  for (const f of signal.missing) lines.push(`- \`${f}\``);
   lines.push(
     '',
     'Edit the **issue body itself** (not a comment) — the body is what the template check reads, and details added as comments still count as missing next time.',
   );
-} else if (tooThin) {
+} else if (signal.tooThin) {
   lines.push(
     'The description is too short to act on. Please follow the [bug report template](https://github.com/' +
       repo() +
@@ -182,7 +148,7 @@ if (missing.length) {
     '',
     'Paste raw error text — screenshots cannot be searched or copied.',
   );
-} else if (!usedTemplate) {
+} else if (!signal.usedTemplate) {
   lines.push(
     'This issue was not filed via a template, so completeness cannot be checked automatically. Using the form next time saves a round trip.',
     '',
@@ -204,17 +170,21 @@ if (lines.length > 1) {
   const r = await stickyComment(number, MARKER, lines.join('\n'));
   console.log(`comment ${r}`);
 } else {
-  console.log('No comment needed');
+  const r = await deleteStickyComment(number, MARKER);
+  console.log(`comment ${r}`);
 }
 
 stepSummary(
   [
     `### Issue #${number} triage`,
     '',
-    `- Template used: ${usedTemplate ? 'yes' : 'no'}`,
-    `- Missing sections: ${missing.length ? missing.join(', ') : 'none'}`,
+    `- Label source: ${source}`,
+    `- Added: ${toAdd.join(', ') || 'none'}`,
+    `- Removed: ${toRemove.join(', ') || 'none'}`,
+    `- Template used: ${signal.usedTemplate ? 'yes' : 'no'}`,
+    `- Missing sections: ${signal.missing.length ? signal.missing.join(', ') : 'none'}`,
     `- Possible duplicate: ${duplicate ? `#${duplicate.i.number} (${(duplicate.s * 100).toFixed(0)}%)` : 'none'}`,
   ].join('\n'),
 );
 
-console.log(`done: missing=${missing.length} duplicate=${duplicate ? duplicate.i.number : '-'}`);
+console.log(`done: source=${source} missing=${signal.missing.length} duplicate=${duplicate ? duplicate.i.number : '-'}`);

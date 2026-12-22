@@ -11,7 +11,7 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import {
-  addLabels, annotate, ensureLabel, readEvent, stepSummary, stickyComment,
+  addLabels, annotate, ensureLabel, readEvent, removeLabel, stepSummary, stickyComment,
 } from './lib/github.mjs';
 import { askJson, aiConfigured } from './lib/ai.mjs';
 
@@ -190,6 +190,7 @@ if (DRY) {
 }
 
 await ensureLabel(border, labelColor, labelDesc);
+await removeLabel(issue.number, border === 'confirmed' ? 'needs-repro' : 'confirmed');
 await stickyComment(issue.number, MARKER, lines.join('\n'));
 await addLabels(issue.number, [border]);
 

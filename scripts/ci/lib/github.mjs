@@ -115,6 +115,14 @@ export async function stickyComment(issueNumber, marker, body) {
   return `created ${created.html_url}`;
 }
 
+export async function deleteStickyComment(issueNumber, marker) {
+  const comments = await apiList(`/repos/${repo()}/issues/${issueNumber}/comments`);
+  const existing = comments.find((c) => typeof c.body === 'string' && c.body.includes(marker));
+  if (!existing) return 'none';
+  await apiJson(`/repos/${repo()}/issues/comments/${existing.id}`, { method: 'DELETE' });
+  return `deleted ${existing.id}`;
+}
+
 export async function addLabels(issueNumber, labels) {
   if (!labels.length) return;
   await apiJson(`/repos/${repo()}/issues/${issueNumber}/labels`, { method: 'POST', body: { labels } });

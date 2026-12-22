@@ -362,9 +362,14 @@ jobs:
         with:
           node-version: '24.24.0'
 
+      # AI decides the target label set from the latest body; without a key
+      # the script falls back to the mechanical rules.
       - name: Triage
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AI_API_KEY: ${{ secrets.AI_API_KEY || secrets.OPENAI_API_KEY }}
+          AI_BASE_URL: ${{ vars.AI_BASE_URL || secrets.AI_BASE_URL || vars.OPENAI_BASE_URL || secrets.OPENAI_BASE_URL }}
+          AI_MODEL: ${{ vars.AI_MODEL || secrets.AI_MODEL || vars.OPENAI_MODEL || secrets.OPENAI_MODEL }}
         run: node scripts/ci/issue-triage.mjs
 
       # Second opinion on the report itself: read the source it names, decide

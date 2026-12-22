@@ -8,8 +8,10 @@ Used by `.github/workflows/checks.yml` (one workflow, jobs split by event type).
 | `pr-guard-report.mjs` | `checks.yml` job `guard-report` (`workflow_run`) | posts the verdict back to the PR (sticky comment + labels) with a write token |
 | `repo-checks.mjs` | `checks.yml` job `structure` (`pull_request` / push) | reference existence, test registration, syntax, action pinning, source anti-patterns, workflow triggers GitHub refuses to start |
 | `privacy-check.mjs` | `checks.yml` job `privacy` (push / `pull_request` / Mondays) | credentials echoed into CI logs, PII in runtime logs, outbound analytics beacons, committed `.env` / private keys / database dumps |
-| `issue-triage.mjs` | `checks.yml` job `triage` (`issues`) | kind labels, template completeness, possible duplicates |
+| `issue-triage.mjs` | `checks.yml` job `triage` (`issues`) | AI-chosen label set from the latest body (adds and removes), template completeness, possible duplicates |
 | `issue-verify.mjs` | `checks.yml` job `triage` (`issues`) | reads the source the report names, asks a model yes/no, answers in one short comment |
+| `lib/issue-labels.mjs` | — | managed label whitelist, objective signals, AI prompt, label diff and mechanical fallback |
+| `../test/issue-label-decisions.mjs` | `checks.yml` job `tests` | contract tests for label add/remove on edit and prompt budget |
 | `lib/github.mjs` | — | minimal REST client (fetch + backoff retry + pagination) |
 | `lib/workflow-audit.mjs` | — | pure privilege review of a workflow's contents; used by `pr-guard.mjs` on the PR's own copy so workflow edits need no manual label |
 | `lib/ai.mjs` | — | one JSON answer from any OpenAI-compatible API (`AI_API_KEY`, optional `AI_BASE_URL` / `AI_MODEL`) |
@@ -45,11 +47,20 @@ the client retries once with a minimal OpenAI-compatible request.
 (GitHub Models was retired on 2026-07-30, so the workflow token alone is not
 enough any more — the old endpoint now answers a `text/plain: OK` tombstone.)
 
-Failure is always `{ ok: false }`, and both callers treat that as "no verdict":
+Failure is always `{ ok: false }`, and callers treat that as "no verdict":
 
+- `issue-triage` falls back to its mechanical label rules (including removing
+  `needs-template` once the body follows the template);
 - `issue-verify` posts **nothing** — a confident wrong answer on a public issue
   costs more than silence, and the step summary records the failure;
 - the guard drops the advisory section and keeps judging by rules.
+
+Issue labels are recomputed on `opened`, `edited` and `reopened`: the model
+receives the current title, body (<= 5,000 chars), current labels and objective
+signals, then returns the complete target set of managed labels. The diff
+against existing labels decides what to add and what to remove (only managed
+labels are touched; maintainer and verification labels stay intact). When no
+further notice is needed, the previous triage comment is deleted.
 
 Nothing from a branch is executed. `issue-verify` reads only the source files
 named by the reporter (<= 7,000 chars). `pr-guard` uses `lib/diff-context.mjs`:
