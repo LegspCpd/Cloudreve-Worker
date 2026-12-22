@@ -427,11 +427,12 @@ jobs:
           persist-credentials: false
 
       - name: actionlint
-        # Pin the installer script to a release tag: downloading from `main`
-        # executes whatever happens to be at that URL at run time.
+        # Install a pinned release via Go instead of piping a downloaded script
+        # into bash: the installer at a mutable tag is an unpinned
+        # download-then-run and trips PinnedDependenciesID.
         run: |
-          bash <(curl -sSf https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash)
-          ./actionlint -color
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          "$(go env GOPATH)/bin/actionlint" -color
 
       - name: zizmor
         # Exit code 11/14 means "findings reported", which is the normal case.

@@ -133,6 +133,7 @@ jobs:
     outputs:
       sha: ${{ steps.commit.outputs.sha }}
     env:
+      GH_TOKEN: ${{ github.token }}
       OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
       FRONTEND_VARIANT: cloudflare
     steps:
@@ -140,6 +141,9 @@ jobs:
         with:
           ref: ${{ github.ref_name }}
           fetch-depth: 0
+          # Only the sync step below needs write access, scoped to its own
+          # git config; never persist the token across the job's steps.
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
@@ -166,6 +170,8 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local http.https://github.com/.extraheader \
+            "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           git add 'cloud-functions/[[default]].js'
           git commit -m "chore: sync EdgeOne artifact [skip ci]"
           for i in 1 2 3; do

@@ -29,7 +29,7 @@ on:
   workflow_call:
 
 permissions:
-  contents: write # create release / upload assets / delete old releases
+  contents: read # only the publish job elevates to write
 
 # Publish each branch's bundle once. No cancel: interrupting an upload leaves a
 # half-published release. Keep the group separate from ci.yml's build-deploy-*
@@ -162,6 +162,8 @@ jobs:
     name: Publish release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # create release / upload assets / prune old releases
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
