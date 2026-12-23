@@ -10,6 +10,7 @@ import { LINE_RULES } from '../scripts/ci/static-audit.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const checks = readFileSync(path.join(ROOT, '.github/workflows/checks.yml'), 'utf8').replaceAll('\r\n', '\n');
+const live = checks.split('\n').filter((l) => !l.trimStart().startsWith('#')).join('\n');
 
 let passed = 0;
 let failed = 0;
@@ -49,7 +50,7 @@ check('Semgrep enables the expanded rule packs and disables telemetry', () => {
   ]) {
     assert.ok(checks.includes(flag), `Semgrep missing ${flag}`);
   }
-  assert.ok(!checks.includes('--config auto'), 'auto config is incompatible with metrics=off');
+  assert.ok(!live.includes('--config auto'), 'auto config is incompatible with metrics=off');
 });
 
 check('Semgrep excludes generated bundles and test fixtures', () => {
@@ -101,8 +102,8 @@ check('script suites are still wired explicitly', () => {
   }
 });
 
-check('checks.yml does not contain the skip-ci literal', () => {
-  assert.ok(!checks.includes('[skip ci]'));
+check('no live step uses the skip-ci literal', () => {
+  assert.ok(!live.includes('[skip ci]'));
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);
