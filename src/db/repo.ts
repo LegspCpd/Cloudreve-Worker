@@ -2449,6 +2449,26 @@ export class ShareRepo {
   }
 
   /**
+   * 批量取分享。
+   *
+   * 用在「一组分享 ID → 一组分享行」的场景（用户组 `default_pinned` 等）。
+   * 逐条 `byId` 在 Neon HTTP 驱动下是 N 次 HTTPS 往返，而 `/user` 是每次
+   * 登录/首屏都走的路径。
+   */
+  async byIds(ids: number[]): Promise<Map<number, ShareRow>> {
+    const out = new Map<number, ShareRow>();
+    if (ids.length === 0) return out;
+    const rows = (await this.sql`
+      SELECT * FROM shares WHERE id = ANY(${ids}::int[]) AND deleted_at IS NULL
+    `) as Record<string, unknown>[];
+    for (const r of rows) {
+      const sh = normalizeShare(r);
+      out.set(sh.id, sh);
+    }
+    return out;
+  }
+
+  /**
    * 一次查询取齐分享页要用的四张表：分享 / 文件 / 属主 / 属主所在组。
    *
    * 原来是 share → file → owner → group 四条串行查询，`buildShareResponse` 里

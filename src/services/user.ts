@@ -334,16 +334,31 @@ export class UserService {
       // Pro 组级设置 default_pinned：用户组默认固定分享（数字 ID 列表）。
       // 与用户自己固定的分享合并去重；默认项不写入用户 settings，因此用户无法取消。
       const pinned = [...((settings.pined as { uri: string; name?: string }[] | undefined) ?? [])];
-      const defaultPinned = Array.isArray(g?.settings?.default_pinned) ? g!.settings!.default_pinned! : [];
-      for (const rawId of defaultPinned) {
+      // 批量取：逐条 `byId` 是 2N 次串行往返（分享 + 文件），而这段代码在
+      // 每次登录 / `/user` 上都会跑。改成两条 IN 查询后与固定项数无关。
+      const defaultIds: number[] = [];
+      for (const rawId of Array.isArray(g?.settings?.default_pinned) ? g!.settings!.default_pinned! : []) {
         const sid = Number(rawId);
-        if (!Number.isInteger(sid) || sid <= 0) continue;
-        const share = await this.ctx.shares.byId(sid);
-        if (!share) continue;
-        const uri = `cloudreve://${this.ctx.codec.encodeShareID(share.id)}@share`;
-        if (pinned.some((p) => p.uri === uri)) continue;
-        const file = share.file_shares != null ? await this.ctx.files.byId(share.file_shares) : null;
-        pinned.push({ uri, ...(file?.name ? { name: file.name } : {}) });
+        if (!Number.isInteger(sid) || sid <= 0 || defaultIds.includes(sid)) continue;
+        defaultIds.push(sid);
+      }
+      if (defaultIds.length > 0) {
+        const shareMap = await this.ctx.shares.byIds(defaultIds);
+        const fileIds: number[] = [];
+        for (const sid of defaultIds) {
+          const fid = shareMap.get(sid)?.file_shares;
+          if (fid != null) fileIds.push(fid);
+        }
+        const fileMap = await this.ctx.files.byIds(fileIds);
+        // 顺序沿用管理端配置的顺序，而不是查询返回的顺序
+        for (const sid of defaultIds) {
+          const share = shareMap.get(sid);
+          if (!share) continue;
+          const uri = `cloudreve://${this.ctx.codec.encodeShareID(share.id)}@share`;
+          if (pinned.some((p) => p.uri === uri)) continue;
+          const file = share.file_shares != null ? fileMap.get(share.file_shares) : undefined;
+          pinned.push({ uri, ...(file?.name ? { name: file.name } : {}) });
+        }
       }
       res.pined = pinned.length ? pinned : undefined;
       res.language = settings.email_language;
