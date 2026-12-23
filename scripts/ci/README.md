@@ -1,6 +1,21 @@
 # CI check scripts
 
 Used by `.github/workflows/checks.yml` (one workflow, jobs split by event type).
+All CI, build and deploy scripts are English-first; workflow comments, logs and
+error messages must stay English.
+
+## Build & Deploy pipeline scripts
+
+| File | Runs on | Purpose |
+| --- | --- | --- |
+| `../deploy.mjs` | `ci.yml` job `deploy-cloudflare` | KV/R2 provisioning, pinned local wrangler deploy, DB secrets, cache purge, health probe and automatic `wrangler rollback` |
+| `../deploy-edgeone.mjs` | `ci.yml` job `deploy-edgeone` | Tencent Cloud API v3 signing, project/env resolution, deployment snapshot, upload and `deployments.revert` on failed health probe |
+| `../verify-build.mjs` | `ci.yml` job `build` and `deploy-edgeone` | publish-dir verification (platform config, index refs, bundle syntax, secret patterns, size budgets) and SHA-256 manifest write/verify |
+| `../verify-live.mjs` / `../lib/health-check.mjs` | deploy scripts, manual runs | read-only post-deploy probe for the SPA shell, `/api/v4/site/ping` and `/manifest.json` |
+| `../fetch-frontend.mjs` | frontend/artifact/build jobs | release/source frontend acquisition with archive path-traversal and link-entry rejection |
+| `../build-edgeone.mjs`, `../assemble-edgeone.mjs` | build/artifact jobs | function bundle build and self-contained `edgeone-publish/` assembly |
+| `build-aftermath.mjs` | `ci.yml` job `aftermath` | opens/updates one deduplicated `ci-failure` issue on main failures and closes it after recovery |
+| `../test/build-pipeline-contract.mjs` | `checks.yml` job `tests` | contract tests for workflow gates, credential scoping, rollback paths, artifact verifier and health probe |
 
 ## Code scanning matrix
 

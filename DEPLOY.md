@@ -353,6 +353,8 @@ Variables（不是 Secret）里可选：
 | `EO_ZONE_ID` / `EO_GOL_ZONE_ID` | Makers 工作空间 ID。不填就用 `DescribeZones` 自动查 |
 | `EDGEONE_PROJECT` | 项目名，默认 `cloudreve-worker-edgeone` |
 | `EDGEONE_ENV` | 环境 slug，默认 `Production` |
+| `DEPLOY_HEALTHCHECK_URL` | Cloudflare 部署后的只读探测地址，默认 `https://pan.legspcpd.top`；探测失败会自动 `wrangler rollback` 到上一个版本 |
+| `EO_HEALTHCHECK_URL` / `EO_CN_HEALTHCHECK_URL` / `EO_GOL_HEALTHCHECK_URL` | EdgeOne 部署后的探测地址（可分别覆盖国内/国际站）；不填则跳过探测。探测失败会自动 `revert` 到上一个生产部署 |
 
 EdgeOne 项目必须是「直接上传」类型。绑着 Git 集成的项目，push 会在平台上再构建一次，可能把这次上传的内容覆盖回旧版。
 

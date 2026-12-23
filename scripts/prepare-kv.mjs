@@ -1,52 +1,59 @@
 #!/usr/bin/env node
 /**
- * 构建期把 wrangler.toml 里的 KV 占位符换成真实 ID。
+ * Build-time backfill of KV placeholder IDs in wrangler.toml.
  *
- * ## 为什么需要它
+ * ## Why this exists
  *
- * `scripts/deploy.mjs` 已经能做这件事（创建/复用 KV → 回填 ID → 部署），但
- * **Cloudflare 面板的 Workers Builds 默认部署命令是 `npx wrangler versions
- * upload`，不经过 deploy.mjs**。于是占位符被原封不动上传，API 直接拒绝：
+ * `scripts/deploy.mjs` already creates/reuses KV namespaces and backfills IDs,
+ * but the Cloudflare dashboard Workers Builds default deploy command is
+ * `npx wrangler versions upload`, which bypasses deploy.mjs. Placeholders are
+ * then uploaded verbatim and the API rejects them:
  *
  *   KV namespace 'REPLACE_WITH_YOUR_KV_NAMESPACE_ID_1' is not valid. [code: 10042]
  *
- * 面板里 `npm run build` 和部署命令在同一个容器、同一份工作区里先后执行，
- * 所以在 build 阶段把 ID 回填好，后面那条 `versions upload` 读到的是真实 ID。
- * 这样不需要用户去面板改部署命令。
+ * The dashboard runs `npm run build` and the deploy command in the same
+ * container and workspace, so backfilling during the build lets the following
+ * `versions upload` read real IDs. Users do not have to change the deploy
+ * command in the dashboard.
  *
- * ## 非强制
+ * ## Non-fatal
  *
- * 拿不到凭据、列不出 namespace、创建失败 —— 一律只警告不中断构建。
- * 让构建继续跑完（产物能出、日志里能看出哪里没配上），比整条流水线红掉更
- * 容易排查。真的没法部署时，错误会由部署那一步带出来，提示也更直接。
+ * Missing credentials, an unavailable namespace list or a failed create only
+ * warn and never abort the build. Letting the build finish (with a clear log
+ * line) is easier to diagnose than a red pipeline. When deployment really
+ * cannot proceed, the deploy step reports the error directly.
  *
- * ## 取值优先级
+ * ## ID precedence
  *
- *   1. 环境变量 `KV_<n>_ID` / `KV_ID`（给想显式钉死的人）
- *   2. `wrangler kv namespace list` 按标题匹配：
+ *   1. Environment variables `KV_<n>_ID` / `KV_ID` (explicit pinning)
+ *   2. `wrangler kv namespace list` matched by title:
  *      `<worker>-<binding>` / `<binding>` / `<worker>-KV-<n>`
- *   3. 前两种都没有 → 尝试创建同名 namespace
+ *   3. Neither found -> try to create a namespace with that name
  */
 import { spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TOML_PATH = path.join(ROOT, 'wrangler.toml');
 const WORKER_NAME = 'cloudreve-worker';
+const WRANGLER_ENTRY = path.join(ROOT, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
 
 function run(args, { input } = {}) {
-  const r = spawnSync('npx', args, {
+  const useLocal = existsSync(WRANGLER_ENTRY);
+  const cmd = useLocal ? process.execPath : 'npx';
+  const fullArgs = useLocal ? [WRANGLER_ENTRY, ...args] : ['--yes', 'wrangler', ...args];
+  const r = spawnSync(cmd, fullArgs, {
     cwd: ROOT,
     encoding: 'utf8',
     input,
-    shell: process.platform === 'win32',
+    shell: !useLocal && process.platform === 'win32',
   });
   return { code: r.status ?? 1, out: `${r.stdout || ''}${r.stderr || ''}` };
 }
 
-/** wrangler 的 stdout 混着横幅，逐行找第一个可解析成数组的 `[` 起点。 */
+/** wrangler stdout mixes banners; try every line-start `[` for a JSON array. */
 function extractJsonArray(text) {
   for (const m of text.matchAll(/^\[/gm)) {
     const start = m.index;
@@ -56,13 +63,14 @@ function extractJsonArray(text) {
       const parsed = JSON.parse(text.slice(start, end + 1));
       if (Array.isArray(parsed)) return parsed;
     } catch {
-      /* 换下一个 */
+      /* try the next candidate */
     }
   }
   return null;
 }
 
-// 1) 先装配绑定（KV_COUNT 展开、>5 拒绝构建）。失败就别往下走了 —— 那是配置错误。
+// 1) Assemble bindings first (KV_COUNT expansion, > 5 aborts the build).
+//    A failure here is a configuration error, so stop.
 {
   const r = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'setup-kv.mjs')], {
     cwd: ROOT,
@@ -84,9 +92,9 @@ if (need.length === 0) {
   process.exit(0);
 }
 
-console.log(`  KV: ${need.length} binding(s) need backfill (${need.map((b) => b.binding).join(', ')}）`);
+console.log(`  KV: ${need.length} binding(s) need backfill (${need.map((b) => b.binding).join(', ')})`);
 
-/** 从环境变量取显式指定的 ID。 */
+/** Read an explicitly configured ID from the environment. */
 function envId(binding) {
   const suffix = binding.replace(/^KV_?/, '');
   for (const key of [`${binding}_ID`, suffix ? `KV_${suffix}_ID` : '', 'KV_ID']) {
@@ -96,15 +104,15 @@ function envId(binding) {
   return null;
 }
 
-/** 列一次 namespace，后面全部复用这份列表。 */
+/** List namespaces once and reuse the list for every binding. */
 let listUnavailable = false;
 function listNamespaces() {
   if (listUnavailable) return null;
-  const r = run(['--yes', 'wrangler', 'kv', 'namespace', 'list']);
+  const r = run(['kv', 'namespace', 'list']);
   if (r.code !== 0) {
     const tail = r.out.trim().split('\n').filter((l) => l.trim()).slice(-2).join(' | ');
     console.log(`  KV: cannot list namespaces (${tail || `exit ${r.code}`}) - skipping backfill.`);
-    // 只报一次、只试一次：每个绑定都重试一遍会让面板构建白白多花几十秒。
+    // Report once and try once: retrying per binding wastes tens of seconds.
     listUnavailable = true;
     return null;
   }
@@ -141,21 +149,21 @@ for (const b of need) {
     const hit = nsList.find((ns) => titleMatches(ns, b.binding));
     if (hit?.id) {
       id = hit.id;
-      console.log(`  KV: ${b.binding} reusing existing namespace (${id}）`);
+      console.log(`  KV: ${b.binding} reusing existing namespace (${id})`);
     } else {
-      // 没有同名 namespace —— 建一个。没有权限/超配额就跳过。
-      const created = run(['--yes', 'wrangler', 'kv', 'namespace', 'create', b.binding]);
+      // No namespace with this title - try to create one. Skip on no permission / quota.
+      const created = run(['kv', 'namespace', 'create', b.binding]);
       const m = created.code === 0 ? created.out.match(/id\s*=\s*"([0-9a-f]{32})"/i) : null;
       if (m) {
         id = m[1];
-        nsList = null; // 列表已过时
-        console.log(`  KV: ${b.binding} created namespace (${id}）`);
+        nsList = null; // cached list is stale
+        console.log(`  KV: ${b.binding} created namespace (${id})`);
       } else if (/already exists|10013/i.test(created.out)) {
         const relist = listNamespaces();
         const again = relist?.find((ns) => titleMatches(ns, b.binding));
         if (again?.id) {
           id = again.id;
-          console.log(`  KV: ${b.binding} already exists, reusing (${id}）`);
+          console.log(`  KV: ${b.binding} already exists, reusing (${id})`);
         }
       }
       if (!id) {
@@ -183,8 +191,8 @@ if (filled > 0) {
 }
 if (failed > 0) {
   console.log(
-    `  KV: ${failed} 个绑定没能拿到 ID。部署会在这些绑定上报 10042 ——\n` +
-      `      在 Cloudflare 面板的 Workers Builds 环境变量里配 KV_1_ID..KV_5_ID（32 位）\n` +
-      `      或改用 \`npm run deploy\` 当部署命令（它会自动创建并回填）。`,
+    `  KV: ${failed} binding(s) did not get an ID. Deploy will fail with 10042 on them -\n` +
+      '      set KV_1_ID..KV_5_ID (32 hex chars) in the Cloudflare Workers Builds\n' +
+      '      environment variables, or use `npm run deploy` as the deploy command (it creates and backfills automatically).',
   );
 }

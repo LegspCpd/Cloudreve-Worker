@@ -1,24 +1,26 @@
 /**
- * EdgeOne Pages（Makers）构建脚本。
+ * EdgeOne Pages (Makers) build script.
  *
- * 产物两块：
- *   1. `dist/` —— 前端静态托管目录（edgeone.json 的 outputDirectory），
- *      fetch-frontend 拉取/构建的前端产物原样拷入。
- *   2. `cloud-functions/[[default]].js` —— catch-all Node 云函数，处理
- *      全部后端路径（/api/*、/dav、/s/:id 分享页、/f/:id 直链、manifest）。
+ * Produces two artifacts:
+ *   1. `dist/` - static frontend directory (edgeone.json outputDirectory),
+ *      exact copy of the frontend fetched/built by fetch-frontend.
+ *   2. `cloud-functions/[[default]].js` - catch-all Node cloud function that
+ *      handles every backend path (/api/*, /dav, /s/:id share pages, /f/:id
+ *      direct links, manifest).
  *
- * ⚠️ 函数内要做 SPA 壳兜底（api/makers.ts 的 isHtmlNav 分支）：前端路由
- *   （/home 等）在静态层不存在，会落到 catch-all 函数，没有壳兜底就是
- *   404 JSON，前端路由全打不开。缺失的 /assets/*.js 则必须 404 —— 回壳
- *   会造成「HTML 当 JS」的白屏（CF 的 not_found_handling 踩过同样的坑）。
+ * The function must provide the SPA shell fallback (api/makers.ts isHtmlNav
+ * branch): frontend routes such as /home do not exist in the static layer and
+ * fall through to the catch-all function; without the shell fallback they
+ * would return a 404 JSON. Missing /assets/*.js MUST stay 404 - answering
+ * with HTML would make the browser execute the shell as JS and blank the page.
  *
- * 其他平台行为：
- *   - `cloudflare:sockets` 被 alias 到 src/edgeone/socket-shim.ts
- *     （node:net 实现），CF 的 wrangler 构建不受影响；
- *   - 每小时 cron 由 edgeone.json 的 schedules 触发
- *     POST /api/v4/site/cron/tick（端点自带 10 分钟节流）；
- *   - 国际站（pages.edgeone.ai）与中国站（edgeone.cloud.tencent.com）的
- *     edgeone.json 完全通用，两个控制台各建一个项目绑同一仓库即可。
+ * Platform notes:
+ *   - `cloudflare:sockets` is aliased to src/edgeone/socket-shim.ts (node:net
+ *     based), leaving the Cloudflare wrangler build untouched;
+ *   - the hourly cron is triggered by edgeone.json schedules via
+ *     POST /api/v4/site/cron/tick (the endpoint self-throttles to 10 minutes);
+ *   - edgeone.json works for both the international (pages.edgeone.ai) and
+ *     China (edgeone.cloud.tencent.com) sites.
  */
 import esbuild from 'esbuild';
 import { cpSync, mkdirSync, existsSync, rmSync } from 'node:fs';
@@ -27,10 +29,11 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-// ---- 1. 前端产物 ------------------------------------------------------------
-// 复用 CF 部署同款的 fetch-frontend.mjs：优先下载 Release 预构建包，
-// 失败回落源码构建。产物目录 frontend/ 与 wrangler [assets] 共用一份。
-console.log('▶ [1/3] preparing frontend artifact (frontend/)…');
+// ---- 1. Frontend artifact ---------------------------------------------------
+// Reuses fetch-frontend.mjs from the Cloudflare deploy path: prefer the
+// prebuilt Release bundle and fall back to a source build. The output
+// directory frontend/ is shared with wrangler [assets].
+console.log('> [1/3] preparing frontend artifact (frontend/)...');
 {
   const { spawnSync } = await import('node:child_process');
   const r = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'fetch-frontend.mjs')], {
@@ -38,41 +41,42 @@ console.log('▶ [1/3] preparing frontend artifact (frontend/)…');
     stdio: 'inherit',
   });
   if (r.status !== 0) {
-    console.error('✘ frontend artifact preparation failed');
+    console.error('frontend artifact preparation failed');
     process.exit(r.status ?? 1);
   }
 }
 
-// ---- 2. dist/（outputDirectory）--------------------------------------------
-console.log('▶ [2/3] assembling dist/ (outputDirectory)…');
+// ---- 2. dist/ (outputDirectory) ---------------------------------------------
+console.log('> [2/3] assembling dist/ (outputDirectory)...');
 {
   const src = path.join(ROOT, 'frontend');
   const out = path.join(ROOT, 'dist');
   if (!existsSync(path.join(src, 'index.html'))) {
-    console.error(`✘ ${src}/index.html missing - frontend artifact incomplete`);
+    console.error(`${src}/index.html missing - frontend artifact incomplete`);
     process.exit(1);
   }
   rmSync(out, { recursive: true, force: true });
   mkdirSync(out, { recursive: true });
-  // filter：frontend/.artifact 是 fetch-frontend 记的包版本戳，属于构建元数据，
-  // 别跟着静态资源一起发到站点根目录。
+  // frontend/.artifact is the bundle version stamp written by fetch-frontend;
+  // it is build metadata and must not be published to the site root.
   cpSync(src, out, { recursive: true, filter: (p) => !p.endsWith('.artifact') });
-  console.log(`  copied ${src} → ${out}`);
+  console.log(`  copied ${src} -> ${out}`);
 }
 
-// ---- 3. Node 云函数（catch-all bundle）--------------------------------------
-// ⚠️ 产物必须提交进仓库：EdgeOne 的函数路由在构建前从仓库读取，构建期
-// 新建的 cloud-functions/ 不一定被注册（本项目实测：函数没入库时 /api/*
-// 全被 SPA fallback 回成 index.html，前端报 themes undefined）。
-// `--check` 模式供 CI 用：重新打包后与已提交产物逐字节比对，防止改了
-// src/ 忘了重新生成产物。
+// ---- 3. Node cloud function (catch-all bundle) ------------------------------
+// The artifact must be committed to the repository: EdgeOne reads function
+// routes from the repo before building, and a cloud-functions/ directory that
+// only exists at build time may not be registered (observed: /api/* fell
+// back to index.html with `themes undefined` on the frontend).
+// `--check` mode is for CI: rebuild and compare byte-for-byte against the
+// committed artifact so editing src/ without regenerating fails loudly.
 const CHECK = process.argv.includes('--check');
 const ARTIFACT = path.join(ROOT, 'cloud-functions', '[[default]].js');
 const OUTFILE = CHECK
   ? path.join(ROOT, 'node_modules', '.cache', 'edgeone-artifact-check.mjs')
   : ARTIFACT;
 
-console.log(CHECK ? '▶ [3/3] checking cloud function artifact is up to date…' : '▶ [3/3] bundling Node cloud function…');
+console.log(CHECK ? '> [3/3] checking cloud function artifact is up to date...' : '> [3/3] bundling Node cloud function...');
 if (CHECK) mkdirSync(path.dirname(OUTFILE), { recursive: true });
 await esbuild.build({
   entryPoints: [path.join(ROOT, 'api', 'makers.ts')],
@@ -82,11 +86,11 @@ await esbuild.build({
   format: 'esm',
   minify: true,
   outfile: OUTFILE,
-  // SPA 壳内联：dist/index.html 以文本形式打进 bundle（构建顺序保证
-  // 这一步跑在「组装 dist/」之后）。
+  // Inline the SPA shell: dist/index.html is bundled as text (requires the
+  // dist/ assembly above to run first).
   loader: { '.html': 'text', '.sql': 'text' },
-  // cloudflare:sockets 换成 node:net shim（src/edgeone/socket-shim.ts）；
-  // CF 的 wrangler 构建走平台原生实现，不受本 alias 影响。
+  // cloudflare:sockets becomes the node:net shim (src/edgeone/socket-shim.ts);
+  // Cloudflare's wrangler build uses its native implementation instead.
   alias: {
     'cloudflare:sockets': path.join(ROOT, 'src', 'edgeone', 'socket-shim.ts'),
   },
@@ -98,21 +102,21 @@ if (CHECK) {
   const expected = readFileSync(OUTFILE);
   rmSync(OUTFILE, { force: true });
   if (!existsSync(ARTIFACT)) {
-    console.error('✘ cloud-functions/[[default]].js is not committed');
+    console.error('cloud-functions/[[default]].js is not committed');
     process.exit(1);
   }
   const actual = readFileSync(ARTIFACT);
   if (!expected.equals(actual)) {
     console.error(
-      '✘ 云函数产物已过期：改了 api/ 或 src/ 之后要跑\n' +
+      'cloud function artifact is stale: after editing api/ or src/ run\n' +
         '    node scripts/build-edgeone.mjs\n' +
-        '  并把 cloud-functions/[[default]].js 一起提交。',
+        '  and commit cloud-functions/[[default]].js together with the change.',
     );
     process.exit(1);
   }
-  console.log('  ✓ cloud function artifact matches source');
+  console.log('  cloud function artifact matches source');
 } else {
-  console.log('  ✓ cloud-functions/[[default]].js');
+  console.log('  wrote cloud-functions/[[default]].js');
 }
 
-console.log('✔ EdgeOne build finished');
+console.log('EdgeOne build finished');

@@ -220,7 +220,7 @@ function run(cmd, args, { cwd, env } = {}) {
     env: { ...process.env, ...env },
     shell: process.platform === 'win32',
   });
-  return { code: r.status ?? 1, all: `${r.stdout || ''}${r.stderr || ''}` };
+  return { code: r.status ?? 1, all: `${r.stdout || ''}${r.stderr || ''}`, stdout: r.stdout || '', stderr: r.stderr || '' };
 }
 
 function runOrDie(cmd, args, label, opts) {
@@ -236,6 +236,51 @@ function runOrDie(cmd, args, label, opts) {
 function cleanup() {
   rmSync(TARBALL_PATH, { force: true });
   rmSync(SRC_DIR, { recursive: true, force: true });
+}
+
+/**
+ * Validate tar entries before extraction. Release assets and upstream
+ * archives are external downloads; tar would happily write `../` or absolute
+ * paths outside the workspace. Refuse traversal entries, absolute or drive
+ * paths, multi-root archives and symlink/hardlink entries.
+ */
+function assertSafeTar(tarball, { cwd }) {
+  const listed = run('tar', ['-tzf', tarball], { cwd });
+  if (listed.code !== 0) {
+    console.error(`\n✘ cannot read archive ${tarball}:\n${listed.all}`);
+    process.exit(listed.code || 1);
+  }
+  const entries = listed.stdout.split('\n').map((l) => l.replace(/\r$/, '')).filter((l) => l.trim().length > 0);
+  if (entries.length === 0) {
+    console.error(`\n✘ archive ${tarball} is empty`);
+    process.exit(1);
+  }
+  const roots = new Set();
+  for (const name of entries) {
+    if (name.startsWith('/') || /^[A-Za-z]:/.test(name) || name.includes('\\')) {
+      console.error(`\n✘ archive ${tarball} contains an absolute or non-POSIX path: ${name}`);
+      process.exit(1);
+    }
+    if (name.split('/').includes('..')) {
+      console.error(`\n✘ archive ${tarball} contains a path traversal entry: ${name}`);
+      process.exit(1);
+    }
+    roots.add(name.split('/')[0]);
+  }
+  if (roots.size !== 1) {
+    console.error(`\n✘ archive ${tarball} must contain exactly one top-level directory, found: ${[...roots].join(', ')}`);
+    process.exit(1);
+  }
+  const verbose = run('tar', ['-tvzf', tarball], { cwd });
+  if (verbose.code === 0) {
+    for (const line of verbose.stdout.split('\n')) {
+      const trimmed = line.trim();
+      if (/^[lh][rwxStTs-]{9}/.test(trimmed)) {
+        console.error(`\n✘ archive ${tarball} contains a link entry (rejected): ${trimmed.slice(0, 120)}`);
+        process.exit(1);
+      }
+    }
+  }
 }
 
 /**
@@ -295,7 +340,7 @@ async function fetchWithRetry(url, attempts = 4) {
     }
     if (i < attempts) await new Promise((r) => setTimeout(r, 3000 * i));
   }
-  console.log(`  (prebuilt bundle download failed, last error: ${status ? `HTTP ${status}` : '网络错误'}）`);
+  console.log(`  (prebuilt bundle download failed, last error: ${status ? `HTTP ${status}` : 'network error'})`);
   return { ok: false, status };
 }
 
@@ -326,7 +371,7 @@ async function fetchRelease(url, attempts = 3) {
   const direct = await fetchWithRetry(url, attempts);
   if (direct.ok || direct.status === 404) return direct;
 
-  const why = direct.status ? `HTTP ${direct.status}` : '网络错误';
+  const why = direct.status ? `HTTP ${direct.status}` : 'network error';
   for (const prefix of MIRROR_PREFIXES) {
     const mirror = `${prefix}${url}`;
     let hostName = prefix;
@@ -528,9 +573,9 @@ const SELF_HEAL_SCRIPT = `/* __edge_self_heal */
   if (!('serviceWorker' in navigator) || !navigator.serviceWorker.getRegistration) return;
   setTimeout(function () {
     var root = document.getElementById('root');
-    if (root && root.childElementCount > 0) return; // 应用正常起来了
+    if (root && root.childElementCount > 0) return; // app booted normally
     navigator.serviceWorker.getRegistration().then(function (reg) {
-      if (!reg || !reg.waiting) return; // 没有待激活的新版本就不动
+      if (!reg || !reg.waiting) return; // no waiting version - leave the page alone
       sessionStorage.setItem(KEY, '1');
       reg.waiting.postMessage({ type: 'SKIP_WAITING' });
       // 不用等 controllerchange：sw.js 没开 clientsClaim，现有页面不会立刻换
@@ -742,17 +787,17 @@ function findRobotoLatinFonts() {
 function writeHeaders() {
   const file = path.join(TARGET, '_headers');
   const content = [
-    '# Cloudreve edge：内容哈希资源永久缓存，HTML 保持默认 max-age=0 以便即时更新',
+    '# Cloudreve edge: content-hashed assets are immutable; HTML stays max-age=0 for instant updates',
     '/assets/*',
     '  Cache-Control: public, max-age=31536000, immutable',
     '',
-    '# 静态资源的安全响应头（API 侧由 src/middleware/app.ts 的 securityHeaders 负责）',
+    '# Security headers for static assets (API responses are handled by securityHeaders in src/middleware/app.ts)',
     '/*',
     '  X-Content-Type-Options: nosniff',
     '  Referrer-Policy: strict-origin-when-cross-origin',
     '  X-Frame-Options: SAMEORIGIN',
     '',
-    '# 站点图标/占位图：文件名固定、内容极少变，一天缓存换掉首屏那次条件请求',
+    '# Site icons / placeholders: stable filenames, rarely change; one-day cache removes the first-load revalidation',
     '/static/*',
     '  Cache-Control: public, max-age=86400',
     '',
@@ -810,7 +855,8 @@ try {
       // tar 的路径参数一律用**相对名 + cwd**：Windows 自带的 bsdtar 会把
       // `F:\path` 里的冒号当成「远程主机 user@host:path」语法（报
       // "Cannot connect to F:"），绝对路径连 `-C` 也会踩。Linux 无此问题。
-      runOrDie('tar', ['-xzf', '_frontend.tar.gz'], '解压前端产物', { cwd: ROOT });
+      assertSafeTar('_frontend.tar.gz', { cwd: ROOT });
+      runOrDie('tar', ['-xzf', '_frontend.tar.gz'], 'extract frontend bundle', { cwd: ROOT });
       const inner = path.join(SRC_DIR, RELEASE_ASSET.replace('.tar.gz', ''));
       rmSync(TARGET, { recursive: true, force: true });
       cpSync(inner, TARGET, { recursive: true });
@@ -830,16 +876,19 @@ try {
       console.log('  unexpected bundle contents - falling back to source build.');
       cleanup();
     } else if (res.status === 404) {
-      // 最常见的两种情况，写清楚免得当成故障排查：
-      //   1. 这次提交改了 frontend-patches/ → 包名（带补丁指纹）是新算出来的，
-      //      而它正由**这次构建**产出 → 第一次必然 404，属正常。
-      //   2. 刚由别的流水线发布、CDN 还没传播完（上面已经重试过）。
+      // Two common cases, documented so a 404 is not mistaken for an outage:
+      //   1. This commit changed frontend-patches/ -> the asset name carries a
+      //      new patch fingerprint and is produced by *this* build -> the first
+      //      lookup is expected to 404.
+      //   2. Another pipeline just published it and the CDN has not caught up
+      //      (the retry above already covered that).
       console.log(
-        `  预构建包尚不存在（${RELEASE_ASSET}）。` +
-          '改动过 frontend-patches 的那次提交本来就没有这个包，本次源码构建后会自动发出来。',
+        `  prebuilt bundle does not exist yet (${RELEASE_ASSET}). ` +
+          'The commit that changed frontend-patches has no bundle until this source build publishes it.',
       );
-    } else {      console.log(
-        `  下载失败（HTTP ${res.status}）。私有仓库需要给构建机配 GH_TOKEN；公开仓库多半是网络问题。`,
+    } else {
+      console.log(
+        `  download failed (HTTP ${res.status}). Private repositories need GH_TOKEN on the build runner; public ones are usually a network issue.`,
       );
     }
   }
@@ -858,7 +907,8 @@ if (!res.ok) {
 mkdirSync(SRC_DIR, { recursive: true });
 // 包放进 SRC_DIR 里再解压，让 tar 的参数是纯文件名（见上面冒号问题的注释）
 writeFileSync(path.join(SRC_DIR, '_frontend.tar.gz'), Buffer.from(await res.arrayBuffer()));
-runOrDie('tar', ['-xzf', '_frontend.tar.gz'], '解压源码', { cwd: SRC_DIR });
+assertSafeTar('_frontend.tar.gz', { cwd: SRC_DIR });
+runOrDie('tar', ['-xzf', '_frontend.tar.gz'], 'extract frontend source', { cwd: SRC_DIR });
 const src = path.join(SRC_DIR, `frontend-${COMMIT}`);
 if (!existsSync(src)) {
   console.error(`✘ source directory not found after extract: ${src}`);

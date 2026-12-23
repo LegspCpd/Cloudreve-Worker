@@ -1,0 +1,269 @@
+// Contract tests for the hardened build & deploy pipeline.
+// Covers workflow structure (gates, timeouts, credential scoping, aftermath)
+// plus the pure helpers of the artifact verifier and health probe.
+// No network and no actual deployment: static text + temp-dir unit checks.
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { checkLiveSite, normalizeBaseUrl } from '../scripts/lib/health-check.mjs';
+import {
+  buildManifest,
+  extractLocalRefs,
+  validateEdgeoneConfig,
+  validateIndexRefs,
+  verifyManifest,
+  verifyPublishDir,
+} from '../scripts/verify-build.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const read = (rel) => readFileSync(path.join(ROOT, rel), 'utf8').replaceAll('\r\n', '\n');
+const ci = read('.github/workflows/ci.yml');
+const fe = read('.github/workflows/build-frontend.yml');
+const cjk = /[\u4e00-\u9fff]/;
+
+function jobBlock(text, name) {
+  const starts = [...text.matchAll(/^  ([a-z][a-z0-9-]*):\s*$/gm)];
+  const i = starts.findIndex((m) => m[1] === name);
+  assert.ok(i >= 0, `job ${name} missing`);
+  const start = starts[i].index;
+  const end = i + 1 < starts.length ? starts[i + 1].index : text.length;
+  return text.slice(start, end);
+}
+
+let pass = 0;
+let fail = 0;
+async function check(name, fn) {
+  try {
+    await fn();
+    pass += 1;
+    console.log(`ok   ${name}`);
+  } catch (e) {
+    fail += 1;
+    console.log(`FAIL ${name} - ${e.message}`);
+  }
+}
+
+console.log('Build pipeline hardening:');
+
+await check('B1 every Build & Deploy job has a timeout and no live skip-ci gate bypass', () => {
+  for (const j of ['checks-gate', 'artifact', 'artifact-pr', 'build', 'deploy-cloudflare', 'deploy-edgeone', 'aftermath']) {
+    assert.match(jobBlock(ci, j), /^    timeout-minutes: \d+$/m, `${j} missing timeout-minutes`);
+  }
+});
+
+await check('B2 build job runs its own security gates before deploying', () => {
+  const build = jobBlock(ci, 'build');
+  for (const needle of [
+    'run: npm run typecheck',
+    'node scripts/ci/static-audit.mjs',
+    'node scripts/secret-scan.mjs --worktree',
+    'npm audit --omit=dev --audit-level=high',
+    'node scripts/verify-build.mjs --manifest edgeone-publish.sha256',
+  ]) {
+    assert.ok(build.includes(needle), `build job missing: ${needle}`);
+  }
+  assert.ok(build.includes('name: edgeone-publish-manifest'), 'manifest artifact not uploaded');
+});
+
+await check('B3 deploy jobs scope secrets to the deploy step only', () => {
+  for (const j of ['deploy-cloudflare', 'deploy-edgeone']) {
+    const block = jobBlock(ci, j);
+    const header = block.slice(0, block.indexOf('    steps:'));
+    assert.ok(!/secrets\./.test(header), `${j} exposes secrets in job-level env`);
+    assert.match(header, /\n    env:\n/, `${j} needs a non-secret job env block`);
+  }
+  const cf = jobBlock(ci, 'deploy-cloudflare');
+  const deployStep = cf.slice(cf.indexOf('name: Deploy (auto reuse/create KV'));
+  assert.match(deployStep, /CLOUDFLARE_API_TOKEN: \$\{\{ secrets\.CLOUDFLARE_API_TOKEN \}\}/);
+  assert.match(deployStep, /DATABASE_URL: \$\{\{ secrets\.DATABASE_URL \}\}/);
+  assert.match(deployStep, /DEPLOY_HEALTHCHECK_URL/);
+  assert.ok(deployStep.includes('run: node scripts/deploy.mjs'));
+});
+
+await check('B4 EdgeOne deploy verifies the downloaded artifact checksum before upload', () => {
+  const eo = jobBlock(ci, 'deploy-edgeone');
+  const verifyIdx = eo.indexOf('node scripts/verify-build.mjs --dir edgeone-publish --verify-manifest edgeone-publish.sha256');
+  const installIdx = eo.indexOf('run: npm ci');
+  assert.ok(verifyIdx !== -1, 'manifest verification missing');
+  assert.ok(installIdx !== -1 && verifyIdx < installIdx, 'verification must run before dependency install/deploy');
+  assert.ok(eo.includes('name: edgeone-publish-manifest'));
+});
+
+await check('B5 every checkout disables persisted credentials', () => {
+  for (const [name, text] of [['ci.yml', ci], ['build-frontend.yml', fe]]) {
+    const checkouts = text.match(/uses: actions\/checkout@[0-9a-f]{40}/g) || [];
+    const persisted = text.match(/persist-credentials: false/g) || [];
+    assert.ok(checkouts.length > 0, `${name}: no checkout found`);
+    assert.equal(persisted.length, checkouts.length, `${name}: ${checkouts.length} checkouts but ${persisted.length} persist-credentials: false`);
+  }
+});
+
+await check('B6 deploy scripts roll back on failed health check', () => {
+  const cfDeploy = read('scripts/deploy.mjs');
+  assert.ok(cfDeploy.includes('previousVersionFromDeployments'), 'CF deploy lacks previous version snapshot');
+  assert.ok(cfDeploy.includes("'rollback'"), 'CF deploy lacks wrangler rollback');
+  assert.ok(cfDeploy.includes('checkLiveSite'), 'CF deploy lacks health probe');
+  const eoDeploy = read('scripts/deploy-edgeone.mjs');
+  assert.ok(eoDeploy.includes('previousProdDeployment'), 'EO deploy lacks previous deployment snapshot');
+  assert.ok(eoDeploy.includes('deployments.revert'), 'EO deploy lacks revert call');
+  assert.ok(eoDeploy.includes('checkLiveSite'), 'EO deploy lacks health probe');
+});
+
+await check('B7 aftermath job records failures and closes recovered issues', () => {
+  const block = jobBlock(ci, 'aftermath');
+  assert.match(block, /if: always\(\) && \(github\.event_name == 'push'/);
+  assert.match(block, /issues: write/);
+  assert.ok(block.includes('toJSON(needs)'));
+  assert.ok(block.includes('node scripts/ci/build-aftermath.mjs'));
+  const script = read('scripts/ci/build-aftermath.mjs');
+  assert.ok(script.includes('ci-failure'));
+  assert.ok(script.includes("state: 'closed'"));
+});
+
+await check('B8 frontend publish validates bundles and cleans up partial releases', () => {
+  const publish = jobBlock(fe, 'publish');
+  assert.ok(publish.includes('Validate all three bundles before publishing'));
+  assert.ok(publish.includes('cleanup_partial'));
+  assert.match(publish, /gh release delete "\$TAG".*--cleanup-tag/);
+  for (const j of ['check', 'build', 'publish']) {
+    assert.match(jobBlock(fe, j), /^    timeout-minutes: \d+$/m, `frontend ${j} missing timeout`);
+  }
+  assert.ok(fe.includes('Forbidden files in frontend bundle'));
+});
+
+await check('B9 build/deploy scripts and workflows stay English-only', () => {
+  const files = [
+    '.github/workflows/ci.yml',
+    '.github/workflows/build-frontend.yml',
+    '.github/workflows/checks.yml',
+    'scripts/deploy.mjs',
+    'scripts/deploy-edgeone.mjs',
+    'scripts/build-edgeone.mjs',
+    'scripts/assemble-edgeone.mjs',
+    'scripts/check-node.mjs',
+    'scripts/check-migrations.mjs',
+    'scripts/prepare-kv.mjs',
+    'scripts/secret-scan.mjs',
+    'scripts/verify-build.mjs',
+    'scripts/verify-live.mjs',
+    'scripts/lib/health-check.mjs',
+    'scripts/ci/build-aftermath.mjs',
+  ];
+  for (const f of files) {
+    const text = read(f);
+    assert.ok(!cjk.test(text), `${f} contains CJK characters`);
+  }
+});
+
+await check('B10 fetch-frontend rejects unsafe archive entries before extraction', () => {
+  const src = read('scripts/fetch-frontend.mjs');
+  assert.ok(src.includes('function assertSafeTar'));
+  const calls = src.match(/assertSafeTar\('_frontend\.tar\.gz'/g) || [];
+  assert.equal(calls.length, 2, `expected 2 assertSafeTar calls, got ${calls.length}`);
+  const extractions = src.match(/runOrDie\('tar', \['-xzf', '_frontend\.tar\.gz'\]/g) || [];
+  assert.equal(extractions.length, 2);
+});
+
+await check('V1 verify-build extracts local refs and flags missing assets', () => {
+  const html = '<script src="/assets/app-1.js"></script><link href="https://cdn.example.com/x.css"><a href="#x"><script src="/static/a.js">';
+  const refs = extractLocalRefs(html);
+  assert.deepEqual(refs, ['assets/app-1.js', 'static/a.js']);
+  const missing = validateIndexRefs(html, ['static/a.js']);
+  assert.ok(missing.errors.some((e) => e.includes('assets/app-1.js')));
+  assert.equal(missing.errors.filter((e) => e.includes('static/a.js')).length, 0);
+  assert.ok(validateIndexRefs('<html></html>', []).errors.some((e) => e.includes('/assets/*.js')));
+});
+
+await check('V2 verify-build validates edgeone.json platform fields', () => {
+  assert.equal(validateEdgeoneConfig({ rewrites: [{}], headers: [{}], schedules: [{}], cloudFunctions: {} }).length, 0);
+  const bad = validateEdgeoneConfig({ buildCommand: 'node x', rewrites: [], headers: [], schedules: [], cloudFunctions: null });
+  assert.ok(bad.length >= 4);
+});
+
+await check('V3 verify-build manifest roundtrip detects tampering', () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'cr-verify-'));
+  try {
+    mkdirSync(path.join(dir, 'cloud-functions'), { recursive: true });
+    writeFileSync(path.join(dir, 'index.html'), '<html><script src="/assets/a.js"></script></html>');
+    mkdirSync(path.join(dir, 'assets'));
+    writeFileSync(path.join(dir, 'assets/a.js'), 'console.log(1)');
+    writeFileSync(
+      path.join(dir, 'cloud-functions/[[default]].js'),
+      'export default { async fetch() { return new Response("ok"); } };\n',
+    );
+    writeFileSync(
+      path.join(dir, 'edgeone.json'),
+      JSON.stringify({ rewrites: [{ source: '/*', destination: '/index.html' }], headers: [{}], schedules: [{}], cloudFunctions: {}, packageManager: 'npm' }),
+    );
+    writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'x', private: true, type: 'module' }));
+    // Missing package.json -> explicit error.
+    rmSync(path.join(dir, 'package.json'));
+    assert.ok(verifyPublishDir(dir).errors.some((e) => e.includes('package.json')));
+    writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'x', private: true, type: 'module' }));
+    const clean = verifyPublishDir(dir);
+    assert.equal(clean.ok, true, `unexpected errors: ${clean.errors.join('; ')}`);
+    const manifest = buildManifest(dir);
+    const manifestPath = path.join(os.tmpdir(), `cr-verify-${Date.now()}.sha256`);
+    writeFileSync(manifestPath, manifest);
+    assert.deepEqual(verifyManifest(dir, manifestPath), []);
+    writeFileSync(path.join(dir, 'assets/a.js'), 'console.log(2)');
+    assert.ok(verifyManifest(dir, manifestPath).some((e) => e.includes('assets/a.js')));
+    rmSync(manifestPath, { force: true });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await check('V4 verify-build rejects secret patterns and forbidden files in artifacts', () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'cr-verify-secret-'));
+  try {
+    mkdirSync(path.join(dir, 'cloud-functions'), { recursive: true });
+    mkdirSync(path.join(dir, 'assets'));
+    writeFileSync(path.join(dir, 'index.html'), '<html><script src="/assets/a.js"></script></html>');
+    writeFileSync(path.join(dir, 'assets/a.js'), 'const k = "AKIAIOSFODNN7EXAMPLE";');
+    writeFileSync(path.join(dir, 'cloud-functions/[[default]].js'), 'export default {};\n');
+    writeFileSync(path.join(dir, 'edgeone.json'), JSON.stringify({ rewrites: [{}], headers: [{}], schedules: [{}], cloudFunctions: {} }));
+    writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
+    writeFileSync(path.join(dir, '.env'), 'X=1');
+    const result = verifyPublishDir(dir);
+    assert.equal(result.ok, false);
+    assert.ok(result.errors.some((e) => e.includes('AKIA') || e.includes('AWS access key')));
+    assert.ok(result.errors.some((e) => e.includes('.env')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await check('H1 health probe accepts a healthy site and rejects a broken one', async () => {
+  assert.equal(normalizeBaseUrl('https://pan.example.com/'), 'https://pan.example.com');
+  assert.throws(() => normalizeBaseUrl('ftp://x'));
+  const goodFetch = async (url) => {
+    const p = new URL(url).pathname;
+    if (p === '/') {
+      return new Response('<html><body>ok</body></html>', { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (p === '/api/v4/site/ping') return Response.json({ code: 0, msg: '', data: '4.20.0' });
+    if (p === '/manifest.json') return Response.json({ name: 'Cloudreve', icons: [] });
+    return new Response('no', { status: 404 });
+  };
+  const healthy = await checkLiveSite('https://pan.example.com', { fetchImpl: goodFetch, attempts: 1, log: () => {} });
+  assert.equal(healthy.ok, true);
+  const brokenFetch = async (url) =>
+    new URL(url).pathname === '/'
+      ? new Response('<html></html>', { status: 200, headers: { 'content-type': 'text/html' } })
+      : new Response('{}', { status: 500 });
+  const broken = await checkLiveSite('https://pan.example.com', {
+    fetchImpl: brokenFetch,
+    attempts: 2,
+    delayMs: 1,
+    log: () => {},
+  });
+  assert.equal(broken.ok, false);
+  assert.equal(broken.attempts, 2);
+  assert.ok(broken.errors.length >= 2);
+});
+
+console.log(`\n${pass} passed, ${fail} failed`);
+if (fail > 0) process.exit(1);

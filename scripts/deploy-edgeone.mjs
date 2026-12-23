@@ -1,38 +1,44 @@
 #!/usr/bin/env node
 /**
- * 部署到 EdgeOne Makers（Pages）。
+ * Deploy to EdgeOne Makers (Pages).
  *
- * 为什么不用 `npx edgeone makers deploy`：官方 CLI 只认控制台
- * 「API Token」页签签发的 Token，填腾讯云 CAM 的 SecretId / SecretKey 会被
- * 直接拒（Invalid EDGEONE_PAGES_API_TOKEN）。官方 SDK（@edgeone/makers-sdk）
- * 两种凭据都认，所以这里走 SDK。
+ * The official `npx edgeone makers deploy` CLI only accepts API Tokens issued
+ * from the console; CAM SecretId/SecretKey pairs are rejected. The official
+ * SDK (@edgeone/makers-sdk) accepts both credential types, so this script
+ * talks to the SDK directly.
  *
- * 环境变量（两种凭据二选一，都有时优先 Token）：
- *   EDGEONE_API_TOKEN             Makers 控制台的 API Token
- *   或
- *   EO_ID / EO_KEY                中国大陆站（edgeone.cloud.tencent.com）
- *   EO_GOL_ID / EO_GOL_KEY        国际站（pages.edgeone.ai）
- *                                 ID = 腾讯云 SecretId，KEY = SecretKey。
- *                                 一次进程只认一组，两站都部署就各跑一次。
- *                                 旧的 TENCENTCLOUD_SECRET_ID/KEY 仍兼容。
- *   EO_ZONE_ID                    Makers 工作空间 ZoneId（缺省时用
- *                                 DescribeZones 按 zone-type=pages 自动查；
- *                                 旧名 EDGEONE_MAKERS_ZONE_ID 仍兼容）
+ * Environment variables (pick one credential type; Token wins when both set):
+ *   EDGEONE_API_TOKEN             API Token from the Makers console
+ *   or
+ *   EO_ID / EO_KEY                China site (edgeone.cloud.tencent.com)
+ *   EO_GOL_ID / EO_GOL_KEY        International site (pages.edgeone.ai)
+ *                                 ID = Tencent Cloud SecretId, KEY = SecretKey.
+ *                                 One process reads one pair; run once per site.
+ *                                 Legacy TENCENTCLOUD_SECRET_ID/KEY still work.
+ *   EO_ZONE_ID                    Makers workspace ZoneId (auto-discovered via
+ *                                 DescribeZones when omitted; legacy
+ *                                 EDGEONE_MAKERS_ZONE_ID still works)
  *
- * 其它：
- *   EDGEONE_PROJECT        项目名，默认 cloudreve-worker-edgeone
- *   EDGEONE_ENV            部署环境 slug，默认 Production
- *   EDGEONE_REGION         china | global，默认 global。
- *                          同时决定用哪一组凭据、调哪个 API 端点
- *                          （国际站是 teo.intl.tencentcloudapi.com）
- *   EDGEONE_PUBLISH_DIR    待部署目录，默认 edgeone-publish
+ * Other variables:
+ *   EDGEONE_PROJECT        project name, default cloudreve-worker-edgeone
+ *   EDGEONE_ENV            environment slug, default Production
+ *   EDGEONE_REGION         china | global, default global; also selects the
+ *                          credential source and API endpoint
+ *   EDGEONE_PUBLISH_DIR    directory to upload, default edgeone-publish
+ *   DEPLOY_HEALTHCHECK_URL read-only post-deploy probe URL (optional)
  *
- * 用法：node scripts/deploy-edgeone.mjs [--dry-run]
+ * Safety: before uploading, the current production deployment is recorded. If
+ * the upload fails the previous deployment stays live; if the new deployment
+ * succeeds but the health probe fails, the script reverts to the recorded
+ * production deployment and exits non-zero.
+ *
+ * Usage: node scripts/deploy-edgeone.mjs [--dry-run]
  */
 import { createHash, createHmac } from 'node:crypto';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkLiveSite } from './lib/health-check.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DRY = process.argv.includes('--dry-run');
@@ -42,30 +48,30 @@ const SECRET_KEY = (process.env.EO_KEY ?? process.env.TENCENTCLOUD_SECRET_KEY ??
 const API_TOKEN = (process.env.EDGEONE_API_TOKEN ?? '').trim();
 let ZONE_ID = (process.env.EO_ZONE_ID ?? process.env.EDGEONE_MAKERS_ZONE_ID ?? '').trim();
 // `||` on purpose, not `??`: GitHub Actions turns an unset repo Variable into
-// an empty string, and `'' ?? default` keeps the empty string — which then
+// an empty string, and `'' ?? default` keeps the empty string, which then
 // fails Projects.create with "name can only contain lowercase letters,
 // digits and dashes".
 const PROJECT_NAME = (process.env.EDGEONE_PROJECT || 'cloudreve-worker-edgeone').trim();
-// Same empty-string pitfall as PROJECT_NAME above: an unset repo Variable
-// arrives as '' and `??` keeps it.
+// Same empty-string pitfall as PROJECT_NAME above.
 const ENV_SLUG = (process.env.EDGEONE_ENV || 'Production').trim();
 const REGION = (process.env.EDGEONE_REGION || 'global').trim();
 const PUBLISH_DIR = path.resolve(ROOT, process.env.EDGEONE_PUBLISH_DIR || 'edgeone-publish');
+const HEALTH_URL = (process.env.DEPLOY_HEALTHCHECK_URL || process.env.EDGEONE_HEALTHCHECK_URL || '').trim();
 
 function die(msg) {
-  console.error(`✗ ${msg}`);
+  console.error(`FAILED: ${msg}`);
   process.exit(1);
 }
 
 // ---------------------------------------------------------------------------
-// 腾讯云 API 3.0 签名（TC3-HMAC-SHA256）
+// Tencent Cloud API 3.0 signature (TC3-HMAC-SHA256)
 //
-// 只为了查 ZoneId：Makers 工作空间 ID 没有别的地方能拿到，开通 Pages 时
-// 自动建一个 zone，DescribeZones 按 zone-type=pages 过滤即可。
+// Only used to look up the ZoneId: Makers workspace IDs are not exposed
+// elsewhere, and DescribeZones returns them filtered by zone-type=pages.
 // ---------------------------------------------------------------------------
 
-// 国际站（pages.edgeone.ai）的 API 端点是 .intl 子域，国内站没有。
-// 用错域名查 ZoneId 会返回鉴权失败，看起来像密钥问题，其实只是走错了站。
+// The international site uses the .intl API host. Using the wrong host for
+// ZoneId lookup looks like an auth failure but is only a wrong-region error.
 const TEO_HOST = REGION === 'china' ? 'teo.tencentcloudapi.com' : 'teo.intl.tencentcloudapi.com';
 const TEO_SERVICE = 'teo';
 const TEO_VERSION = '2022-09-01';
@@ -115,11 +121,11 @@ async function teoCall(action, payload) {
   try {
     json = JSON.parse(text);
   } catch {
-    die(`${action} 返回的不是 JSON（HTTP ${res.status}）：${text.slice(0, 300)}`);
+    die(`${action} returned non-JSON (HTTP ${res.status}): ${text.slice(0, 300)}`);
   }
   const err = json?.Response?.Error;
-  if (err) die(`${action} 失败：${err.Code} ${err.Message}`);
-  if (!res.ok) die(`${action} 失败：HTTP ${res.status} ${text.slice(0, 300)}`);
+  if (err) die(`${action} failed: ${err.Code} ${err.Message}`);
+  if (!res.ok) die(`${action} failed: HTTP ${res.status} ${text.slice(0, 300)}`);
   return json.Response;
 }
 
@@ -132,16 +138,16 @@ async function discoverZoneId() {
   const zones = resp?.Zones ?? [];
   if (zones.length === 0) {
     die(
-      'DescribeZones 没查到 pages 类型的 Makers 工作空间。\n' +
-        '  账号需要先开通 EdgeOne Pages，或者手动把工作空间 ID 填进 EDGEONE_MAKERS_ZONE_ID。',
+      'DescribeZones returned no pages-type Makers workspace.\n' +
+        '  Enable EdgeOne Pages for this account first, or set EO_ZONE_ID manually.',
     );
   }
   if (zones.length > 1) {
     console.log(
-      `  发现 ${zones.length} 个 Makers 工作空间：` +
-        zones.map((z) => `${z.ZoneName ?? '(无名)'}=${z.ZoneId}`).join(', '),
+      `  found ${zones.length} Makers workspaces: ` +
+        zones.map((z) => `${z.ZoneName ?? '(unnamed)'}=${z.ZoneId}`).join(', '),
     );
-    console.log(`  using the first one: ${zones[0].ZoneId} (set EDGEONE_MAKERS_ZONE_ID to override)`);
+    console.log(`  using the first one: ${zones[0].ZoneId} (set EO_ZONE_ID to override)`);
   }
   return zones[0].ZoneId;
 }
@@ -149,10 +155,10 @@ async function discoverZoneId() {
 // ---------------------------------------------------------------------------
 
 /**
- * 把用户给的 slug/名字解析成平台里真实存在的环境 slug。
- *
- * 匹配顺序：精确 → 忽略大小写 → 环境的 name 字段。都没命中就报错，
- * 列出可用环境（含绑定域名），而不是让平台顺手新建一个空环境。
+ * Resolve the requested slug/name to a real environment slug in the project.
+ * Matching order: exact -> case-insensitive -> environment name. If nothing
+ * matches, fail and list the available environments instead of letting the
+ * platform silently create an empty one.
  */
 async function resolveEnvSlug(makers, projectId, want) {
   const list = await makers.projects.DescribeEnvironments({ projectId }).catch(() => null);
@@ -169,31 +175,54 @@ async function resolveEnvSlug(makers, projectId, want) {
     return byName.slug;
   }
   const detail = envs
-    .map((e) => `  · ${e.slug}${e.name ? `（${e.name}）` : ''}${(e.customDomains ?? []).length ? ` 域名: ${e.customDomains.join(', ')}` : ''}`)
+    .map((e) => `  - ${e.slug}${e.name ? ` (${e.name})` : ''}${(e.customDomains ?? []).length ? ` domains: ${e.customDomains.join(', ')}` : ''}`)
     .join('\n');
   die(
-    `项目 ${PROJECT_NAME} 里没有环境「${want}」。可用环境：\n${detail}\n` +
-      '  确认 EDGEONE_ENV（仓库 Variables）拼写，或先在控制台建好该环境。',
+    `project ${PROJECT_NAME} has no environment "${want}". Available environments:\n${detail}\n` +
+      '  Check EDGEONE_ENV (repository Variable) or create the environment in the console first.',
   );
 }
 
+/** Record the deployment currently serving production, if any. */
+async function previousProdDeployment(makers, projectId) {
+  try {
+    const page = await makers.deployments.list({
+      projectId,
+      page: 0,
+      pageSize: 20,
+      order: { field: 'createdOn', direction: 'desc' },
+    });
+    const items = page?.items ?? [];
+    const prod = items.find(
+      (d) =>
+        d.usedInProd === true &&
+        String(d.status ?? '').toLowerCase() === 'success' &&
+        typeof d.deploymentId === 'string',
+    );
+    return prod?.deploymentId ?? null;
+  } catch (e) {
+    console.log(`  WARN: could not list previous deployments: ${e?.message || e}`);
+    return null;
+  }
+}
+
 async function main() {
-  if (!existsSync(PUBLISH_DIR)) die(`找不到待部署目录：${PUBLISH_DIR}`);
+  if (!existsSync(PUBLISH_DIR)) die(`publish directory not found: ${PUBLISH_DIR}`);
   if (!existsSync(path.join(PUBLISH_DIR, 'index.html'))) {
-    die(`${PUBLISH_DIR} 里没有 index.html —— EdgeOne 会把根目录当站点入口，缺了首页 404`);
+    die(`${PUBLISH_DIR} has no index.html - EdgeOne serves the root directory, so the site entry is missing`);
   }
   const fileCount = countFiles(PUBLISH_DIR);
-  console.log(`▶ deploy directory ${path.relative(ROOT, PUBLISH_DIR)} (${fileCount} files)`);
+  console.log(`> deploy directory ${path.relative(ROOT, PUBLISH_DIR)} (${fileCount} files)`);
 
   const useToken = API_TOKEN.length > 0;
   if (!useToken && (!SECRET_ID || !SECRET_KEY)) {
     die(
-      '没有部署凭据。二选一：\n' +
-        '  · EDGEONE_API_TOKEN（Makers 控制台 → 设置 → API Token）\n' +
-        '  · EO_ID + EO_KEY（国内站，edgeone.cloud.tencent.com）\n' +
-        '    EO_GOL_ID + EO_GOL_KEY（国际站，pages.edgeone.ai）\n' +
-        '    ID 填腾讯云 SecretId，KEY 填 SecretKey；可再加 EO_ZONE_ID 指定工作空间。\n' +
-        `    当前 region=${REGION}，用来决定读哪一组和调哪个 API 端点。`,
+      'no deploy credentials. Set one of:\n' +
+        '  - EDGEONE_API_TOKEN (Makers console -> Settings -> API Token)\n' +
+        '  - EO_ID + EO_KEY (China site, edgeone.cloud.tencent.com)\n' +
+        '    EO_GOL_ID + EO_GOL_KEY (International site, pages.edgeone.ai)\n' +
+        '    ID is the Tencent Cloud SecretId, KEY is the SecretKey; add EO_ZONE_ID if needed.\n' +
+        `    current region=${REGION} selects which pair and API endpoint are used.`,
     );
   }
 
@@ -211,7 +240,7 @@ async function main() {
     makers = new Makers({ token: API_TOKEN, region: REGION });
   } else {
     if (!ZONE_ID) {
-      console.log('▶ EDGEONE_MAKERS_ZONE_ID not set - looking it up via DescribeZones');
+      console.log('> EO_ZONE_ID not set - looking it up via DescribeZones');
       ZONE_ID = await discoverZoneId();
       console.log(`  workspace ZoneId: ${ZONE_ID}`);
     }
@@ -222,32 +251,30 @@ async function main() {
     });
   }
 
-  // 项目已存在就复用。同名项目按理只有一个，但列表接口不保证，取第一个。
+  // Reuse an existing project with the same name.
   const page = await makers.projects.list({ name: PROJECT_NAME, page: 0, pageSize: 20 });
   let project = (page.items ?? []).find((p) => p.name === PROJECT_NAME);
   if (project) {
-    console.log(`▶ reusing project ${project.name} (${project.projectId})`);
+    console.log(`> reusing project ${project.name} (${project.projectId})`);
   } else {
     project = await makers.projects.create({ name: PROJECT_NAME });
-    console.log(`▶ created project ${project.name} (${project.projectId})`);
+    console.log(`> created project ${project.name} (${project.projectId})`);
   }
 
-  // 绑了 Git 集成的项目，push 会额外触发一次平台侧构建（用的是平台环境里的
-  // 变量和仓库代码），可能覆盖掉这次直接上传的内容 —— 表现就是「CI 全绿、
-  // 线上还是旧的」。这里把信息打出来，别让它静默发生。
+  // A project bound to a Git integration can trigger a platform-side build on
+  // push that overwrites direct uploads. Report it loudly instead of letting
+  // "CI green, live site unchanged" happen silently.
   if (project.repoUrl) {
-    console.log(`  ⚠ project has a Git integration (${project.repoUrl} @ ${project.repoBranch ?? '?'})`);
+    console.log(`  WARN: project has a Git integration (${project.repoUrl} @ ${project.repoBranch ?? '?'})`);
     console.log('    pushes trigger a platform-side build that may overwrite direct uploads; consider unbinding Git in the console');
   }
   if (project.presetDomain) console.log(`  default domain: https://${project.presetDomain}`);
 
-  // 部署前核对目标环境。以前直接拿 EDGEONE_ENV 去 deploy，slug 大小写或名字写错
-  // 时平台会静默新建一个空环境，CI 全绿但线上域名一个字都没变 —— 排查过一轮
-  // 「部署成功但内容不更新」就是这么来的。这里列出真实环境、按 slug 不区分
-  // 大小写匹配，匹配不到直接失败并打印可用值。
   const envSlug = await resolveEnvSlug(makers, project.projectId, ENV_SLUG);
+  const previousId = await previousProdDeployment(makers, project.projectId);
+  if (previousId) console.log(`  previous production deployment: ${previousId}`);
 
-  console.log(`▶ uploading and deploying to ${envSlug}…`);
+  console.log(`> uploading and deploying to ${envSlug}...`);
   const deployed = await makers.deployments.deploy({
     projectId: project.projectId,
     artifact: { directory: PUBLISH_DIR },
@@ -268,15 +295,16 @@ async function main() {
       .getLog({ projectId: project.projectId, deploymentId: deployed.deploymentId })
       .catch(() => null);
     die(
-      `部署未成功：${deployed.status}（exit ${deployed.code ?? '?'}）` +
-        (log?.logUrl ? `\n  构建日志：${log.logUrl}` : ''),
+      `deployment did not succeed: ${deployed.status} (exit ${deployed.code ?? '?'})` +
+        (log?.logUrl ? `\n  build log: ${log.logUrl}` : '') +
+        (previousId ? `\n  previous production deployment ${previousId} remains live` : ''),
     );
   }
-  console.log(`✔ deployed ${deployed.deploymentId}`);
+  console.log(`deployed ${deployed.deploymentId}`);
   if (deployed.previewUrl) {
-    // 预览地址不带鉴权，进了公开 CI 日志就等于给了任何人一个可访问的
-    // 预发布副本。默认不打印；注册 add-mask 兜底（GitHub 会把日志里出现过的
-    // 这个串整段打码），本地调试要明文设 EDGEONE_SHOW_PREVIEW=1。
+    // Preview URLs are unauthenticated: printing one in a public CI log gives
+    // anyone a copy of the pre-release site. Mask it via add-mask; local
+    // debugging can opt in with EDGEONE_SHOW_PREVIEW=1.
     process.stdout.write(`::add-mask::${deployed.previewUrl}\n`);
     if (process.env.EDGEONE_SHOW_PREVIEW === '1') {
       console.log(`  preview: ${deployed.previewUrl}`);
@@ -285,6 +313,29 @@ async function main() {
     }
   }
   console.log(`  project page: https://${REGION === 'china' ? 'console.cloud.tencent.com' : 'console.intl.cloud.tencent.com'}/edgeone/pages/project/${project.projectId}`);
+
+  if (HEALTH_URL) {
+    console.log(`> verifying live deployment at ${HEALTH_URL}...`);
+    const health = await checkLiveSite(HEALTH_URL, { attempts: 6, delayMs: 5000 });
+    if (!health.ok) {
+      console.error(`health check failed after ${health.attempts} attempts: ${(health.errors || []).join('; ')}`);
+      if (previousId && previousId !== deployed.deploymentId) {
+        console.error(`reverting production to ${previousId}...`);
+        try {
+          const result = await makers.deployments.revert({
+            projectId: project.projectId,
+            deploymentId: previousId,
+          });
+          console.error(`revert completed (${result?.deploymentId ?? 'ok'}) - production is back on the previous deployment`);
+        } catch (e) {
+          console.error(`FAILED: automatic revert failed: ${e?.message || e}`);
+        }
+      } else {
+        console.error('no previous production deployment recorded - manual intervention required');
+      }
+      process.exit(1);
+    }
+  }
 }
 
 function countFiles(dir) {

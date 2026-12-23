@@ -1,8 +1,11 @@
-// CI 校验：migrations/ 文件、provision.ts 注册清单、自举 marker 三者一致。
+// CI check: migrations/ files, the provision.ts registry and the bootstrap
+// marker must stay consistent.
 //
-// 仓库已有多次「漏注册、漏 bump」事故：新增 SQL 没进 MIGRATIONS → 自举建不出表；
-// 非 SQL 数据补丁改了但 PATCH_VERSION 没变 → 存量库永远不重放。这里把这类错误
-// 变成 CI 红灯，而不是运行时才发现。
+// This repo has had repeated "forgot to register / forgot to bump" incidents:
+// a new SQL file missing from MIGRATIONS means bootstrap creates no table; a
+// changed non-SQL data patch with an unchanged PATCH_VERSION means existing
+// databases never replay it. This turns those into a red CI run instead of a
+// runtime surprise.
 import { readdirSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -24,23 +27,24 @@ const patchVersion = /const PATCH_VERSION = '([^']+)'/.exec(provision)?.[1];
 
 let failed = 0;
 const check = (name, ok, detail = '') => {
-  console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? ' — ' + detail : ''}`);
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? ' - ' + detail : ''}`);
   if (!ok) failed += 1;
 };
-check('所有迁移文件都已注册', missing.length === 0, missing.join(', '));
-check('注册清单没有不存在的文件', stale.length === 0, stale.join(', '));
-check('注册清单没有重复项', dup.length === 0, dup.join(', '));
-check('注册顺序与文件名一致', registered.join(',') === files.join(','), `${registered.length}/${files.length}`);
-check('自举 marker 有版本号', !!marker && Number(marker) >= 25, String(marker));
-check('数据补丁有版本号', patchVersion !== undefined, String(patchVersion));
+check('every migration file is registered', missing.length === 0, missing.join(', '));
+check('registry contains no missing files', stale.length === 0, stale.join(', '));
+check('registry has no duplicates', dup.length === 0, dup.join(', '));
+check('registration order matches filenames', registered.join(',') === files.join(','), `${registered.length}/${files.length}`);
+check('bootstrap marker has a version', !!marker && Number(marker) >= 25, String(marker));
+check('data patch has a version', patchVersion !== undefined, String(patchVersion));
 
 // ---------------------------------------------------------------------------
-// 与基线对比：改了迁移/自举逻辑却没 bump marker，上面的检查看不出来
-// （它只能证明「版本号 >= 25」，不能证明「这次变更 bump 了」）。
+// Compare against a baseline: the checks above only prove "version >= 25",
+// not "this change bumped the marker".
 //
-// CI 用 `--base <ref>` 传入基线（PR 传 base 分支，push 传上一个提交）。判定：
-// 只要 migrations/*.sql 的内容或注册清单与基线不同，marker 就必须也不同。
-// 反过来不管 —— 只 bump 不改是允许的（重放数据补丁）。
+// CI passes `--base <ref>` (base branch for PRs, previous commit for pushes).
+// Rule: if migrations/*.sql content or the registry differs from the baseline,
+// the marker must differ too. The reverse is allowed - bumping without SQL
+// changes is fine (replaying a data patch).
 // ---------------------------------------------------------------------------
 function gitShow(ref, file) {
   try {
@@ -55,13 +59,13 @@ const baseRef = baseArg >= 0 ? process.argv[baseArg + 1] : null;
 if (baseRef) {
   const baseProvision = gitShow(baseRef, 'src/db/provision.ts');
   if (baseProvision === null) {
-    console.log(`skip 基线对比（${baseRef} 不可用，例如浅克隆）`);
+    console.log(`skip baseline comparison (${baseRef} unavailable, e.g. shallow clone)`);
   } else {
     const baseRegistered = [...baseProvision.matchAll(/\['(\d{4}_[^']+\.sql)',\s*m\d+\]/g)].map((m) => m[1]);
     const baseMarker = /BOOTSTRAP_FLAG = 'bootstrap:done:v(\d+)'/.exec(baseProvision)?.[1];
     const basePatch = /const PATCH_VERSION = '([^']+)'/.exec(baseProvision)?.[1];
 
-    // 迁移文件内容哈希（新增/修改/删除都算变更）
+    // Content hashes of migration files (add/modify/delete all count).
     const hashOf = (names) =>
       createHash('sha256')
         .update(names.map((n) => n + ':' + createHash('sha256').update(readFileSync(path.join(ROOT, 'migrations', n))).digest('hex')).join('|'))
@@ -96,16 +100,16 @@ if (baseRef) {
 
     if (sqlChanged || registryChanged || patchChanged) {
       check(
-        '迁移/补丁有变更时自举 marker 已 bump',
+        'bootstrap marker bumped when migrations/patch changed',
         markerChanged,
-        `base v${baseMarker} → 当前 v${marker}（改动：${[
+        `base v${baseMarker} -> current v${marker} (changed: ${[
           sqlChanged ? 'SQL' : '',
-          registryChanged ? '注册清单' : '',
+          registryChanged ? 'registry' : '',
           patchChanged ? 'PATCH_VERSION' : '',
-        ].filter(Boolean).join('/')}）`,
+        ].filter(Boolean).join('/')})`,
       );
     } else {
-      console.log('ok   迁移与补丁无变更，无需 bump marker');
+      console.log('ok   no migration or patch changes, no marker bump required');
     }
   }
 }

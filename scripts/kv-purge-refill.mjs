@@ -136,8 +136,8 @@ function assertRoleBindingsMatch() {
       .filter(Boolean);
     if (actual.join(',') !== names.join(',')) {
       console.warn(
-        `  ⚠ kvRouter.ts 里角色 "${role}" 的绑定顺序是 [${actual}]，` +
-          `本脚本写死的是 [${names}] —— 清理可能落错 namespace，已跳过清理。`,
+        `  WARN: role "${role}" binds [${actual}] in kvRouter.ts but this script hardcodes [${names}]` +
+          ` - purge could hit the wrong namespace, skipping cleanup.`,
       );
       return false;
     }
@@ -205,13 +205,13 @@ function listKeys(nsId, prefix) {
       // 失败输出尾部常是空行/日志路径提示，直接 slice(-3) 会取到空串，
       // 真实错误（权限不足 / 限流）反而被吞。过滤空行后取最后两行。
       const lines = r.out.trim().split('\n').filter((l) => l.trim());
-      return { keys, error: lines.slice(-2).join(' | ') || `wrangler 退出码 ${r.code}` };
+      return { keys, error: lines.slice(-2).join(' | ') || `wrangler exit code ${r.code}` };
     }
     let parsed;
     try {
       parsed = JSON.parse(r.out.slice(r.out.indexOf('[')));
     } catch {
-      return { keys, error: '无法解析 kv key list 的 JSON 输出' };
+      return { keys, error: 'cannot parse kv key list JSON output' };
     }
     // wrangler 4 的 kv key list 输出是数组且**不返回 cursor**。满页时继续
     // 请求只能重复第一页 —— 旧实现把 cursor 置 null 再拉，清着同一批键，
@@ -223,7 +223,7 @@ function listKeys(nsId, prefix) {
         if (!cursor) break;
         continue;
       }
-      return { keys, error: 'kv key list 输出不是数组' };
+      return { keys, error: 'kv key list output is not an array' };
     }
     if (parsed.length === 0) break;
     for (const k of parsed) if (k?.name) keys.push(k.name);
@@ -241,7 +241,7 @@ function listKeys(nsId, prefix) {
  * 传 `--force` 跳过交互确认（CI 环境必须）。
  */
 function bulkDelete(nsId, keys) {
-  if (keys.length === 0) return { code: 0, out: '（无键可删）' };
+  if (keys.length === 0) return { code: 0, out: '(no keys to delete)' };
   const dir = mkdtempSync(path.join(tmpdir(), 'kv-purge-'));
   const file = path.join(dir, 'keys.json');
   // bulk delete 的输入格式是 JSON 字符串数组
@@ -254,23 +254,23 @@ function bulkDelete(nsId, keys) {
 // 4. 主流程
 // ---------------------------------------------------------------------------
 
-console.log('▶ KV 清空 + 重填（构建期）');
+console.log('> KV purge + refill (build time)');
 
 const registry = parseRegistry();
 if (!registry) {
-  console.warn('  ⚠ 无法从 src/lib/cacheRegistry.ts 解析缓存清单，跳过清理（不猜、不乱清）。');
+  console.warn('  WARN: cannot parse the cache registry from src/lib/cacheRegistry.ts, skipping purge (never guess or purge blindly).');
   process.exit(0);
 }
-console.log(`  缓存清单：${registry.length} 类（可清理 ${registry.filter((e) => e.purge).length} 类）`);
+console.log(`  cache registry: ${registry.length} entries (${registry.filter((e) => e.purge).length} purgeable)`);
 
 if (!assertRoleBindingsMatch()) {
-  console.warn('  ⚠ 角色映射校验失败，跳过清理（宁可漏清，不可乱清）。');
+  console.warn('  WARN: role binding check failed, skipping purge (better to miss a purge than purge the wrong keyspace).');
   process.exit(0);
 }
 
 const kvIds = readKvIds();
 if (Object.keys(kvIds).length === 0) {
-  console.log('  wrangler.toml 里还没有真实 KV id（首次部署或未开通），跳过清理。');
+  console.log('  wrangler.toml has no real KV ids yet (first deploy or not provisioned), skipping purge.');
   process.exit(0);
 }
 
@@ -297,7 +297,7 @@ for (const entry of registry) {
 }
 
 console.log(
-  `  待清理 namespace：${byNamespace.size} 个（跳过 ${skipped} 类不可清理的，含自举标记）`,
+  `  namespaces to purge: ${byNamespace.size} (skipped ${skipped} non-purgeable entries, including the bootstrap marker)`,
 );
 
 let totalDeleted = 0;
@@ -308,7 +308,7 @@ for (const [nsId, info] of byNamespace) {
   const prefixes = [...info.prefixes];
 
   if (DRY) {
-    console.log(`  [dry] namespace ${short}（${info.role}）将清理前缀：${prefixes.map((p) => `"${p}"`).join(', ') || '（全部）'}`);
+    console.log(`  [dry] namespace ${short} (${info.role}) would purge prefixes: ${prefixes.map((p) => `"${p}"`).join(', ') || '(all)'}`);
     continue;
   }
 
@@ -327,35 +327,35 @@ for (const [nsId, info] of byNamespace) {
   }
 
   if (listError && names.size === 0) {
-    console.warn(`  ⚠ namespace ${short}（${info.role}）列举失败：${listError}`);
+    console.warn(`  WARN: namespace ${short} (${info.role}) listing failed: ${listError}`);
     failures++;
     continue;
   }
 
   if (names.size === 0) {
-    console.log(`  namespace ${short}（${info.role}）本就是空的，无需清理。`);
+    console.log(`  namespace ${short} (${info.role}) is already empty, nothing to purge.`);
     continue;
   }
 
   const r = bulkDelete(nsId, [...names]);
   if (r.code === 0) {
     totalDeleted += names.size;
-    console.log(`  namespace ${short}（${info.role}）已清空 ${names.size} 个键。`);
+    console.log(`  namespace ${short} (${info.role}) purged ${names.size} keys.`);
   } else {
     failures++;
     console.warn(
-      `  ⚠ namespace ${short}（${info.role}）删除 ${names.size} 个键失败：\n` +
+      `  WARN: namespace ${short} (${info.role}) failed to delete ${names.size} keys:\n` +
         `     ${r.out.trim().split('\n').slice(-3).join('\n     ')}`,
     );
   }
 }
 
 if (DRY) {
-  console.log('\n[dry] 未实际执行。去掉 --dry 才会真的清理。');
+  console.log('\n[dry] nothing executed. Run without --dry to actually purge.');
   process.exit(0);
 }
 
-console.log(`\n✔ 清理完成：删除 ${totalDeleted} 个键，失败 ${failures} 个 namespace。`);
+console.log(`\npurge finished: deleted ${totalDeleted} keys, ${failures} namespace(s) failed.`);
 
 // ---------------------------------------------------------------------------
 // 5. 「重新填回去」
@@ -372,15 +372,15 @@ console.log(`\n✔ 清理完成：删除 ${totalDeleted} 个键，失败 ${failu
 // ---------------------------------------------------------------------------
 
 if (PURGE_ONLY) {
-  console.log('  （--purge-only：不触发回填）');
+  console.log('  (--purge-only: refill not triggered)');
 } else {
   console.log(
-    '  回填交由 Worker 完成：部署后第一次请求会重建站点设置缓存，\n' +
-      '  其余按需填充；每小时 cron 会再刷新一轮（见 src/index.ts scheduled）。',
+    '  Refill is handled by the Worker: the first request after deploy rebuilds the site settings cache,\n' +
+      '  the rest fills on demand; the hourly cron refreshes another round (see src/index.ts scheduled).',
   );
 }
 
 if (failures > 0 && STRICT) {
-  console.error(`\n✘ --strict：有 ${failures} 个 namespace 清理失败。`);
+  console.error(`\nFAILED: --strict: ${failures} namespace(s) failed to purge.`);
   process.exit(1);
 }

@@ -1,6 +1,7 @@
 name: Build & Deploy
 
-# One pipeline runs end to end: frontend bundle → cloud function artifact → build → deploy.
+# One pipeline runs end to end: frontend bundle -> cloud function artifact ->
+# build + artifact verification -> deploy -> post-deploy probe -> aftermath.
 # Pure functional tests live in checks.yml - no build, no release there; the two run in parallel.
 #
 # The artifact sync comes first so that no second pipeline ever appends commits to main:
@@ -11,6 +12,18 @@ name: Build & Deploy
 #   artifact flip-flopped between cloudflare / vanilla variants because it disagreed with the
 #   variant Build Check used. Now the same run generates the artifact, commits it when changed,
 #   and the downstream jobs check out the new SHA.
+#
+# Defense in depth on top of the Checks gate:
+#   - The build job re-runs zero-dependency security gates itself (typecheck, static
+#     audit, secret scan, production dependency audit) so a deploy never relies on a
+#     single external workflow having run.
+#   - The EdgeOne publish directory is verified (config, index refs, bundle syntax,
+#     secret patterns, size budgets) and checked against a SHA-256 manifest in the
+#     deploy job, so a modified or broken artifact cannot be uploaded.
+#   - Both deploy scripts run a read-only post-deploy health probe and roll back to
+#     the previous version/deployment when it fails.
+#   - A failure on main opens (or updates) one deduplicated issue with the run link;
+#     the next successful run closes it.
 #
 # Required secrets / variables are documented in DEPLOY.md section 10.
 
@@ -90,8 +103,8 @@ jobs:
   #
   # build-frontend's check job only compares "is the bundle for the current patch
   # fingerprint already in the Release?":
-  #   · yes → done in seconds (checkout + npm ci + one Release lookup)
-  #   · no  → real build + upload (when frontend-patches / dep-pins changed)
+  #   - yes -> done in seconds (checkout + npm ci + one Release lookup)
+  #   - no  -> real build + upload (when frontend-patches / dep-pins changed)
   # So "no frontend change -> no frontend build" holds automatically; no paths
   # filter needed.
   # ---------------------------------------------------------------------------
@@ -130,11 +143,10 @@ jobs:
     permissions:
       contents: write
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     outputs:
       sha: ${{ steps.commit.outputs.sha }}
     env:
-      GH_TOKEN: ${{ github.token }}
-      OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
       FRONTEND_VARIANT: cloudflare
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -154,15 +166,27 @@ jobs:
         run: npm ci
 
       - name: Fetch frontend bundle
+        env:
+          OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
         run: node scripts/fetch-frontend.mjs
 
       - name: Rebuild cloud function artifact
+        env:
+          OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
         run: node scripts/build-edgeone.mjs
 
       - name: Sync artifact
         id: commit
+        env:
+          # Only this step may see the write token.
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # Never leave the extraheader (and token) in .git/config for later steps.
+          cleanup_header() {
+            git config --local --unset-all http.https://github.com/.extraheader || true
+          }
+          trap cleanup_header EXIT
           if git diff --quiet -- 'cloud-functions/[[default]].js'; then
             echo "artifact unchanged"
             echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -193,10 +217,10 @@ jobs:
     permissions:
       contents: read
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     outputs:
       sha: ${{ steps.compare.outputs.sha }}
     env:
-      OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
       FRONTEND_VARIANT: cloudflare
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -213,9 +237,13 @@ jobs:
         run: npm ci
 
       - name: Fetch frontend bundle
+        env:
+          OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
         run: node scripts/fetch-frontend.mjs
 
       - name: Rebuild cloud function artifact
+        env:
+          OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
         run: node scripts/build-edgeone.mjs
 
       - name: Compare artifact
@@ -232,16 +260,16 @@ jobs:
   # 3. Build
   #
   # Checks out the SHA output by the artifact job (including the just-committed
-  # artifact), regenerates dist/ and the artifact, and assembles the
-  # self-contained EdgeOne deploy directory used by the EO deploy jobs.
+  # artifact), re-runs the zero-dependency security gates, regenerates dist/
+  # and the artifact, assembles the self-contained EdgeOne deploy directory,
+  # verifies it and uploads it with a SHA-256 manifest.
   # ---------------------------------------------------------------------------
   build:
     name: Build
     needs: [artifact, artifact-pr]
     if: always() && (needs.artifact.result == 'success' || needs.artifact-pr.result == 'success')
     runs-on: ubuntu-latest
-    env:
-      OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -264,16 +292,36 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: frontend
-          key: frontend-${{ hashFiles('scripts/fetch-frontend.mjs', 'frontend-patches/**') }}-${{ env.OPEN_VIP == '1' && 'b' || 'a' }}
+          key: frontend-${{ hashFiles('scripts/fetch-frontend.mjs', 'frontend-patches/**') }}-${{ (secrets.OPEN_VIP || vars.OPEN_VIP) == '1' && 'b' || 'a' }}
 
       - name: Install dependencies
         run: npm ci
 
+      # The build gates below run inside the pipeline itself, independent of the
+      # separate Checks workflow, so a broken commit cannot deploy even if the
+      # gate job were skipped or misconfigured.
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Static security audit
+        run: node scripts/ci/static-audit.mjs
+
+      - name: Secret scan (worktree)
+        run: node scripts/secret-scan.mjs --worktree
+
+      - name: Production dependency audit
+        run: npm audit --omit=dev --audit-level=high
+
       - name: Full build (frontend + Node cloud function)
+        env:
+          OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
         run: node scripts/build-edgeone.mjs
 
       - name: Assemble self-contained deploy directory
         run: node scripts/assemble-edgeone.mjs
+
+      - name: Verify publish artifact and write checksum manifest
+        run: node scripts/verify-build.mjs --manifest edgeone-publish.sha256
 
       - name: Save frontend bundle
         if: github.event_name != 'pull_request' && steps.fe-cache.outputs.cache-hit != 'true'
@@ -282,19 +330,20 @@ jobs:
           path: frontend
           key: ${{ steps.fe-cache.outputs.cache-primary-key }}
 
-      - name: Validate artifact and platform config
-        run: |
-          test -s edgeone-publish/index.html
-          test -s 'edgeone-publish/cloud-functions/[[default]].js'
-          test -s edgeone-publish/edgeone.json
-          node -e "const c=require('./edgeone-publish/edgeone.json'); if(!c.rewrites||!c.schedules||!c.cloudFunctions) throw new Error('edgeone.json is missing platform config'); console.log('platform config OK:', Object.keys(c).join(','))"
-
       - name: Upload deploy artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: edgeone-publish
           path: edgeone-publish/
           retention-days: 7
+
+      - name: Upload checksum manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: edgeone-publish-manifest
+          path: edgeone-publish.sha256
+          retention-days: 7
+          if-no-files-found: error
 
   # ---------------------------------------------------------------------------
   # 4. Deploy: Cloudflare
@@ -303,6 +352,7 @@ jobs:
     name: Deploy to Cloudflare
     runs-on: ubuntu-latest
     needs: [artifact, build, checks-gate]
+    timeout-minutes: 25
     if: >-
       always() &&
       (github.event_name == 'push' ||
@@ -311,17 +361,8 @@ jobs:
       needs.build.result == 'success' &&
       needs.checks-gate.result == 'success'
     env:
-      OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      DATABASE_URL: ${{ secrets.DATABASE_URL }}
-      DATABASE_URL_2: ${{ secrets.DATABASE_URL_2 }}
-      DATABASE_URL_3: ${{ secrets.DATABASE_URL_3 }}
-      DATABASE_URL_4: ${{ secrets.DATABASE_URL_4 }}
-      DATABASE_URL_5: ${{ secrets.DATABASE_URL_5 }}
-      DB_FAILOVER: ${{ vars.DB_FAILOVER }}
-      # Left empty on purpose: setup-kv.mjs then reads the KV_COUNT file in the repo.
-      KV_COUNT: ${{ vars.KV_COUNT }}
+      # Post-deploy probe; defaults to the production domain, override with a repo Variable.
+      DEPLOY_HEALTHCHECK_URL: ${{ vars.DEPLOY_HEALTHCHECK_URL || 'https://pan.legspcpd.top' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -339,7 +380,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: frontend
-          key: frontend-${{ hashFiles('scripts/fetch-frontend.mjs', 'frontend-patches/**') }}-${{ env.OPEN_VIP == '1' && 'b' || 'a' }}
+          key: frontend-${{ hashFiles('scripts/fetch-frontend.mjs', 'frontend-patches/**') }}-${{ (secrets.OPEN_VIP || vars.OPEN_VIP) == '1' && 'b' || 'a' }}
 
       - name: Install dependencies
         run: npm ci
@@ -353,14 +394,33 @@ jobs:
             echo "ok=false" >> "$GITHUB_OUTPUT"
             echo "::warning::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not configured - skipping deploy; production stays on the previous build"
             {
-              echo '## ⚠ Cloudflare not deployed'
+              echo '## Cloudflare not deployed'
               echo ''
               echo 'No credentials. This run only validated the build; the live Worker was NOT updated.'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 
-      - name: Deploy (auto reuse/create KV, R2)
+      # Credentials are scoped to the deploy step only: npm ci and checkout
+      # never see them. deploy.mjs snapshots the previous Worker version,
+      # deploys, verifies the live site and rolls back automatically when the
+      # probe fails.
+      - name: Deploy (auto reuse/create KV, R2, health check, rollback)
         if: steps.creds.outputs.ok == 'true'
+        env:
+          OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_2: ${{ secrets.DATABASE_URL_2 }}
+          DATABASE_URL_3: ${{ secrets.DATABASE_URL_3 }}
+          DATABASE_URL_4: ${{ secrets.DATABASE_URL_4 }}
+          DATABASE_URL_5: ${{ secrets.DATABASE_URL_5 }}
+          DB_FAILOVER: ${{ vars.DB_FAILOVER }}
+          # Left empty on purpose: setup-kv.mjs then reads the KV_COUNT file in the repo.
+          KV_COUNT: ${{ vars.KV_COUNT }}
         run: node scripts/deploy.mjs
 
   # ---------------------------------------------------------------------------
@@ -377,6 +437,7 @@ jobs:
     name: Deploy to EdgeOne
     runs-on: ubuntu-latest
     needs: [artifact, build, checks-gate]
+    timeout-minutes: 25
     if: >-
       always() &&
       (github.event_name == 'push' ||
@@ -385,18 +446,8 @@ jobs:
       needs.build.result == 'success' &&
       needs.checks-gate.result == 'success'
     env:
-      OPEN_VIP: ${{ secrets.OPEN_VIP || vars.OPEN_VIP }}
-      EO_ID: ${{ secrets.EO_ID }}
-      EO_KEY: ${{ secrets.EO_KEY }}
-      EO_GOL_ID: ${{ secrets.EO_GOL_ID }}
-      EO_GOL_KEY: ${{ secrets.EO_GOL_KEY }}
-      EO_ZONE_ID: ${{ vars.EO_ZONE_ID }}
-      EO_GOL_ZONE_ID: ${{ vars.EO_GOL_ZONE_ID }}
-      # Console-issued Token fallback: used when no AK/SK pair is set; the site follows EDGEONE_REGION.
-      EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
-      EDGEONE_PROJECT: ${{ vars.EDGEONE_PROJECT }}
-      EDGEONE_ENV: ${{ vars.EDGEONE_ENV }}
-      EDGEONE_REGION: ${{ vars.EDGEONE_REGION }}
+      # Optional post-deploy probe; set the EO_HEALTHCHECK_URL variable to enable.
+      EDGEONE_HEALTHCHECK_URL: ${{ vars.EO_HEALTHCHECK_URL }}
     steps:
       # Checkout is mandatory: npm ci reads package.json / package-lock.json and
       # deploy-edgeone.mjs needs @edgeone/makers-sdk. This job used to skip entirely
@@ -406,11 +457,22 @@ jobs:
           ref: ${{ needs.artifact.outputs.sha }}
           persist-credentials: false
 
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24.24.0'
+          cache: npm
+
       - name: Check deploy credentials
         id: creds
+        env:
+          EO_ID: ${{ secrets.EO_ID }}
+          EO_KEY: ${{ secrets.EO_KEY }}
+          EO_GOL_ID: ${{ secrets.EO_GOL_ID }}
+          EO_GOL_KEY: ${{ secrets.EO_GOL_KEY }}
+          EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
         run: |
           # ID column takes the SecretId, KEY column the SecretKey. The most
-          # common mistake is pasting the SecretId into the KEY field — the
+          # common mistake is pasting the SecretId into the KEY field - the
           # API only answers "auth failure", which is impossible to diagnose.
           # Catch it here instead.
           bad=0
@@ -438,6 +500,11 @@ jobs:
           if [ -n "$EO_GOL_ID" ] && [ -n "$EO_GOL_KEY" ]; then intl=true; fi
           echo "cn=$cn" >> "$GITHUB_OUTPUT"
           echo "intl=$intl" >> "$GITHUB_OUTPUT"
+          if [ -n "$EDGEONE_API_TOKEN" ]; then
+            echo "token=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "token=false" >> "$GITHUB_OUTPUT"
+          fi
           if [ "$cn" = "true" ]; then echo "::notice::EO_ID/EO_KEY -> EdgeOne China"; fi
           if [ "$intl" = "true" ]; then echo "::notice::EO_GOL_ID/EO_GOL_KEY -> EdgeOne International"; fi
           if [ "$cn" = "false" ] && [ "$intl" = "false" ]; then
@@ -446,7 +513,7 @@ jobs:
             else
               echo "::warning::EdgeOne credentials not configured (EO_ID/EO_KEY or EO_GOL_ID/EO_GOL_KEY) - skipping deploy; production stays on the previous artifact"
               {
-                echo '## ⚠ EdgeOne not deployed'
+                echo '## EdgeOne not deployed'
                 echo ''
                 echo 'No credentials. This run only validated the build; the live artifact was NOT updated.'
                 echo 'Set EO_ID + EO_KEY (China) or EO_GOL_ID + EO_GOL_KEY (International) and re-run.'
@@ -455,21 +522,40 @@ jobs:
           fi
 
       - name: Download build artifact
-        if: steps.creds.outputs.cn == 'true' || steps.creds.outputs.intl == 'true' || env.EDGEONE_API_TOKEN != ''
+        if: steps.creds.outputs.cn == 'true' || steps.creds.outputs.intl == 'true' || steps.creds.outputs.token == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: edgeone-publish
           path: edgeone-publish
 
+      - name: Download checksum manifest
+        if: steps.creds.outputs.cn == 'true' || steps.creds.outputs.intl == 'true' || steps.creds.outputs.token == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: edgeone-publish-manifest
+          path: .
+
+      # Verifies the downloaded artifact against the manifest produced by the
+      # build job: any missing, extra or modified file aborts before upload.
+      - name: Verify downloaded artifact
+        if: steps.creds.outputs.cn == 'true' || steps.creds.outputs.intl == 'true' || steps.creds.outputs.token == 'true'
+        run: node scripts/verify-build.mjs --dir edgeone-publish --verify-manifest edgeone-publish.sha256
+
       - name: Install dependencies
-        if: steps.creds.outputs.cn == 'true' || steps.creds.outputs.intl == 'true' || env.EDGEONE_API_TOKEN != ''
+        if: steps.creds.outputs.cn == 'true' || steps.creds.outputs.intl == 'true' || steps.creds.outputs.token == 'true'
         run: npm ci
 
       - name: Deploy to EdgeOne (China)
         id: deploy-cn
         if: steps.creds.outputs.cn == 'true'
         env:
+          EO_ID: ${{ secrets.EO_ID }}
+          EO_KEY: ${{ secrets.EO_KEY }}
+          EO_ZONE_ID: ${{ vars.EO_ZONE_ID }}
+          EDGEONE_PROJECT: ${{ vars.EDGEONE_PROJECT }}
+          EDGEONE_ENV: ${{ vars.EDGEONE_ENV }}
           EDGEONE_REGION: china
+          DEPLOY_HEALTHCHECK_URL: ${{ vars.EO_CN_HEALTHCHECK_URL || vars.EO_HEALTHCHECK_URL }}
         run: node scripts/deploy-edgeone.mjs
 
       - name: Deploy to EdgeOne (International)
@@ -489,19 +575,23 @@ jobs:
         if: steps.creds.outputs.intl == 'true' && steps.deploy-cn.outcome != 'success'
         continue-on-error: true
         env:
-          EDGEONE_REGION: global
           EO_ID: ${{ secrets.EO_GOL_ID }}
           EO_KEY: ${{ secrets.EO_GOL_KEY }}
           EO_ZONE_ID: ${{ vars.EO_GOL_ZONE_ID }}
+          EDGEONE_PROJECT: ${{ vars.EDGEONE_PROJECT }}
+          EDGEONE_ENV: ${{ vars.EDGEONE_ENV }}
+          EDGEONE_REGION: global
+          DEPLOY_HEALTHCHECK_URL: ${{ vars.EO_GOL_HEALTHCHECK_URL || vars.EO_HEALTHCHECK_URL }}
+          CN_OUTCOME: ${{ steps.deploy-cn.outcome }}
         run: |
           code=0
           node scripts/deploy-edgeone.mjs || code=$?
           if [ "$code" -eq 0 ]; then exit 0; fi
           echo "::warning::EdgeOne international deploy failed (exit $code) - usually the key lacks the EdgeOne Makers CAM authorization, or the workspace belongs to another account."
           {
-            echo '## ⚠ EdgeOne international site NOT deployed'
+            echo '## EdgeOne international site NOT deployed'
             echo ''
-            if [ "${{ steps.deploy-cn.outcome }}" = "skipped" ]; then
+            if [ "$CN_OUTCOME" = "skipped" ]; then
               echo 'The China site is not configured (EO_ID/EO_KEY missing), so the international deploy was the only attempt this run.'
             else
               echo 'The China deploy failed too; see the China step above for its error.'
@@ -521,12 +611,61 @@ jobs:
           (steps.deploy-intl.outcome == 'failure' || steps.deploy-intl.outcome == 'skipped') &&
           steps.deploy-cn.outcome == 'failure'
         env:
+          EO_ID: ${{ secrets.EO_ID }}
+          EO_KEY: ${{ secrets.EO_KEY }}
+          EO_ZONE_ID: ${{ vars.EO_ZONE_ID }}
+          EDGEONE_PROJECT: ${{ vars.EDGEONE_PROJECT }}
+          EDGEONE_ENV: ${{ vars.EDGEONE_ENV }}
           EDGEONE_REGION: china
+          DEPLOY_HEALTHCHECK_URL: ${{ vars.EO_CN_HEALTHCHECK_URL || vars.EO_HEALTHCHECK_URL }}
         run: node scripts/deploy-edgeone.mjs
 
       - name: Deploy to EdgeOne (API Token)
-        if: steps.creds.outputs.cn == 'false' && steps.creds.outputs.intl == 'false' && env.EDGEONE_API_TOKEN != ''
+        if: steps.creds.outputs.cn == 'false' && steps.creds.outputs.intl == 'false' && steps.creds.outputs.token == 'true'
+        env:
+          EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
+          EO_ZONE_ID: ${{ vars.EO_ZONE_ID }}
+          EDGEONE_PROJECT: ${{ vars.EDGEONE_PROJECT }}
+          EDGEONE_ENV: ${{ vars.EDGEONE_ENV }}
+          EDGEONE_REGION: ${{ vars.EDGEONE_REGION }}
+          DEPLOY_HEALTHCHECK_URL: ${{ vars.EO_HEALTHCHECK_URL }}
         run: node scripts/deploy-edgeone.mjs
+
+  # ---------------------------------------------------------------------------
+  # 6. Aftermath (main push / dispatch only)
+  #
+  # Durable failure record: when any build/deploy job fails on main, open one
+  # deduplicated issue (label ci-failure) with the failed job table and run
+  # link. The next successful run comments and closes it. Also writes the same
+  # table to the step summary.
+  # ---------------------------------------------------------------------------
+  aftermath:
+    name: Build aftermath
+    needs: [checks-gate, frontend, artifact, artifact-pr, build, deploy-cloudflare, deploy-edgeone]
+    if: always() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      NEEDS_JSON: ${{ toJSON(needs) }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      RUN_ID: ${{ github.run_id }}
+      HEAD_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24.24.0'
+
+      - name: Record or resolve failure issue
+        run: node scripts/ci/build-aftermath.mjs
 
   # Alibaba Cloud ESA is deprecated: the console GitHub integration is dead (0 webhooks
   # on the repo) and the domain NXDOMAINs - no longer built or deployed. The code stays in

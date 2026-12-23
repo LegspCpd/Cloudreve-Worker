@@ -45,6 +45,7 @@ jobs:
   check:
     name: Check existing assets
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       skip: ${{ steps.check.outputs.skip }}
     steps:
@@ -90,12 +91,15 @@ jobs:
     needs: check
     if: needs.check.outputs.skip != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         variant: [cloudflare, universal, vanilla]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
@@ -116,7 +120,7 @@ jobs:
           CLOUDREV_FE_RELEASE: '0'
         run: node scripts/fetch-frontend.mjs
 
-      - name: Pack bundle
+      - name: Pack bundle (layout, hygiene and archive checks)
         env:
           FRONTEND_VARIANT: ${{ matrix.variant }}
         run: |
@@ -124,6 +128,13 @@ jobs:
           ASSET=$(node scripts/fetch-frontend.mjs --asset-name)
           echo "Bundle: $ASSET"
           echo "ASSET=$ASSET" >> "$GITHUB_ENV"
+          # Reject build output that should never ship: dotenv files, private
+          # keys and certificates. Fails before anything is packed or uploaded.
+          BAD=$(find frontend \( -name '.env' -o -name '.env.*' -o -name '.dev.vars*' -o -name '*.pem' -o -name '*.key' -o -name '*.p12' -o -name '*.pfx' \) -print)
+          if [ -n "$BAD" ]; then
+            echo "Forbidden files in frontend bundle:"; echo "$BAD"; exit 1
+          fi
+          test -s frontend/index.html
           rm -rf _pack && mkdir -p _pack/_frontend-src
           # The directory name inside the tarball must match what
           # fetch-frontend.mjs expects: _frontend-src/<ASSET without .tar.gz>/index.html
@@ -146,6 +157,16 @@ jobs:
           # universal bundle actually installed cloudflare content.
           DIRS=$(printf '%s\n' "$LIST" | awk -F/ 'NF>=2 && $2!="" {print $2}' | sort -u | wc -l)
           [ "$DIRS" -eq 1 ] || { echo "Expected 1 top-level dir, found $DIRS: $ASSET"; exit 1; }
+          # No traversal or absolute entries in our own archive.
+          if grep -Eq '^/|(^|/)\.\.(/|$)' <<<"$LIST"; then
+            echo "Archive contains an unsafe path: $ASSET"; exit 1
+          fi
+          # The HTML shell must reference at least one hashed JS asset.
+          HTML=$(tar -xOf "$ASSET" "_frontend-src/${ASSET%.tar.gz}/index.html")
+          case "$HTML" in
+            *assets/*.js*) ;;
+            *) echo "index.html references no /assets/*.js bundle: $ASSET"; exit 1 ;;
+          esac
 
       # Each variant uploads its own workflow artifact; publish creates the
       # release only after all three succeed, so a failed pack never leaves a
@@ -162,6 +183,7 @@ jobs:
     name: Publish release
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write # create release / upload assets / prune old releases
     steps:
@@ -170,12 +192,45 @@ jobs:
           path: dist-assets
           merge-multiple: true
 
+      - name: Validate all three bundles before publishing
+        run: |
+          set -euo pipefail
+          COUNT=$(find dist-assets -maxdepth 1 -type f -name '*.tar.gz' | wc -l)
+          if [ "$COUNT" -ne 3 ]; then
+            echo "Expected exactly 3 bundles, found $COUNT"; ls -lh dist-assets; exit 1
+          fi
+          for v in cloudflare universal vanilla; do
+            ls dist-assets/"$v"-frontend-*.tar.gz >/dev/null 2>&1 || {
+              echo "Missing $v bundle"; ls -lh dist-assets; exit 1;
+            }
+          done
+          for a in dist-assets/*.tar.gz; do
+            test -s "$a" || { echo "Empty bundle: $a"; exit 1; }
+            LIST=$(tar -tzf "$a")
+            if grep -Eq '^/|(^|/)\.\.(/|$)' <<<"$LIST"; then
+              echo "Unsafe path in $a"; exit 1
+            fi
+            ROOTS=$(printf '%s\n' "$LIST" | awk -F/ 'NF>=2 && $2!="" {print $2}' | sort -u | wc -l)
+            [ "$ROOTS" -eq 1 ] || { echo "Multiple top-level dirs in $a"; exit 1; }
+            grep -q '/index.html$' <<<"$LIST" || { echo "No index.html in $a"; exit 1; }
+          done
+          ls -lh dist-assets
+
       - name: Create release and upload all three bundles
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           TAG="frontend-$(date -u +%Y%m%d)-${{ github.run_number }}"
+          published=0
+          cleanup_partial() {
+            trap - EXIT
+            if [ "$published" != "1" ]; then
+              echo "Release creation failed - removing partial release $TAG if present"
+              gh release delete "$TAG" --repo "${{ github.repository }}" --yes --cleanup-tag || true
+            fi
+          }
+          trap cleanup_partial EXIT
           ls -lh dist-assets
           echo "New release: $TAG"
           gh release create "$TAG" dist-assets/*.tar.gz \
@@ -183,6 +238,7 @@ jobs:
             --title "Frontend ${{ github.sha }}" \
             --notes "Prebuilt frontend bundles (cloudflare / universal / vanilla), commit ${{ github.sha }}, built by run #${{ github.run_number }}."
           echo "Published $TAG"
+          published=1
 
       # One release is ~540 MB (three bundles). Keep the 3 most recent; delete
       # the rest together with their tags. Only prune tags created by this
