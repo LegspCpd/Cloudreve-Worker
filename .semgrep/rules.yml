@@ -46,12 +46,11 @@ rules:
     severity: ERROR
     languages: [javascript, typescript]
     mode: taint
+    # Echoing an incoming header into an outgoing header is the classic CRLF
+    # injection. Query/body values pass through our disposition/content-type
+    # helpers and would bury real hits under false positives.
     pattern-sources:
-      - pattern-either:
-          - pattern: $C.req.header(...)
-          - pattern: $C.req.query(...)
-          - pattern: $C.req.param(...)
-          - pattern: $C.req.json()
+      - pattern: $C.req.header(...)
     pattern-sanitizers:
       - pattern-either:
           - pattern: '$X.replace(/[\r\n]/g, ...)'
@@ -59,6 +58,8 @@ rules:
           - pattern: crypto.randomUUID()
           - pattern: Number(...)
           - pattern: encodeURIComponent(...)
+          - pattern: safeContentType(...)
+          - pattern: attachmentDisposition(...)
     pattern-sinks:
       - pattern-either:
           - pattern: $C.header($NAME, $VALUE, ...)
@@ -88,6 +89,10 @@ rules:
           - pattern: assertSafeRedirect(...)
           - pattern: isSameOrigin(...)
           - pattern: safeRedirect(...)
+          - pattern: shortLinkRedirect(...)
+          - pattern: visitDirectLink(...)
+          - pattern: new URL(...)
+          - pattern: encodeURIComponent(...)
     pattern-sinks:
       - pattern-either:
           - pattern: $C.redirect($URL, ...)

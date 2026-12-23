@@ -99,12 +99,15 @@ check('Bandit and Trivy publish SARIF under least privilege', () => {
   }
   const trivy = checks.slice(checks.indexOf('  trivy:'), checks.indexOf('\n  # ---', checks.indexOf('  trivy:')));
   assert.ok(trivy.includes('scanners: vuln,secret,misconfig'));
+  assert.ok(trivy.includes('skip-setup-trivy: true'), 'Trivy binary must come from the signed APT repo');
   assert.ok(/aquasecurity\/trivy-action@[0-9a-f]{40}/.test(trivy), 'Trivy action must be pinned by SHA');
 });
 
 check('Semgrep excludes generated bundles and test fixtures', () => {
-  for (const ex of ["'frontend/**'", "'cloud-functions/**'", "'test/**'"]) {
-    assert.ok(checks.includes(ex), `Semgrep missing exclude ${ex}`);
+  const ignore = readFileSync(path.join(ROOT, '.semgrepignore'), 'utf8').replaceAll('\r\n', '\n');
+  const lines = new Set(ignore.split('\n').map((l) => l.trim()));
+  for (const ex of ['test/', 'scripts/', 'frontend/', 'cloud-functions/', 'dist/', 'node_modules/']) {
+    assert.ok(lines.has(ex), `.semgrepignore missing ${ex}`);
   }
 });
 
