@@ -48,6 +48,7 @@ import { RATE_LIMITS, clientIp, clientIpTrusted, hitRateLimit } from '../lib/rat
 import {
   CodeFileNotFound,
   CodeConflict,
+  CodeFileTypeNotAllowed,
   CodeInsufficientCapacity,
   CodeLockConflict,
   CodeNoPermissionErr,
@@ -1094,7 +1095,8 @@ davRoutes.on('PUT', '*', async (c) => {
     const code = (e as { code?: number }).code;
     if (code === CodeParentNotExist) return c.body(null, 409); // 父目录不存在
     if (code === CodeInsufficientCapacity) return c.body(null, 507); // 配额不足
-    if (code === CodePolicyNotAllowed) return c.body(null, 403);
+    // 策略禁止的扩展名 / 名称（40050）：客户端要看到「被策略拒了」，不是 500
+    if (code === CodePolicyNotAllowed || code === CodeFileTypeNotAllowed) return c.body(null, 403);
     // 只读分享（或组权限不足）：fs 抛 CodeNoPermissionErr。原来落到 500，
     // 客户端只看到「服务器错误」，分不清是没权限还是真故障。
     if (code === CodeNoPermissionErr) return c.body(null, 403);

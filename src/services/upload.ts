@@ -31,7 +31,6 @@ import {
   CodeCredentialInvalid,
   CodeFileNotFound,
   CodeFileTooLarge,
-  CodeFileTypeNotAllowed,
   CodeIllegalObjectName,
   CodeInvalidChunkIndex,
   CodeInvalidContentLength,
@@ -53,12 +52,12 @@ import {
 } from '../lib/encCrypto';
 import { AEAD_CHUNK_SIZE, aeadCipherLength, encryptAeadStream } from '../lib/encAead';
 import { extOf } from './savepath';
+import { assertPolicyNameAllowed } from '../lib/policyName';
 import { isRelayEnabled, type UploadedPart, type UploadSession } from '../storage/types';
 import { publish } from './events';
 import { ensureAuditTables } from '../db/auditTables';
 import { kvFor } from '../lib/kvRouter';
 import { bumpAuthEpoch } from '../lib/edgeCacheAuth';
-import { compileUserPattern, testUserPattern } from '../lib/safeRegex';
 
 const SESSION_PREFIX = 'upload_session:';
 /** 原版 uploadSentinelCheckMargin = 5 分钟 */
@@ -446,34 +445,15 @@ export class UploadService {
     return `${p}/`;
   }
 
-  /** 策略级限制：单文件大小上限、扩展名黑白名单、名称正则。 */
+  /** 策略级限制：单文件大小上限 + 文件名约束（扩展名、名称正则）。 */
   private assertPolicyConstraints(policy: StoragePolicyRow, name: string, size: number): void {
     const maxSize = Number(policy.max_size ?? 0);
     if (maxSize > 0 && size > maxSize) {
       throw new AppError(CodeFileTooLarge, `File size exceeds the policy limit of ${maxSize} bytes`);
     }
-
-    const settings = policy.settings ?? {};
-    const ext = extOf(name).replace(/^\./, '').toLowerCase();
-
-    if (settings.file_type && settings.file_type.length > 0) {
-      const listed = settings.file_type.map((e) => e.replace(/^\./, '').toLowerCase());
-      const inList = listed.includes(ext);
-      const isDenyList = settings.is_file_type_deny_list === true;
-      if (isDenyList ? inList : !inList) {
-        throw new AppError(CodeFileTypeNotAllowed, `File type "${ext}" is not allowed by this policy`);
-      }
-    }
-
-    if (settings.file_regexp) {
-      // 策略里的正则是管理员填的，但主体（文件名）是上传者可控的：编译和执行
-      // 都走上限版本，否则一条 `(a+)+$` 就能让每次上传烧穿 CPU 预算。
-      const re = compileUserPattern(settings.file_regexp);
-      const matches = re ? testUserPattern(re, name) : false;
-      if (settings.is_name_regexp_deny_list ? matches : !matches) {
-        throw new AppError(CodeFileTypeNotAllowed, 'File name is not allowed by this policy');
-      }
-    }
+    // 文件名约束与 fs.create / rename / COPY-MOVE 共用同一份实现（lib/policyName），
+    // 否则 WebDAV 与改名路径会绕开这里。
+    assertPolicyNameAllowed(policy, name);
   }
 
   // -------------------------------------------------------------------------

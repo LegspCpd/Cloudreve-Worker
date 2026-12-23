@@ -524,8 +524,11 @@ check('R1 (ab)+ 可用（组内无嵌套量词）', compileUserPattern('(ab)+') 
 check('R1 ^(.+)$ 可用', compileUserPattern('^(.+)$') !== null);
 check('R1 主体超长时截断而不是整段回溯',
   testUserPattern(compileUserPattern('^a+$'), 'a'.repeat(200_000)) === true);
-check('R1 上传策略走上限版本', read('src/services/upload.ts').includes('compileUserPattern(settings.file_regexp)')
-  && read('src/services/upload.ts').includes('testUserPattern(re, name)'));
+// 文件名策略已抽到 lib/policyName（WebDAV / 改名 / COPY-MOVE 复用同一份校验），
+// 所以这里跟着改到新位置：判定逻辑仍必须走上限版本。
+check('R1 上传策略走上限版本', read('src/lib/policyName.ts').includes('compileUserPattern(pattern)')
+  && read('src/lib/policyName.ts').includes('testUserPattern(re, name)')
+  && read('src/services/upload.ts').includes('assertPolicyNameAllowed(policy, name)'));
 
 // 动态正则：属性名/标签名改成静态表
 const noDynamicRegExp = (src) => !src.split('\n').some((l) => !/^\s*(\/\/|\*)/.test(l) && /new RegExp\(/.test(l));
