@@ -23,6 +23,7 @@ const ERROR_HINTS = [
 const NOISE = [
   /^##\[error\]Process completed with exit code \d+\.?$/,
   /^Process completed with exit code \d+\.?$/,
+  /^echo\s+["']/, // workflow script source echoed by bash -x / step listing, not a runtime error
 ];
 
 /** Strip the ISO timestamp GitHub prepends to every log line. */

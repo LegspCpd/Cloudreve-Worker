@@ -337,7 +337,12 @@ async function main() {
     } catch (e) {
       die(`invalid health-check header config: ${e?.message || e}`);
     }
-    const health = await checkLiveSite(HEALTH.url, { attempts: 6, delayMs: 5000, headers });
+    let health;
+    try {
+      health = await checkLiveSite(HEALTH.url, { attempts: 6, delayMs: 5000, headers });
+    } catch (e) {
+      health = { ok: false, attempts: 0, errors: [e?.message || String(e)] };
+    }
     if (!health.ok) {
       console.error(`health check failed after ${health.attempts} attempts: ${(health.errors || []).join('; ')}`);
       if (previousId && previousId !== deployed.deploymentId) {

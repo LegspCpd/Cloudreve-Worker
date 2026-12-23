@@ -292,7 +292,10 @@ await check('V4 verify-build rejects secret patterns and forbidden files in arti
 
 await check('H1 health probe accepts a healthy site and rejects a broken one', async () => {
   assert.equal(normalizeBaseUrl('https://pan.example.com/'), 'https://pan.example.com');
+  assert.equal(normalizeBaseUrl(' pan.example.com/ '), 'https://pan.example.com');
+  assert.equal(normalizeBaseUrl('"https://pan.example.com/"'), 'https://pan.example.com');
   assert.throws(() => normalizeBaseUrl('ftp://x'));
+  assert.throws(() => normalizeBaseUrl(''));
   const goodFetch = async (url) => {
     const p = new URL(url).pathname;
     if (p === '/') {

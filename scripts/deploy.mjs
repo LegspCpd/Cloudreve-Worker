@@ -394,7 +394,12 @@ if (SKIP_HEALTH || !process.env.DEPLOY_HEALTHCHECK_URL?.trim()) {
     console.error(`FAILED: invalid health-check header config: ${e?.message || e}`);
     process.exit(1);
   }
-  const health = await checkLiveSite(process.env.DEPLOY_HEALTHCHECK_URL, { attempts: 6, delayMs: 5000, headers });
+  let health;
+  try {
+    health = await checkLiveSite(process.env.DEPLOY_HEALTHCHECK_URL, { attempts: 6, delayMs: 5000, headers });
+  } catch (e) {
+    health = { ok: false, attempts: 0, errors: [e?.message || String(e)] };
+  }
   if (!health.ok) {
     console.error(`health check failed after ${health.attempts} attempts: ${(health.errors || []).join('; ')}`);
     if (previousVersion) {

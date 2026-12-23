@@ -18,8 +18,23 @@ const USER_AGENT = 'Cloudreve-HealthCheck/1.0 (read-only)';
 
 /** Strip trailing slashes from a base URL. */
 export function normalizeBaseUrl(input) {
-  const base = String(input ?? '').trim().replace(/\/+$/, '');
-  if (!/^https?:\/\/[^/\s]+/i.test(base)) {
+  // Accept what people actually paste into a Secret/Variable: surrounding
+  // whitespace or quotes, a bare host without scheme, or a trailing slash.
+  let base = String(input ?? '')
+    .replace(/^\uFEFF/, '')
+    .trim()
+    .replace(/^['"]+|['"]+$/g, '')
+    .trim();
+  if (!base) throw new Error('invalid health-check base URL: empty value');
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(base)) base = `https://${base}`;
+  base = base.replace(/\/+$/, '');
+  let parsed;
+  try {
+    parsed = new URL(base);
+  } catch {
+    throw new Error(`invalid health-check base URL: ${JSON.stringify(input)}`);
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
     throw new Error(`invalid health-check base URL: ${JSON.stringify(input)}`);
   }
   return base;
