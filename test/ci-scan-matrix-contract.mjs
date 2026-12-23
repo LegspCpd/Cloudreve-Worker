@@ -9,7 +9,7 @@ import { STRICT_RULES } from '../scripts/ci/lib/secret-rules.mjs';
 import { LINE_RULES } from '../scripts/ci/static-audit.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const checks = readFileSync(path.join(ROOT, '.github/workflows/checks.yml'), 'utf8');
+const checks = readFileSync(path.join(ROOT, '.github/workflows/checks.yml'), 'utf8').replaceAll('\r\n', '\n');
 
 let passed = 0;
 let failed = 0;
@@ -86,10 +86,12 @@ check('full dependency audit reports severity counts to the step summary', () =>
   assert.ok(checks.includes('$GITHUB_STEP_SUMMARY'));
 });
 
-check('every test/ file is executed by the CI glob', () => {
+check('every test file is executed by CI', () => {
   assert.ok(checks.includes('for f in test/*.mjs; do'));
-  const files = readdirSync(path.join(ROOT, 'test')).filter((f) => f.endsWith('.mjs'));
-  assert.ok(files.length >= 149, `expected >=149 test files, got ${files.length}`);
+  assert.ok(checks.includes('- name: Script suites'));
+  const focused = readdirSync(path.join(ROOT, 'test')).filter((f) => f.endsWith('.mjs'));
+  const scripts = readdirSync(path.join(ROOT, 'scripts')).filter((f) => /^test-.+\.mjs$/.test(f));
+  assert.ok(focused.length + scripts.length >= 149, `expected >=149 test files, got ${focused.length + scripts.length}`);
 });
 
 check('script suites are still wired explicitly', () => {
