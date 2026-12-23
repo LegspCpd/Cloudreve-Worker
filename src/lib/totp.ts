@@ -175,14 +175,29 @@ export async function validateTotp(
   secret: string,
   unixSeconds: number = Math.floor(Date.now() / 1000),
 ): Promise<boolean> {
+  return (await verifyTotpStep(passcode, secret, unixSeconds)) !== null;
+}
+
+/**
+ * 同 `validateTotp`，但返回**命中的时间片**（counter = floor(unix/30)）而不是布尔值。
+ *
+ * 防重放要用它：只有知道命中的是哪一个 30 秒窗口，才能把「这个窗口已经用过」
+ * 记下来（见 `lib/totpReplay.ts`）。`validateTotp` 单独用时没有这层保护 ——
+ * 同一个验证码在 ±1 窗口的有效期（最长约 90 秒）内可以被反复使用。
+ */
+export async function verifyTotpStep(
+  passcode: string,
+  secret: string,
+  unixSeconds: number = Math.floor(Date.now() / 1000),
+): Promise<number | null> {
   const trimmed = passcode.trim();
   // hotp.ValidateCustom 的第一道门：长度必须正好等于位数
-  if (trimmed.length !== DIGITS) return false;
-  if (!secret) return false;
+  if (trimmed.length !== DIGITS) return null;
+  if (!secret) return null;
 
   const counter = Math.floor(unixSeconds / PERIOD_SECONDS);
   const secretBytes = base32Decode(secret);
-  if (!secretBytes) return false;
+  if (!secretBytes) return null;
 
   // totp.ValidateCustom 的试探顺序：[当前, 当前+1, 当前-1]
   const candidates = [counter];
@@ -192,9 +207,9 @@ export async function validateTotp(
 
   for (const c of candidates) {
     const expected = await hotpCode(secretBytes, c);
-    if (constantTimeEquals(expected, trimmed)) return true;
+    if (constantTimeEquals(expected, trimmed)) return c;
   }
-  return false;
+  return null;
 }
 
 /**

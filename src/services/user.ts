@@ -42,7 +42,8 @@ import { checkPassword, digestPassword, sha256Hex, timingSafeEqual } from '../li
 import { md5 } from '../lib/md5';
 import { hashUserState, RevokeTokenPrefix, UsedRefreshPrefix, type Claims } from '../lib/jwt';
 import { randomString } from '../lib/crypto';
-import { generateTotpSecret, validateTotp } from '../lib/totp';
+import { generateTotpSecret, verifyTotpStep } from '../lib/totp';
+import { consumeTotpStep } from '../lib/totpReplay';
 import { MailService } from './mail';
 import { kvFor } from '../lib/kvRouter';
 import { ensureAuditTables, isUndefinedTableError } from '../db/auditTables';
@@ -299,6 +300,25 @@ const RESET_TTL_SECONDS = 3600;
 export class UserService {
   constructor(private readonly ctx: AppContext) {}
 
+  /**
+   * 校验 TOTP 并**消费**命中的时间片：同一个验证码只能用一次。
+   *
+   * 不消费的话，`validateTotp` 接受的 ±1 窗口让一个码在最长约 90 秒内反复可用 ——
+   * 被截获的登录请求、或者已经用过的码，都能在这段时间里再来一次。判定与记录
+   * 在 `lib/totpReplay.ts` 里用一条 SQL 完成，并发重放只会成功一次。
+   *
+   * 失败一律回 `Code2FACodeErr`；「码正确但已用过」给一句能看懂的提示，
+   * 免得用户以为是打错了。
+   */
+  private async consumeTotp(userId: number, code: string, secret: string | null | undefined): Promise<void> {
+    if (!secret) throw new AppError(Code2FACodeErr, 'Incorrect 2FA code');
+    const step = await verifyTotpStep(code, secret);
+    if (step === null) throw new AppError(Code2FACodeErr, 'Incorrect 2FA code');
+    if (!(await consumeTotpStep(this.ctx.sql, userId, step))) {
+      throw new AppError(Code2FACodeErr, 'This 2FA code has already been used; wait for the next one');
+    }
+  }
+
   // -------------------------------------------------------------------------
   // 响应构造
   // -------------------------------------------------------------------------
@@ -506,9 +526,11 @@ export class UserService {
       logAudit(this.ctx, 'user_login_failed', uid, { reason: '2fa_disabled_midway' });
       throw new AppError(CodeNotFound, 'Session not found');
     }
-    if (!(await validateTotp(otp, user.two_factor_secret))) {
+    try {
+      await this.consumeTotp(uid, otp, user.two_factor_secret);
+    } catch (e) {
       logAudit(this.ctx, 'user_login_failed', uid, { reason: '2fa' });
-      throw new AppError(Code2FACodeErr, 'Incorrect 2FA code');
+      throw e;
     }
 
     await kvFor(this.ctx.env, 'session').delete(`user_2fa_${sessionId}`);
@@ -1213,9 +1235,8 @@ export class UserService {
     if (!this.ctx.settings.getBool('reauth_2fa', false)) return;
     const user = this.ctx.requireUser();
     if (!user.two_factor_secret) return;
-    if (!code || !(await validateTotp(code, user.two_factor_secret))) {
-      throw new AppError(Code2FACodeErr, '2FA code required for this operation');
-    }
+    if (!code) throw new AppError(Code2FACodeErr, '2FA code required for this operation');
+    await this.consumeTotp(user.id, code, user.two_factor_secret);
   }
 
   async updateSettings(patch: {
@@ -1253,16 +1274,13 @@ export class UserService {
         if (!pending) {
           throw new AppError(CodeInternalSetting, 'You have not initiated 2FA session');
         }
-        if (!(await validateTotp(code, pending))) {
-          throw new AppError(Code2FACodeErr, 'Incorrect 2FA code');
-        }
+        await this.consumeTotp(user.id, code, pending);
         await this.ctx.users.setTwoFactorSecret(user.id, pending);
         await kvFor(this.ctx.env, 'session').delete(`2fa_init_${user.id}`);
         logAudit(this.ctx, 'enable_2fa', user.id);
       } else {
-        if (!user.two_factor_secret || !(await validateTotp(code, user.two_factor_secret))) {
-          throw new AppError(Code2FACodeErr, 'Incorrect 2FA code');
-        }
+        if (!user.two_factor_secret) throw new AppError(Code2FACodeErr, 'Incorrect 2FA code');
+        await this.consumeTotp(user.id, code, user.two_factor_secret);
         await this.ctx.users.setTwoFactorSecret(user.id, null);
         logAudit(this.ctx, 'disable_2fa', user.id);
       }

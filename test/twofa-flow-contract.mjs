@@ -35,7 +35,13 @@ check('  → 清掉一次性会话', /delete\(`user_2fa_/.test(fn));
 check('  → 抛错而不是 return token', /throw new AppError/.test(fn));
 
 // 3) 正常路径：必须无条件校验 OTP
-check('无条件校验 validateTotp', /if\s*\(\s*!\(await validateTotp\(otp, user\.two_factor_secret\)\)\s*\)/.test(fn));
+// 校验仍然是无条件的，只是换成了会**消费时间片**的 consumeTotp
+// （同一个码不能用两次，见 test/totp-replay-contract.mjs）。
+check(
+  '无条件校验并消费 TOTP',
+  /await this\.consumeTotp\(uid, otp, user\.two_factor_secret\)/.test(fn),
+  '登录 2FA 必须真的校验验证码',
+);
 
 // 4) 校验通过后才删会话并签发（顺序不能反）
 {
