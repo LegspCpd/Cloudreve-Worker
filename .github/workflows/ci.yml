@@ -64,11 +64,16 @@ jobs:
     timeout-minutes: 30
     permissions:
       actions: read
+      contents: read
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
       HEAD_SHA: ${{ github.sha }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
       - name: Require a successful Checks run for this commit
         run: |
           set -euo pipefail
@@ -91,6 +96,9 @@ jobs:
                 exit 0
               fi
               echo "::error::Checks concluded '${conclusion}' for ${HEAD_SHA}; refusing to deploy"
+              # Print why Checks failed (failed jobs, failed steps, error lines)
+              # so the gate log and the failure issue carry the real cause.
+              node scripts/ci/checks-report.mjs "$run_id" || true
               exit 1
             fi
             sleep 15
@@ -648,6 +656,7 @@ jobs:
     permissions:
       contents: read
       issues: write
+      actions: read # read failed job logs for the failure digest
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}

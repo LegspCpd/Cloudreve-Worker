@@ -246,4 +246,11 @@ for (const f of files) {
 // ---------------------------------------------------------------------------
 console.log('');
 console.log(`privacy check: ${failCount} failure(s), ${warnCount} warning(s)`);
-if (failCount > 0 || (WARN_AS_FAIL && warnCount > 0)) process.exit(1);
+if (failCount > 0 || (WARN_AS_FAIL && warnCount > 0)) {
+  console.log('');
+  console.log('FAILED - see the FAIL lines above; each one names the file and the rule it broke:');
+  console.log('  · environment file / key  -> remove it from the repo and rotate the credential');
+  console.log('  · secret printed in CI    -> read it from env in the step instead of echo/printf');
+  console.log('  · tracker host            -> remove the outbound beacon; a file host must not phone home');
+  process.exit(1);
+}

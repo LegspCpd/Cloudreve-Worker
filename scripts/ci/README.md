@@ -14,7 +14,9 @@ error messages must stay English.
 | `../verify-live.mjs` / `../lib/health-check.mjs` | deploy scripts, manual runs | read-only post-deploy probe for the SPA shell, `/api/v4/site/ping` and `/manifest.json` |
 | `../fetch-frontend.mjs` | frontend/artifact/build jobs | release/source frontend acquisition with archive path-traversal and link-entry rejection |
 | `../build-edgeone.mjs`, `../assemble-edgeone.mjs` | build/artifact jobs | function bundle build and self-contained `edgeone-publish/` assembly |
-| `build-aftermath.mjs` | `ci.yml` job `aftermath` | opens/updates one deduplicated `ci-failure` issue on main failures and closes it after recovery |
+| `build-aftermath.mjs` | `ci.yml` job `aftermath` | opens/updates one deduplicated `ci-failure` issue on main failures, attaches the failure digest and closes it after recovery |
+| `failure-digest.mjs` | `build-aftermath.mjs`, `checks-report.mjs` | pure helpers that strip log timestamps, extract the error lines a failed step printed and render a "Why it failed" markdown section |
+| `checks-report.mjs` | `ci.yml` job `checks-gate` | on a failed Checks run, downloads the failed job logs and prints the failed jobs, failed steps and error lines before the gate exits |
 | `../test/build-pipeline-contract.mjs` | `checks.yml` job `tests` | contract tests for workflow gates, credential scoping, rollback paths, artifact verifier and health probe |
 
 ## Code scanning matrix

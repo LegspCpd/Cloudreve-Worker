@@ -252,6 +252,12 @@ if (isMain) {
     console.log(`  wrote manifest: ${manifestOut}`);
   }
 
-  if (!result.ok || manifestErrors.length > 0) process.exit(1);
+  if (!result.ok || manifestErrors.length > 0) {
+    const total = result.errors.length + manifestErrors.length;
+    console.error(`verify-build: FAILED - ${total} problem(s) listed above.`);
+    console.error('  Why this blocks deploy: the publish directory must be self-contained and match its checksum manifest.');
+    console.error('  Fix the build step or the source it packages, then re-run; never edit edgeone-publish.sha256 by hand.');
+    process.exit(1);
+  }
   console.log('verify-build: OK');
 }

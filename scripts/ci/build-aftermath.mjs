@@ -14,6 +14,7 @@
 // The open failure issue is deduplicated by title and label `ci-failure`, so
 // repeated failures append a comment instead of creating a new issue.
 import { appendFileSync } from 'node:fs';
+import { extractFailureLines, renderFailureDigest } from './failure-digest.mjs';
 
 const TOKEN = process.env.GH_TOKEN || '';
 const REPO = process.env.REPO || '';
@@ -23,6 +24,23 @@ const HEAD_SHA = process.env.HEAD_SHA || '';
 const SUMMARY = process.env.GITHUB_STEP_SUMMARY || '';
 const TITLE = '[CI] Build & Deploy failed on main';
 const LABEL = 'ci-failure';
+
+/** Needs key -> job `name:` (prefix match; reusable workflow jobs get a suffix). */
+const JOB_NAME_BY_NEEDS_KEY = {
+  'checks-gate': 'Gate on Checks',
+  frontend: 'Ensure frontend bundle',
+  artifact: 'Sync EdgeOne artifact',
+  'artifact-pr': 'Check EdgeOne artifact',
+  build: 'Build',
+  'deploy-cloudflare': 'Deploy to Cloudflare',
+  'deploy-edgeone': 'Deploy to EdgeOne',
+};
+
+function matchJob(job, needsKey) {
+  const expected = JOB_NAME_BY_NEEDS_KEY[needsKey];
+  if (!expected) return false;
+  return job.name === expected || job.name.startsWith(`${expected} /`);
+}
 
 function fail(message) {
   console.error(message);
@@ -97,6 +115,56 @@ async function openFailureIssues() {
   return (Array.isArray(issues) ? issues : []).filter((i) => !i.pull_request);
 }
 
+/**
+ * Collect one digest entry per failed job in the current run: failed step
+ * names plus the error lines those steps printed. Never throws - a missing
+ * log only degrades the digest to a link to the run.
+ */
+async function collectFailedJobDigest() {
+  if (!RUN_ID) return [];
+  let jobs = [];
+  try {
+    const data = await api('GET', `/actions/runs/${RUN_ID}/jobs?per_page=100`);
+    jobs = Array.isArray(data?.jobs) ? data.jobs : [];
+  } catch (e) {
+    console.error(`WARN: could not list jobs for digest: ${e?.message || e}`);
+    return [];
+  }
+  const out = [];
+  for (const job of jobs) {
+    if (job.conclusion !== 'failure' && job.conclusion !== 'cancelled') continue;
+    const failedSteps = (job.steps || [])
+      .filter((s) => s.conclusion === 'failure' || s.conclusion === 'cancelled')
+      .map((s) => s.name)
+      .filter(Boolean);
+    let lines = [];
+    try {
+      const res = await fetch(`https://api.github.com/repos/${REPO}/actions/jobs/${job.id}/logs`, {
+        headers: {
+          Authorization: `Bearer ${TOKEN}`,
+          Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': '2022-11-28',
+        },
+        redirect: 'follow',
+      });
+      if (res.ok) lines = extractFailureLines(await res.text());
+    } catch (e) {
+      console.error(`WARN: could not download log for job ${job.name}: ${e?.message || e}`);
+    }
+    out.push({ name: job.name, result: job.conclusion, failedSteps, lines, link: job.html_url });
+  }
+  return out;
+}
+
+/** Why a job failed, in one line, for the summary table. */
+function jobResultReason(job, needsResult) {
+  if (job && job.failedSteps && job.failedSteps.length > 0) return `failed at: ${job.failedSteps.join(', ')}`;
+  if (job && job.lines && job.lines.length > 0) return job.lines[0].slice(0, 140);
+  if (needsResult === 'cancelled') return 'cancelled (upstream job failed or was skipped)';
+  if (needsResult === 'skipped') return 'skipped (condition not met)';
+  return 'no step detail available';
+}
+
 async function main() {
   const runLine = `- Run: ${RUN_URL} (\`${HEAD_SHA.slice(0, 12)}\`)`;
 
@@ -116,18 +184,26 @@ async function main() {
     return;
   }
 
-  const rows = failed.map((f) => `| ${f.job} | ${f.result} |`).join('\n');
+  const digest = await collectFailedJobDigest();
+  const rows = failed
+    .map((f) => {
+      const job = digest.find((j) => matchJob(j, f.job));
+      return `| ${f.job} | ${f.result} | ${jobResultReason(job, f.result)} |`;
+    })
+    .join('\n');
+  const digestSection = renderFailureDigest(digest, { runUrl: RUN_URL });
   const body = [
     `Build & Deploy failed on \`main\` for commit \`${HEAD_SHA}\`.`,
     '',
-    '| Job | Result |',
-    '| --- | --- |',
+    '| Job | Result | Reason |',
+    '| --- | --- | --- |',
     rows,
     '',
+    ...(digestSection ? ['## Why it failed', '', digestSection, ''] : []),
     `Run: ${RUN_URL}`,
     '',
-    'Diagnostics are attached to the failed run (logs and `edgeone-publish` artifact when the build stage was reached).',
-    'This issue is closed automatically by the next successful main-branch run.',
+    'The failure lines above are copied from the failed job logs by `scripts/ci/build-aftermath.mjs`.',
+    'Fix the reported cause and push to `main`; this issue is closed automatically by the next successful run.',
   ].join('\n');
 
   const open = await openFailureIssues();

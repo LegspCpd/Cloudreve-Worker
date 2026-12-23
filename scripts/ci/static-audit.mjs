@@ -190,5 +190,13 @@ if (isMain) {
     // Always emit valid SARIF: upload-sarif needs a non-empty file even on a clean run.
     writeFileSync(sarifPath, JSON.stringify(sarif(blocking), null, 2));
   }
+  if (blocking.length > 0) {
+    console.error(`static-audit: FAILED - ${blocking.length} blocking finding(s):`);
+    for (const f of blocking.slice(0, 50)) {
+      console.error(`  - ${f.file}:${f.line} [${f.rule}]: ${f.text}`);
+    }
+    if (blocking.length > 50) console.error(`  ... and ${blocking.length - 50} more`);
+    console.error('  Fix the source at the reported file and line; do not suppress or rename around the rule.');
+  }
   process.exit(blocking.length > 0 ? 1 : 0);
 }

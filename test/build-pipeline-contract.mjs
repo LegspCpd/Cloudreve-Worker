@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkLiveSite, normalizeBaseUrl } from '../scripts/lib/health-check.mjs';
+import { extractFailureLines, renderFailureDigest, stripLogTimestamp } from '../scripts/ci/failure-digest.mjs';
 import {
   buildManifest,
   extractLocalRefs,
@@ -116,11 +117,41 @@ await check('B7 aftermath job records failures and closes recovered issues', () 
   const block = jobBlock(ci, 'aftermath');
   assert.match(block, /if: always\(\) && \(github\.event_name == 'push'/);
   assert.match(block, /issues: write/);
+  assert.match(block, /actions: read/, 'aftermath needs actions:read to download failed job logs');
   assert.ok(block.includes('toJSON(needs)'));
   assert.ok(block.includes('node scripts/ci/build-aftermath.mjs'));
   const script = read('scripts/ci/build-aftermath.mjs');
   assert.ok(script.includes('ci-failure'));
   assert.ok(script.includes("state: 'closed'"));
+  assert.ok(script.includes('collectFailedJobDigest'), 'aftermath does not collect failed job logs');
+  assert.ok(script.includes('renderFailureDigest'), 'aftermath does not render the failure digest');
+  assert.ok(script.includes('/logs'), 'aftermath does not fetch job logs');
+  const gate = jobBlock(ci, 'checks-gate');
+  assert.ok(gate.includes('node scripts/ci/checks-report.mjs "$run_id"'), 'gate does not report why Checks failed');
+});
+
+await check('B11 failure digest explains why a job failed', () => {
+  assert.equal(stripLogTimestamp('2026-12-23T06:42:59.1871084Z FAIL x'), 'FAIL x');
+  const log = [
+    '2026-12-23T06:42:59.0000000Z ##[group]Run npm test',
+    '2026-12-23T06:42:59.1000000Z FAIL B3 deploy jobs scope secrets - did not match /X/',
+    '2026-12-23T06:42:59.2000000Z FAIL B3 deploy jobs scope secrets - did not match /X/',
+    '2026-12-23T06:42:59.3000000Z ##[error]Process completed with exit code 1.',
+    '2026-12-23T06:42:59.4000000Z [error]   missing package.json',
+    '2026-12-23T06:42:59.5000000Z some passing noise',
+  ].join('\n');
+  const lines = extractFailureLines(log);
+  assert.deepEqual(lines, [
+    'FAIL B3 deploy jobs scope secrets - did not match /X/',
+    '[error]   missing package.json',
+  ]);
+  const md = renderFailureDigest([
+    { name: 'Unit & contract tests', result: 'failure', failedSteps: ['Run tests'], lines, link: 'https://example.invalid/job' },
+  ]);
+  assert.ok(md.includes('#### Unit & contract tests'));
+  assert.ok(md.includes('Failed step(s): Run tests'));
+  assert.ok(md.includes('FAIL B3 deploy jobs scope secrets'));
+  assert.ok(renderFailureDigest([{ name: 'Build', lines: [] }]).includes('No error lines could be extracted'));
 });
 
 await check('B8 frontend publish validates bundles and cleans up partial releases', () => {
@@ -151,6 +182,8 @@ await check('B9 build/deploy scripts and workflows stay English-only', () => {
     'scripts/verify-live.mjs',
     'scripts/lib/health-check.mjs',
     'scripts/ci/build-aftermath.mjs',
+    'scripts/ci/failure-digest.mjs',
+    'scripts/ci/checks-report.mjs',
   ];
   for (const f of files) {
     const text = read(f);
