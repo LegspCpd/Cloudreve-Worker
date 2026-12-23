@@ -21,7 +21,8 @@ function check(name, fn) {
 
 const hits = (text, kind = 'strict') => scanText(text).filter((h) => h.kind === kind);
 const rep = (ch, n) => ch.repeat(n);
-const mixed = (n) => 'Ab9Cd8Ef7Gh6Ij5Kl4Mn3Op2Qr1St0';
+const CYCLE = 'Ab9Cd8Ef7Gh6Ij5Kl4Mn3Op2Qr1St0';
+const mixed = (n) => Array.from({ length: n }, (_, i) => CYCLE[i % CYCLE.length]).join('');
 
 console.log('secret rules:');
 
