@@ -33,24 +33,73 @@ check('all scanning jobs are wired into checks.yml', () => {
   const jobs = new Set(jobNames());
   for (const j of [
     'tests', 'structure', 'workflow-audit', 'semgrep', 'devskim',
-    'codeql', 'codeql-actions', 'osv-scan', 'scorecard',
+    'bandit', 'trivy', 'codeql', 'osv-scan', 'scorecard',
     'secret-scan', 'static-audit', 'privacy', 'dependency-review', 'deps-audit',
   ]) {
     assert.ok(jobs.has(j), `missing job ${j}`);
   }
+  assert.ok(!jobs.has('codeql-actions'), 'workflow CodeQL belongs in the language matrix');
 });
 
-check('Semgrep enables the expanded rule packs and disables telemetry', () => {
+check('CodeQL analyzes every shipped language with per-language configs', () => {
+  const start = checks.indexOf('  codeql:');
+  const end = checks.indexOf('\n  # ---', start);
+  const block = checks.slice(start, end);
+  for (const lang of ['javascript-typescript', 'actions', 'python']) {
+    assert.ok(block.includes(`language: ${lang}`), `missing matrix language ${lang}`);
+    const cfg = readFileSync(path.join(ROOT, `.github/codeql/${lang}.yml`), 'utf8');
+    assert.match(cfg, /^queries:/m, `${lang} config has no query suite`);
+    assert.match(cfg, /uses: security-(?:and-quality|extended)/, `${lang} config does not widen the suite`);
+  }
+  assert.ok(!block.includes('languages: javascript-typescript'), 'single-language init should be a matrix');
+  assert.ok(block.includes('category: /language:${{ matrix.language }}'));
+  assert.match(block, /security-events: write/);
+  assert.match(block, /packages: read/);
+});
+
+check('Semgrep enables language packs, project taint rules and disables telemetry', () => {
   for (const flag of [
     '--config p/security-audit',
     '--config p/owasp-top-ten',
+    '--config p/javascript',
+    '--config p/nodejs',
     '--config p/typescript',
+    '--config p/react',
+    '--config p/python',
+    '--config p/secrets',
     '--config p/ci',
+    '--config .semgrep/rules.yml',
     '--metrics=off',
   ]) {
     assert.ok(checks.includes(flag), `Semgrep missing ${flag}`);
   }
   assert.ok(!live.includes('--config auto'), 'auto config is incompatible with metrics=off');
+  const rules = readFileSync(path.join(ROOT, '.semgrep/rules.yml'), 'utf8');
+  for (const id of [
+    'cloudreve-ssrf-unguarded-fetch',
+    'cloudreve-response-header-injection',
+    'cloudreve-open-redirect',
+    'cloudreve-dom-html-sink',
+    'cloudreve-dynamic-code-execution',
+  ]) {
+    assert.ok(rules.includes(`id: ${id}`), `missing custom Semgrep rule ${id}`);
+  }
+  assert.ok((rules.match(/mode: taint/g) || []).length >= 3, 'expected taint-mode rules');
+});
+
+check('Bandit and Trivy publish SARIF under least privilege', () => {
+  for (const job of ['bandit', 'trivy']) {
+    const start = checks.indexOf(`  ${job}:`);
+    assert.notEqual(start, -1, `missing job ${job}`);
+    const end = checks.indexOf('\n  # ---', start);
+    const block = checks.slice(start, end === -1 ? undefined : end);
+    assert.match(block, /contents: read/);
+    assert.match(block, /security-events: write/);
+    assert.match(block, /category: (?:bandit|trivy)/);
+  }
+  const trivy = checks.slice(checks.indexOf('  trivy:'), checks.indexOf('\n  # ---', checks.indexOf('  trivy:')));
+  assert.ok(trivy.includes('scanners: vuln,secret,misconfig'));
+  assert.ok(/aquasecurity\/trivy-action@[0-9a-f]{40}/.test(trivy), 'Trivy action must be pinned by SHA');
 });
 
 check('Semgrep excludes generated bundles and test fixtures', () => {

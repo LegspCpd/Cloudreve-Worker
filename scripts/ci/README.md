@@ -2,6 +2,20 @@
 
 Used by `.github/workflows/checks.yml` (one workflow, jobs split by event type).
 
+## Code scanning matrix
+
+All scanners upload SARIF to GitHub Code Scanning with distinct categories.
+
+| Source | Covers | Config |
+| --- | --- | --- |
+| `codeql` matrix | `javascript-typescript`, `actions`, `python` | `.github/codeql/<language>.yml` (`security-and-quality` / `security-extended`) |
+| `semgrep` | language registry packs + Worker SSRF, header, redirect, DOM taint rules | `.semgrepignore`, `.semgrep/rules.yml` |
+| `devskim` | insecure API patterns in `src` | inline exclusion list |
+| `bandit` | Python scripts (`-ll -ii`) | inline |
+| `trivy` | filesystem vulnerabilities, secrets, misconfigurations | inline |
+| `osv-scan` / `scorecard` / `zizmor` | lockfile advisories, repo posture, workflow risk | inline |
+| `static-audit` | zero-dependency dangerous-pattern rules | `scripts/ci/static-audit.mjs` |
+
 | File | Runs on | Purpose |
 | --- | --- | --- |
 | `pr-guard.mjs` | `checks.yml` job `guard` (`pull_request`) | PR rule evaluation; read-only token, verdict goes to an artifact |

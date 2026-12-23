@@ -1,0 +1,7 @@
+# CodeQL config for the maintenance Python scripts under scripts/.
+# Same broad suite as JS/TS; the tree is small enough that no path filter
+# is needed.
+name: "Cloudreve Worker Python"
+
+queries:
+  - uses: security-and-quality

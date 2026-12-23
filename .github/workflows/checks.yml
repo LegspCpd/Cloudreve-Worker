@@ -15,10 +15,12 @@
 #                      trigger (a workflow cannot listen to itself)
 #     dep-review       CVE/license review of dependency changes in the PR
 #     workflow-audit   actionlint + zizmor over our own workflow YAML
-#     semgrep          community rule packs for JS/TS, SARIF
+#     semgrep          language packs + project taint rules for Worker invariants, SARIF
 #     devskim          insecure-API patterns, SARIF
+#     bandit           Python AST security audit, SARIF
+#     trivy            filesystem vulnerabilities, secrets and misconfigurations, SARIF
 #     osv-scan         every lockfile against the OSV database, SARIF
-#     codeql           semantic scan (security-and-quality)
+#     codeql           per-language semantic scan (JS/TS, actions, Python)
 #   issues
 #     triage           label, template completeness, possible duplicates
 #   schedule (02:30 UTC daily)
@@ -46,7 +48,7 @@ on:
     types: [opened, edited, reopened]
   schedule:
     # Daily 02:30 UTC. Jobs below check the calendar themselves:
-    # secret-scan and codeql run on Mondays, sync-frontend every 3rd day.
+    # secret-scan and the full codeql matrix run on Mondays; sync-frontend every 3rd day.
     - cron: '30 2 * * *'
   workflow_dispatch:
     inputs:
@@ -451,16 +453,18 @@ jobs:
   # -------------------------------------------------------------------------
   # Third-party static analysis (push / pull_request / dispatch)
   #
-  # CodeQL only knows its own query packs. These add community rule sets that
-  # look for different things -- Semgrep's registry rules for JS/TS, DevSkim's
-  # insecure-API patterns. Both publish SARIF into the same code-scanning view,
-  # so findings are triaged in one place instead of a log nobody reads.
+  # CodeQL only knows its own query packs. These add community rule sets and
+  # project-specific taint rules that look for different things -- Semgrep for
+  # language and Worker invariants, DevSkim for insecure APIs, Bandit for
+  # Python, Trivy for vulnerabilities, secrets and misconfigurations. All
+  # publish SARIF into the same code-scanning view, so findings are triaged in
+  # one place instead of a log nobody reads.
   # -------------------------------------------------------------------------
   semgrep:
     name: Semgrep
     if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: read
       security-events: write
@@ -474,24 +478,28 @@ jobs:
           python-version: '3.12'
 
       - name: Scan
-        # Explicit registry packs cover OWASP, security-audit, TypeScript and CI
-        # rules. `--config auto` cannot be combined with `--metrics=off`, so the
-        # packs are listed explicitly to keep telemetry disabled.
-        # Generated bundles and test fixtures are excluded to keep findings
-        # actionable. Non-zero exit just means findings; only an empty report fails.
+        # Explicit registry packs cover OWASP, security-audit, JS/TS/Node/React
+        # and Python rules, CI and secrets. `--config auto` cannot be combined
+        # with `--metrics=off`, so the packs are listed explicitly to disable
+        # telemetry. `.semgrep/rules.yml` adds taint rules for this codebase's
+        # SSRF, header, redirect and DOM invariants.
+        # Generated bundles and test fixtures are excluded via .semgrepignore.
+        # Non-zero exit just means findings; only an empty report fails.
         run: |
           pipx install semgrep==1.190.0
           semgrep scan \
             --config p/security-audit \
             --config p/owasp-top-ten \
+            --config p/javascript \
+            --config p/nodejs \
             --config p/typescript \
+            --config p/react \
+            --config p/python \
+            --config p/secrets \
             --config p/ci \
+            --config .semgrep/rules.yml \
             --metrics=off \
-            --exclude 'frontend/**' \
-            --exclude 'cloud-functions/**' \
-            --exclude 'dist/**' \
-            --exclude 'node_modules/**' \
-            --exclude 'test/**' \
+            --timeout 60 \
             --sarif --output semgrep.sarif --quiet || true
           test -s semgrep.sarif
 
@@ -534,15 +542,37 @@ jobs:
           category: devskim
 
   # -------------------------------------------------------------------------
-  # CodeQL (push / pull_request / Mondays)
+  # CodeQL (push / pull_request / dispatch / Mondays)
+  #
+  # One job per language actually present in the repository, each with its own
+  # config under .github/codeql/. JS/TS and Python run security-and-quality
+  # (the broadest built-in suite); workflow YAML runs security-extended.
+  # Path filters exclude generated bundles and test fixtures so CodeQL spends
+  # its budget on code that ships. Categories keep the existing SARIF identity
+  # for JS/TS and actions so alerts are not duplicated.
   # -------------------------------------------------------------------------
   codeql:
-    name: CodeQL
-    if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'schedule'
+    name: CodeQL (${{ matrix.language }})
+    if: >-
+      github.event_name == 'push' || github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
+      actions: read
+      contents: read
+      packages: read
       security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: javascript-typescript
+            config-file: ./.github/codeql/javascript-typescript.yml
+          - language: actions
+            config-file: ./.github/codeql/actions.yml
+          - language: python
+            config-file: ./.github/codeql/python.yml
     steps:
       # Scheduled runs fire every day; only spend the ~20 min scan on Mondays.
       # Job-level `if` cannot read the calendar, so the gate lives here.
@@ -565,63 +595,91 @@ jobs:
       - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         if: steps.when.outputs.run != 'false'
         with:
-          languages: javascript-typescript
+          languages: ${{ matrix.language }}
           build-mode: none
-          queries: security-and-quality
+          config-file: ${{ matrix.config-file }}
 
       - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         if: steps.when.outputs.run != 'false'
         with:
-          category: '/language:javascript-typescript'
+          category: /language:${{ matrix.language }}
 
   # -------------------------------------------------------------------------
-  # CodeQL for workflow files
+  # Python AST audit (push / pull_request / dispatch)
   #
-  # The JS/TS scan above cannot see YAML. Workflows are where untrusted input
-  # (`github.event.pull_request.title`, issue bodies, branch names) gets
-  # interpolated straight into `run:` blocks, which is command injection with
-  # the runner's token. Both of this repo's silent CI failures so far were
-  # workflow-level (pull_request_target blocked, workflow_run self-listen), so
-  # this file deserves its own parser.
+  # Bandit checks the maintenance scripts with medium+ severity and confidence
+  # so SARIF alerts stay actionable. CodeQL covers Python semantically; Bandit
+  # adds the PyCQA rule set (subprocess, temp files, weak hashes, asserts).
   # -------------------------------------------------------------------------
-  codeql-actions:
-    name: CodeQL (workflows)
-    if: >-
-      github.event_name == 'push' || github.event_name == 'pull_request' ||
-      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+  bandit:
+    name: Bandit (Python)
+    if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     permissions:
       contents: read
       security-events: write
-      actions: read
     steps:
-      - name: Is it Monday?
-        id: when
-        if: github.event_name == 'schedule'
-        run: |
-          if [ "$(date -u +%u)" = "1" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        if: steps.when.outputs.run != 'false'
         with:
           persist-credentials: false
 
-      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4
-        if: steps.when.outputs.run != 'false'
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          languages: actions
-          build-mode: none
-          queries: security-extended
+          python-version: '3.12'
 
-      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4
-        if: steps.when.outputs.run != 'false'
+      - name: Scan Python scripts
+        # Exit 1 means findings; only an empty report is a real failure.
+        run: |
+          pipx install 'bandit[sarif]==1.9.4'
+          bandit -r scripts -ll -ii -f sarif -o bandit.sarif || true
+          test -s bandit.sarif
+
+      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+        continue-on-error: true
         with:
-          category: '/language:actions'
+          sarif_file: bandit.sarif
+          category: bandit
+
+  # -------------------------------------------------------------------------
+  # Filesystem security scan (push / pull_request / dispatch)
+  #
+  # Trivy covers what the source-level scanners miss: vulnerable lockfile
+  # packages, committed secrets and misconfigurations in Dockerfiles, CI YAML
+  # and other config files. The action is pinned by commit SHA after the
+  # 2026-03 tag-hijack incident.
+  # -------------------------------------------------------------------------
+  trivy:
+    name: Trivy (filesystem)
+    if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: aquasecurity/trivy-action@dc5a429b52fcf669ce959baa2c2dd26090d2a6c4 # v0.32.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          severity: CRITICAL,HIGH,MEDIUM
+          ignore-unfixed: true
+          skip-dirs: frontend,_frontend-src,_fe_tmp,cloud-functions,edgeone-publish,dist,dist-server,node_modules,.tmpbuild,.tmp-patch-audit
+          format: sarif
+          output: trivy.sarif
+          exit-code: '0'
+          hide-progress: true
+
+      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+        continue-on-error: true
+        with:
+          sarif_file: trivy.sarif
+          category: trivy
 
   # -------------------------------------------------------------------------
   # Dependency audit (schedule / dispatch)

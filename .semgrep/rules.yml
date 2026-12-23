@@ -1,0 +1,145 @@
+# Project-specific Semgrep rules for Cloudreve Worker.
+#
+# Registry packs cover generic patterns; these rules encode the security
+# invariants of this codebase: request-derived URLs must go through
+# src/lib/ssrf.ts, request-derived response headers must not carry CRLF,
+# redirects must not be open, and DOM/script sinks must not take raw input.
+# Every rule publishes SARIF into GitHub Code Scanning via the semgrep job.
+rules:
+  - id: cloudreve-ssrf-unguarded-fetch
+    message: >-
+      Request-controlled URL reaches fetch()/Request without a src/lib/ssrf.ts
+      guard. Pass it through assertSafeRemoteUrl(), safeRemoteUrlOrNull(),
+      resolveAndCheckHost() or safeFetch() first (CWE-918).
+    severity: ERROR
+    languages: [javascript, typescript]
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $C.req.query(...)
+          - pattern: $C.req.param(...)
+          - pattern: $C.req.header(...)
+          - pattern: $C.req.json()
+          - pattern: $C.req.text()
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: assertSafeRemoteUrl(...)
+          - pattern: safeRemoteUrlOrNull(...)
+          - pattern: resolveAndCheckHost(...)
+          - pattern: safeFetch(...)
+    pattern-sinks:
+      - pattern-either:
+          - pattern: fetch($URL)
+          - pattern: fetch($URL, ...)
+          - pattern: new Request($URL)
+          - pattern: new Request($URL, ...)
+    metadata:
+      category: security
+      cwe: "CWE-918: Server-Side Request Forgery (SSRF)"
+      owasp: "A10:2021: Server-Side Request Forgery"
+      confidence: MEDIUM
+
+  - id: cloudreve-response-header-injection
+    message: >-
+      Request-controlled value is echoed into a response header without CRLF
+      stripping. Strip CR/LF or use a generated opaque value (CWE-113).
+    severity: ERROR
+    languages: [javascript, typescript]
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $C.req.header(...)
+          - pattern: $C.req.query(...)
+          - pattern: $C.req.param(...)
+          - pattern: $C.req.json()
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: '$X.replace(/[\r\n]/g, ...)'
+          - pattern: '$X.replaceAll(/\r?\n/g, ...)'
+          - pattern: crypto.randomUUID()
+          - pattern: Number(...)
+          - pattern: encodeURIComponent(...)
+    pattern-sinks:
+      - pattern-either:
+          - pattern: $C.header($NAME, $VALUE, ...)
+          - pattern: $H.set($NAME, $VALUE, ...)
+          - pattern: $H.append($NAME, $VALUE, ...)
+    metadata:
+      category: security
+      cwe: "CWE-113: Improper Neutralization of CRLF Sequences in HTTP Headers"
+      owasp: "A03:2021: Injection"
+      confidence: MEDIUM
+
+  - id: cloudreve-open-redirect
+    message: >-
+      Request-controlled value reaches a redirect without an origin or
+      relative-path check. Validate the destination before redirecting
+      (CWE-601).
+    severity: WARNING
+    languages: [javascript, typescript]
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $C.req.query(...)
+          - pattern: $C.req.param(...)
+          - pattern: $C.req.json()
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: assertSafeRedirect(...)
+          - pattern: isSameOrigin(...)
+          - pattern: safeRedirect(...)
+    pattern-sinks:
+      - pattern-either:
+          - pattern: $C.redirect($URL, ...)
+          - pattern: Response.redirect($URL, ...)
+    metadata:
+      category: security
+      cwe: "CWE-601: URL Redirection to Untrusted Site (Open Redirect)"
+      owasp: "A01:2021: Broken Access Control"
+      confidence: MEDIUM
+
+  - id: cloudreve-dom-html-sink
+    message: >-
+      Request-controlled value reaches a raw HTML DOM sink. Sanitize it or
+      assign textContent instead (CWE-79).
+    severity: ERROR
+    languages: [javascript, typescript]
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $C.req.query(...)
+          - pattern: $C.req.param(...)
+          - pattern: $C.req.header(...)
+          - pattern: $C.req.json()
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: DOMPurify.sanitize(...)
+          - pattern: escapeHtml(...)
+          - pattern: encodeURIComponent(...)
+          - pattern: Number(...)
+    pattern-sinks:
+      - pattern-either:
+          - pattern: $E.innerHTML = $VAL
+          - pattern: $E.outerHTML = $VAL
+          - pattern: document.write($VAL)
+    metadata:
+      category: security
+      cwe: "CWE-79: Improper Neutralization of Input During Web Page Generation"
+      owasp: "A03:2021: Injection"
+      confidence: MEDIUM
+
+  - id: cloudreve-dynamic-code-execution
+    message: >-
+      Dynamic code execution evaluates a string at runtime. Replace eval() /
+      new Function() / string timers with static code (CWE-95).
+    severity: ERROR
+    languages: [javascript, typescript]
+    pattern-either:
+      - pattern: eval($X)
+      - pattern: new Function($X, ...)
+      - pattern: setTimeout("$CODE", ...)
+      - pattern: setInterval("$CODE", ...)
+    metadata:
+      category: security
+      cwe: "CWE-95: Improper Neutralization of Directives in Dynamically Evaluated Code"
+      confidence: HIGH

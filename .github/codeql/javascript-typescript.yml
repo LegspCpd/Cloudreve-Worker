@@ -1,0 +1,22 @@
+# CodeQL config for the Worker's JavaScript / TypeScript source.
+# `security-and-quality` is a superset of `security-extended` and adds
+# maintainability and reliability queries; it is the broadest built-in suite.
+# Generated bundles and test fixtures are excluded so alerts point at code
+# that actually ships.
+name: "Cloudreve Worker JavaScript/TypeScript"
+
+queries:
+  - uses: security-and-quality
+
+paths-ignore:
+  - frontend
+  - _frontend-src
+  - _fe_tmp
+  - cloud-functions
+  - edgeone-publish
+  - dist
+  - dist-server
+  - node_modules
+  - test
+  - '**/*.min.js'
+  - '**/*.map'

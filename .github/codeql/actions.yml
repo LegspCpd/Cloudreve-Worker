@@ -1,0 +1,7 @@
+# CodeQL config for GitHub Actions workflow YAML.
+# `paths` / `paths-ignore` are not supported for the actions language, so
+# this file only widens the query suite beyond the default security queries.
+name: "Cloudreve Worker Actions"
+
+queries:
+  - uses: security-extended
