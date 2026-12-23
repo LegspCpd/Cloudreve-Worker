@@ -41,7 +41,6 @@ check('all scanning jobs are wired into checks.yml', () => {
 
 check('Semgrep enables the expanded rule packs and disables telemetry', () => {
   for (const flag of [
-    '--config auto',
     '--config p/security-audit',
     '--config p/owasp-top-ten',
     '--config p/typescript',
@@ -50,6 +49,7 @@ check('Semgrep enables the expanded rule packs and disables telemetry', () => {
   ]) {
     assert.ok(checks.includes(flag), `Semgrep missing ${flag}`);
   }
+  assert.ok(!checks.includes('--config auto'), 'auto config is incompatible with metrics=off');
 });
 
 check('Semgrep excludes generated bundles and test fixtures', () => {

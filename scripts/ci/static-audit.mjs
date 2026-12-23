@@ -28,7 +28,7 @@ const SKIP_SEGMENTS = new Set(['node_modules', 'dist', '.tmpbuild', 'frontend'])
 
 const SAFE_HTTP_HOSTS = /(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0|w3\.org|example\.(?:com|org|invalid)|schema\.org|mozilla\.org)/i;
 
-const LINE_RULES = [
+export const LINE_RULES = [
   {
     name: 'dynamic-code-exec',
     severity: 'blocking',

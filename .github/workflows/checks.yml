@@ -474,15 +474,14 @@ jobs:
           python-version: '3.12'
 
       - name: Scan
-        # `--config auto` pulls the registry rules for the detected languages;
-        # the explicit packs add OWASP, security-audit, TypeScript and CI rules.
+        # Explicit registry packs cover OWASP, security-audit, TypeScript and CI
+        # rules. `--config auto` cannot be combined with `--metrics=off`, so the
+        # packs are listed explicitly to keep telemetry disabled.
         # Generated bundles and test fixtures are excluded to keep findings
-        # actionable; --metrics=off disables registry telemetry.
-        # Non-zero exit just means findings; only an empty report fails.
+        # actionable. Non-zero exit just means findings; only an empty report fails.
         run: |
           pip install --quiet semgrep
           semgrep scan \
-            --config auto \
             --config p/security-audit \
             --config p/owasp-top-ten \
             --config p/typescript \
@@ -663,10 +662,10 @@ jobs:
             node -e '
               const d = JSON.parse(require("fs").readFileSync("npm-audit.json", "utf8"));
               const m = d.metadata?.vulnerabilities || {};
-              console.log(`| Severity | Count |`);
-              console.log(`| --- | --- |`);
+              console.log("| Severity | Count |");
+              console.log("| --- | --- |");
               for (const k of ["info", "low", "moderate", "high", "critical"]) {
-                console.log(`| ${k} | ${m[k] ?? 0} |`);
+                console.log("| " + k + " | " + (m[k] ?? 0) + " |");
               }
             '
           } >> "$GITHUB_STEP_SUMMARY"
