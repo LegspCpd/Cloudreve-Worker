@@ -41,7 +41,8 @@ export function safeContentType(raw: string | undefined, name: string): {
   forceAttachment: boolean;
   extraHeaders: Record<string, string>;
 } {
-  const ct = (raw ?? 'application/octet-stream').toLowerCase();
+  const rawType = raw?.trim() ? raw.trim() : undefined;
+  const ct = (rawType ?? 'application/octet-stream').toLowerCase();
   const ext = (name.split('.').pop() ?? '').toLowerCase();
 
   const executable =
@@ -87,7 +88,7 @@ export function safeContentType(raw: string | undefined, name: string): {
 
   // 存储没给类型（或给了 octet-stream）时按扩展名兜底：Safari 对视频的
   // Content-Type 敏感，video/mp4 缺失会直接拒绝播放；图片预览同理。
-  let finalType = raw ?? 'application/octet-stream';
+  let finalType = rawType ?? 'application/octet-stream';
   if (isGenericOctet(finalType)) {
     finalType = mimeByExt(name) ?? finalType;
   }

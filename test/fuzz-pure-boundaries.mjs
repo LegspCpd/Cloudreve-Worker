@@ -98,4 +98,7 @@ for (let i = 0; i < ROUNDS; i += 1) {
   check(acl === undefined || (Array.isArray(acl.users) && Array.isArray(acl.groups) && [...acl.users, ...acl.groups].every((n) => Number.isInteger(n) && n > 0)), 'share ACL invariant');
 }
 
+// Targeted boundary: an empty MIME string must fall back like undefined.
+check(disposition.safeContentType('', 'unknown.zzzzz').contentType === 'application/octet-stream', 'empty MIME falls back to octet-stream');
+
 console.log(`fuzz: ${ROUNDS} rounds, ${assertions} assertions passed`);
