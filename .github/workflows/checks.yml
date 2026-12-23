@@ -262,6 +262,14 @@ jobs:
           npm run test:rate-limit
           npm run test:sse
           npm run test:multidb
+          # 打包/解压下派端到端（含 zip 条目穿越不落盘）。原来只在
+          # package.json 里声明，没有任何 workflow 调用 —— agent 侧的
+          # 路径逃逸回归等于没有网。
+          npm run test:agent-archive
+          # 付费分享扣款的 SQL 构建 + 契约。test/share-purchase-atomic.mjs
+          # 已由上面的 test/*.mjs 循环覆盖，但构建脚本本身没人跑过 ——
+          # 它挂了要等开发者本地跑才发现。
+          npm run test:share-purchase
 
   # -------------------------------------------------------------------------
   # Repo structure (push / pull_request / dispatch)

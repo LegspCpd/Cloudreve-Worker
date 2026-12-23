@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as esbuild from 'esbuild';
+import { Hono } from 'hono';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.dirname(HERE);
@@ -399,11 +400,76 @@ check('J1 授权码解析走 safeJsonParse', read('src/services/oauth.ts').inclu
 check('J1 passkey 会话解析走 safeJsonParse', read('src/services/passkey.ts').includes('safeJsonParse<AuthnSession>(raw)'));
 check('J1 上传会话不再用 get(..., json)', !read('src/services/upload.ts').includes(".get(`${SESSION_PREFIX}${sessionId}`, 'json')"));
 
-// 分享 OG 页：脚本内联不能用 HTML 转义
-const ogSrc = read('src/services/share-preview.ts');
-check('O1 脚本不再复用 HTML 转义', !ogSrc.includes('window.location.href = "${e(d.redirectUrl)}"'));
-check('O1 脚本用 jsString 序列化', ogSrc.includes('window.location.href = ${jsString(d.redirectUrl)}'));
-check('O1 < 被转义防止提前闭合', ogSrc.includes("replace(/</g, '\\\\u003c')"));
+// 分享 OG 页：内联脚本里的字符串必须自己转义 `<`，否则 `</script>` 会提前
+// 闭合标签。动态构建真实渲染器来断言（唯一存活的那一份，见 V1）。
+const ogDir = tmpdir();
+const ogOut = path.join(ogDir, `og-${Date.now()}.mjs`);
+await esbuild.build({
+  entryPoints: [path.join('src/lib/shareOg.ts')],
+  bundle: true, format: 'esm', platform: 'node', target: 'node22', outfile: ogOut, logLevel: 'silent',
+});
+const { renderOgPage } = await import(`file://${ogOut}?v=${Date.now()}`);
+const ogHtml = renderOgPage({
+  siteName: '站点',
+  title: '</title><img src=x onerror=alert(1)>',
+  description: 'a & b',
+  image: 'https://pan.example.com/i.png',
+  shareUrl: 'https://pan.example.com/s/m5fM',
+  redirectUrl: 'https://pan.example.com/home?path=</script><script>alert(1)</script>',
+});
+check('O1 标题里的标签被转义', !ogHtml.includes('<img src=x'));
+check('O1 redirect 里的 </script> 不闭合标签', !ogHtml.includes('</script><script>'));
+check('O1 redirect 的 < 被转成 \\u003c', ogHtml.includes('\\u003c/script\\u003e'));
+
+// 曾经有两套 OG 渲染器（services/share-preview.ts 与 lib/shareOg.ts），
+// 后者才是 middleware/sharePreview 实际调用的那份；两份各自维护转义，
+// 修一份漏一份是必然的。只留一套。
+check('V1 只剩一套 OG 渲染器', !fsLib.existsSync('src/services/share-preview.ts'));
+
+// JSON 正文上限：`lib/bodyLimit` 只保护显式改用它的一小批端点，其余几十个
+// `c.req.json()` 端点没有上限 —— 100MB 的 JSON 能把 128MB 的 isolate 打爆。
+const limitOut = path.join(ogDir, `jsonlimit-${Date.now()}.mjs`);
+await esbuild.build({
+  entryPoints: [path.join('src/middleware/jsonBodyLimit.ts')],
+  bundle: true, format: 'esm', platform: 'node', target: 'node22', outfile: limitOut, logLevel: 'silent',
+});
+const { jsonBodyLimit } = await import(`file://${limitOut}?v=${Date.now()}`);
+const mini = new Hono();
+mini.use('/api/*', jsonBodyLimit(1024));
+mini.post('/api/echo', async (c) => c.json(await c.req.json().catch(() => 'parse-failed')));
+const postJson = (body, headers = { 'content-type': 'application/json' }) =>
+  mini.fetch(new Request('http://t/api/echo', { method: 'POST', headers, body }));
+
+let limRes = await postJson(JSON.stringify({ a: 1 }));
+check('N1 正常 JSON 正文放行', limRes.status === 200 && (await limRes.json()).a === 1);
+limRes = await postJson('{"a":"' + 'x'.repeat(4096) + '"}');
+check('N1 超限（带 Content-Length）回 413', limRes.status === 413);
+const chunked = new ReadableStream({
+  start(ctrl) {
+    ctrl.enqueue(new TextEncoder().encode('{"a":"'));
+    for (let i = 0; i < 40; i += 1) ctrl.enqueue(new TextEncoder().encode('y'.repeat(100)));
+    ctrl.enqueue(new TextEncoder().encode('"}'));
+    ctrl.close();
+  },
+});
+limRes = await mini.fetch(new Request('http://t/api/echo', {
+  method: 'POST', headers: { 'content-type': 'application/json' }, body: chunked, duplex: 'half',
+}));
+check('N1 超限（分块、无 Content-Length）也回 413', limRes.status === 413);
+limRes = await postJson(new Uint8Array(4096), { 'content-type': 'image/png' });
+check('N1 非 JSON 正文不受影响', limRes.status === 200);
+
+// 上限不是拍脑袋的常数：要跟着站点的批量上限（max_batched_file）走，
+// 否则管理员把它调大以后，正常的大批量请求会被 413 误杀。
+const { jsonBodyCapFor, MAX_JSON_BODY_BYTES, HARD_MAX_JSON_BODY_BYTES } = await import(
+  `file://${limitOut}?v=${Date.now()}-cap`
+);
+check('N2 默认批量上限（3000）落到兜底 1 MiB', jsonBodyCapFor(3000) === MAX_JSON_BODY_BYTES);
+check('N2 批量上限调大后上限跟着涨', jsonBodyCapFor(20000) === Math.min(HARD_MAX_JSON_BODY_BYTES, 20000 * 256));
+check('N2 批量上限调大后不再误杀 1.2 MB 正文', jsonBodyCapFor(20000) > 1_200_000);
+check('N2 上限有硬顶（8 MiB）', jsonBodyCapFor(10_000_000) === HARD_MAX_JSON_BODY_BYTES);
+check('N2 非法 / 负数 / NaN 退回兜底', jsonBodyCapFor(Number.NaN) === MAX_JSON_BODY_BYTES
+  && jsonBodyCapFor(-5) === MAX_JSON_BODY_BYTES && jsonBodyCapFor(0) === MAX_JSON_BODY_BYTES);
 
 // WOPI token 常量时间比较
 check('W1 WOPI token 用 timingSafeEqual', fileSrc.includes('timingSafeEqual(session.token, accessToken)'));
