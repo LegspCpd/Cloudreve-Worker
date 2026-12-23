@@ -183,10 +183,7 @@ jobs:
         run: |
           set -euo pipefail
           # Never leave the extraheader (and token) in .git/config for later steps.
-          cleanup_header() {
-            git config --local --unset-all http.https://github.com/.extraheader || true
-          }
-          trap cleanup_header EXIT
+          trap 'git config --local --unset-all http.https://github.com/.extraheader || true' EXIT
           if git diff --quiet -- 'cloud-functions/[[default]].js'; then
             echo "artifact unchanged"
             echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"

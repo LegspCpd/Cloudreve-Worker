@@ -75,10 +75,11 @@ await check('B3 deploy jobs scope secrets to the deploy step only', () => {
     assert.match(header, /\n    env:\n/, `${j} needs a non-secret job env block`);
   }
   const cf = jobBlock(ci, 'deploy-cloudflare');
+  const cfHeader = cf.slice(0, cf.indexOf('    steps:'));
+  assert.match(cfHeader, /DEPLOY_HEALTHCHECK_URL: \$\{\{ vars\.DEPLOY_HEALTHCHECK_URL \|\| 'https:\/\/pan\.legspcpd\.top' \}\}/);
   const deployStep = cf.slice(cf.indexOf('name: Deploy (auto reuse/create KV'));
   assert.match(deployStep, /CLOUDFLARE_API_TOKEN: \$\{\{ secrets\.CLOUDFLARE_API_TOKEN \}\}/);
   assert.match(deployStep, /DATABASE_URL: \$\{\{ secrets\.DATABASE_URL \}\}/);
-  assert.match(deployStep, /DEPLOY_HEALTHCHECK_URL/);
   assert.ok(deployStep.includes('run: node scripts/deploy.mjs'));
 });
 
@@ -222,7 +223,9 @@ await check('V4 verify-build rejects secret patterns and forbidden files in arti
     mkdirSync(path.join(dir, 'cloud-functions'), { recursive: true });
     mkdirSync(path.join(dir, 'assets'));
     writeFileSync(path.join(dir, 'index.html'), '<html><script src="/assets/a.js"></script></html>');
-    writeFileSync(path.join(dir, 'assets/a.js'), 'const k = "AKIAIOSFODNN7EXAMPLE";');
+    // Split so the repository worktree itself never contains a literal key
+    // prefix that the secret scanner would flag.
+    writeFileSync(path.join(dir, 'assets/a.js'), 'const k = "' + 'AKIA' + 'IOSFODNN7EXAMPLE";');
     writeFileSync(path.join(dir, 'cloud-functions/[[default]].js'), 'export default {};\n');
     writeFileSync(path.join(dir, 'edgeone.json'), JSON.stringify({ rewrites: [{}], headers: [{}], schedules: [{}], cloudFunctions: {} }));
     writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
