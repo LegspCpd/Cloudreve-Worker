@@ -19,18 +19,40 @@ import { readBytesLimited } from '../lib/bodyLimit';
 import { AppError } from '../lib/errors';
 import { fail } from '../lib/response';
 
-/** 默认上限 1 MiB：比现有最宽的端点（头像 1 MiB）不更严，批量接口也够用。 */
+/** 兜底上限 1 MiB：站点没配（或解析不出设置）时用它。 */
 export const MAX_JSON_BODY_BYTES = 1024 * 1024;
+
+/** 硬顶 8 MiB。再往上就回到「一个请求能吃掉 isolate 十分之一内存」的老问题。 */
+export const HARD_MAX_JSON_BODY_BYTES = 8 * 1024 * 1024;
+
+/** 每条 URI 预留的字节数（`cloudreve://my/a/b/c.txt` 实测 30~120 字节）。 */
+const BYTES_PER_URI = 256;
+
+/**
+ * 按站点的批量上限推算本请求的正文上限。
+ *
+ * 固定 1 MiB 会误伤「管理员把 `max_batched_file` 调大」的站点：3000 条 URI
+ * 约 200 KB，但调到 20000 就是 1.2 MB，正常请求会被 413。这里按每条 URI
+ * 256 字节换算，并夹在 [1 MiB, 8 MiB] 区间里 —— 既不会误杀批量接口，
+ * 也不会让上限跟着设置无界放大。
+ */
+export function jsonBodyCapFor(maxBatchedFile: number): number {
+  const batch = Number.isFinite(maxBatchedFile) && maxBatchedFile > 0 ? maxBatchedFile : 0;
+  return Math.min(HARD_MAX_JSON_BODY_BYTES, Math.max(MAX_JSON_BODY_BYTES, batch * BYTES_PER_URI));
+}
 
 const BODY_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-export function jsonBodyLimit(maxBytes: number = MAX_JSON_BODY_BYTES): MiddlewareHandler {
+export function jsonBodyLimit(
+  limit: number | ((c: Parameters<MiddlewareHandler>[0]) => number) = MAX_JSON_BODY_BYTES,
+): MiddlewareHandler {
   return async (c, next) => {
     if (!BODY_METHODS.has(c.req.method)) return next();
     const contentType = (c.req.header('content-type') ?? '').toLowerCase();
     if (!contentType.includes('json')) return next();
     if (!c.req.raw.body) return next();
 
+    const maxBytes = typeof limit === 'function' ? limit(c) : limit;
     let bytes: Uint8Array;
     try {
       bytes = await readBytesLimited(c.req.raw, maxBytes);

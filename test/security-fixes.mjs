@@ -459,6 +459,18 @@ check('N1 超限（分块、无 Content-Length）也回 413', limRes.status === 
 limRes = await postJson(new Uint8Array(4096), { 'content-type': 'image/png' });
 check('N1 非 JSON 正文不受影响', limRes.status === 200);
 
+// 上限不是拍脑袋的常数：要跟着站点的批量上限（max_batched_file）走，
+// 否则管理员把它调大以后，正常的大批量请求会被 413 误杀。
+const { jsonBodyCapFor, MAX_JSON_BODY_BYTES, HARD_MAX_JSON_BODY_BYTES } = await import(
+  `file://${limitOut}?v=${Date.now()}-cap`
+);
+check('N2 默认批量上限（3000）落到兜底 1 MiB', jsonBodyCapFor(3000) === MAX_JSON_BODY_BYTES);
+check('N2 批量上限调大后上限跟着涨', jsonBodyCapFor(20000) === Math.min(HARD_MAX_JSON_BODY_BYTES, 20000 * 256));
+check('N2 批量上限调大后不再误杀 1.2 MB 正文', jsonBodyCapFor(20000) > 1_200_000);
+check('N2 上限有硬顶（8 MiB）', jsonBodyCapFor(10_000_000) === HARD_MAX_JSON_BODY_BYTES);
+check('N2 非法 / 负数 / NaN 退回兜底', jsonBodyCapFor(Number.NaN) === MAX_JSON_BODY_BYTES
+  && jsonBodyCapFor(-5) === MAX_JSON_BODY_BYTES && jsonBodyCapFor(0) === MAX_JSON_BODY_BYTES);
+
 // WOPI token 常量时间比较
 check('W1 WOPI token 用 timingSafeEqual', fileSrc.includes('timingSafeEqual(session.token, accessToken)'));
 

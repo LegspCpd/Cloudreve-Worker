@@ -22,7 +22,7 @@ import { cors } from 'hono/cors';
 import type { Context } from 'hono';
 import type { Env } from './env';
 import { appContext, ctxOf, securityHeaders, type AppBindings, type AppRequest } from './middleware/app';
-import { jsonBodyLimit } from './middleware/jsonBodyLimit';
+import { jsonBodyCapFor, jsonBodyLimit } from './middleware/jsonBodyLimit';
 import { cachePublicAnon, cachePublicAnonStore } from './middleware/cachePublic';
 import { cacheAuthed } from './middleware/cacheAuthed';
 import { applySiteIcons } from './lib/siteIcons';
@@ -264,7 +264,7 @@ app.use('*', securityHeaders());
 // JSON 正文的全局上限：几十个 `c.req.json()` 端点原来没有任何大小限制，
 // 100MB 的 JSON 能把 128MB 的 isolate 连并发请求一起打爆。放在 appContext
 // 之前 —— 超限请求不该付任何 KV/DB 成本。
-app.use('/api/*', jsonBodyLimit());
+
 // 公共匿名接口（ping / site/config/*）的边缘缓存：命中即短路，跳过 appContext
 // 的 KV 读与冷启动。必须在 appContext 之前注册，否则缓存命中也要先跑一通中间件。
 app.use('*', cachePublicAnon());
@@ -274,6 +274,10 @@ app.use('*', cachePublicAnon());
 // token 在 30~60s TTL 内仍能读到缓存里的个人数据。代价是命中请求多走一次
 // appContext，但 loadSettings 与 userCache 都有 L1/KV 缓存，不是 DB 往返。
 app.use('*', appContext());
+// JSON 正文上限放在 appContext **之后**：上限要跟着站点的批量上限
+// （`max_batched_file`）算，设置得等这个中间件解析出来。appContext 不读正文，
+// 顺序上互不影响。
+app.use('/api/*', jsonBodyLimit((c) => jsonBodyCapFor(ctxOf(c).settings.maxBatchedFile)));
 app.use('*', cacheAuthed());
 // 社交媒体爬虫看分享链接时回 OG 预览页（非爬虫原样放行）。
 // 必须放在 appContext 之后 —— 它要读站点设置和分享信息。
