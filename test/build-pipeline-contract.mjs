@@ -7,7 +7,8 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkLiveSite, normalizeBaseUrl } from '../scripts/lib/health-check.mjs';
+import { checkLiveSite, normalizeBaseUrl, parseHeaderConfig } from '../scripts/lib/health-check.mjs';
+import { resolveEdgeOneHealthUrl } from '../scripts/lib/health-url.mjs';
 import { extractFailureLines, renderFailureDigest, stripLogTimestamp } from '../scripts/ci/failure-digest.mjs';
 import {
   buildManifest,
@@ -73,15 +74,31 @@ await check('B3 deploy jobs scope secrets to the deploy step only', () => {
     const block = jobBlock(ci, j);
     const header = block.slice(0, block.indexOf('    steps:'));
     assert.ok(!/secrets\./.test(header), `${j} exposes secrets in job-level env`);
-    assert.match(header, /\n    env:\n/, `${j} needs a non-secret job env block`);
   }
   const cf = jobBlock(ci, 'deploy-cloudflare');
-  const cfHeader = cf.slice(0, cf.indexOf('    steps:'));
-  assert.match(cfHeader, /DEPLOY_HEALTHCHECK_URL: \$\{\{ vars\.DEPLOY_HEALTHCHECK_URL \}\}/);
   const deployStep = cf.slice(cf.indexOf('name: Deploy (auto reuse/create KV'));
   assert.match(deployStep, /CLOUDFLARE_API_TOKEN: \$\{\{ secrets\.CLOUDFLARE_API_TOKEN \}\}/);
   assert.match(deployStep, /DATABASE_URL: \$\{\{ secrets\.DATABASE_URL \}\}/);
+  assert.match(
+    deployStep,
+    /DEPLOY_HEALTHCHECK_URL: \$\{\{ secrets\.DEPLOY_HEALTHCHECK_URL \|\| vars\.DEPLOY_HEALTHCHECK_URL \}\}/,
+  );
+  assert.match(
+    deployStep,
+    /DEPLOY_HEALTHCHECK_HEADERS: \$\{\{ secrets\.DEPLOY_HEALTHCHECK_HEADERS \|\| vars\.DEPLOY_HEALTHCHECK_HEADERS \}\}/,
+  );
   assert.ok(deployStep.includes('run: node scripts/deploy.mjs'));
+});
+
+await check('B3b EdgeOne passes all three health URL names raw to the deploy script', () => {
+  const eo = jobBlock(ci, 'deploy-edgeone');
+  for (const name of ['EO_HEALTHCHECK_URL', 'EO_CN_HEALTHCHECK_URL', 'EO_GOL_HEALTHCHECK_URL', 'EO_HEALTHCHECK_HEADERS']) {
+    const re = new RegExp(`${name}: \\$\\{\\{ secrets\\.${name} \\|\\| vars\\.${name} \\}\\}`, 'g');
+    const hits = eo.match(re) || [];
+    assert.ok(hits.length >= 3, `${name} should reach every EdgeOne deploy step, got ${hits.length}`);
+  }
+  assert.ok(!/DEPLOY_HEALTHCHECK_URL: \$\{\{ vars\.EO_/.test(eo), 'EO health URL must not be pre-resolved in YAML');
+  assert.ok(!eo.includes('EDGEONE_HEALTHCHECK_URL:'), 'legacy job-level EO health env left behind');
 });
 
 await check('B4 EdgeOne deploy verifies the downloaded artifact checksum before upload', () => {
@@ -181,6 +198,7 @@ await check('B9 build/deploy scripts and workflows stay English-only', () => {
     'scripts/verify-build.mjs',
     'scripts/verify-live.mjs',
     'scripts/lib/health-check.mjs',
+    'scripts/lib/health-url.mjs',
     'scripts/ci/build-aftermath.mjs',
     'scripts/ci/failure-digest.mjs',
     'scripts/ci/checks-report.mjs',
@@ -299,6 +317,62 @@ await check('H1 health probe accepts a healthy site and rejects a broken one', a
   assert.equal(broken.ok, false);
   assert.equal(broken.attempts, 2);
   assert.ok(broken.errors.length >= 2);
+});
+
+await check('H2 health probe headers are adaptive and optional content-type is tolerated', async () => {
+  assert.deepEqual(parseHeaderConfig(''), {});
+  assert.deepEqual(parseHeaderConfig('{"Authorization":"Bearer x","X-Test":"1"}'), {
+    Authorization: 'Bearer x',
+    'X-Test': '1',
+  });
+  assert.deepEqual(parseHeaderConfig('Authorization: Bearer x\n# comment\nX-Test: 1'), {
+    Authorization: 'Bearer x',
+    'X-Test': '1',
+  });
+  assert.throws(() => parseHeaderConfig('not-a-header'));
+  assert.throws(() => parseHeaderConfig('{"Bad Name":"x"}'));
+  const fetchWith = async (url, init = {}) => {
+    const p = new URL(url).pathname;
+    // Reject requests that carry the custom header, like an access proxy would.
+    if (init.headers && init.headers.authorization) return new Response('denied', { status: 403 });
+    if (p === '/') return new Response('<html><body>ok</body></html>', { status: 200 });
+    if (p === '/api/v4/site/ping') return Response.json({ code: 0, msg: '', data: '4.20.0' });
+    if (p === '/manifest.json') return Response.json({ name: 'Cloudreve', icons: [] });
+    return new Response('no', { status: 404 });
+  };
+  const plain = await checkLiveSite('https://pan.example.com', { fetchImpl: fetchWith, attempts: 1, log: () => {} });
+  assert.equal(plain.ok, true);
+  const adaptive = await checkLiveSite('https://pan.example.com', {
+    fetchImpl: fetchWith,
+    attempts: 1,
+    log: () => {},
+    headers: { authorization: 'Bearer token' },
+  });
+  assert.equal(adaptive.ok, true);
+  assert.deepEqual(adaptive.usedHeaders, ['index', 'ping', 'manifest']);
+});
+
+await check('H3 any single EO health URL variable works for either site', () => {
+  const onlyGol = { EO_GOL_HEALTHCHECK_URL: 'https://gol.example.com' };
+  assert.equal(resolveEdgeOneHealthUrl('china', onlyGol).url, 'https://gol.example.com');
+  assert.match(resolveEdgeOneHealthUrl('china', onlyGol).source, /only EO health URL configured/);
+  assert.equal(
+    resolveEdgeOneHealthUrl('global', { EO_GOL_HEALTHCHECK_URL: 'g', EO_HEALTHCHECK_URL: 'shared' }).url,
+    'g',
+  );
+  assert.equal(
+    resolveEdgeOneHealthUrl('china', { EO_CN_HEALTHCHECK_URL: 'cn', EO_HEALTHCHECK_URL: 'shared' }).url,
+    'cn',
+  );
+  assert.equal(
+    resolveEdgeOneHealthUrl('china', { EO_HEALTHCHECK_URL: 'shared', EO_GOL_HEALTHCHECK_URL: 'g' }).url,
+    'shared',
+  );
+  assert.equal(
+    resolveEdgeOneHealthUrl('global', { DEPLOY_HEALTHCHECK_URL: 'explicit', EO_GOL_HEALTHCHECK_URL: 'g' }).url,
+    'explicit',
+  );
+  assert.equal(resolveEdgeOneHealthUrl('china', {}).url, '');
 });
 
 console.log(`\n${pass} passed, ${fail} failed`);

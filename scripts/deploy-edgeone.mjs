@@ -38,7 +38,8 @@ import { createHash, createHmac } from 'node:crypto';
 import { appendFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkLiveSite } from './lib/health-check.mjs';
+import { checkLiveSite, parseHeaderConfig } from './lib/health-check.mjs';
+import { describeHealthUrlChoice, resolveEdgeOneHealthUrl } from './lib/health-url.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DRY = process.argv.includes('--dry-run');
@@ -56,7 +57,10 @@ const PROJECT_NAME = (process.env.EDGEONE_PROJECT || 'cloudreve-worker-edgeone')
 const ENV_SLUG = (process.env.EDGEONE_ENV || 'Production').trim();
 const REGION = (process.env.EDGEONE_REGION || 'global').trim();
 const PUBLISH_DIR = path.resolve(ROOT, process.env.EDGEONE_PUBLISH_DIR || 'edgeone-publish');
-const HEALTH_URL = (process.env.DEPLOY_HEALTHCHECK_URL || process.env.EDGEONE_HEALTHCHECK_URL || '').trim();
+// Resolved per region from EO_CN_/EO_GOL_/EO_HEALTHCHECK_URL; any single one
+// configured is enough (see scripts/lib/health-url.mjs).
+const HEALTH = resolveEdgeOneHealthUrl(REGION, process.env);
+const HEALTH_HEADERS_RAW = process.env.EO_HEALTHCHECK_HEADERS || process.env.DEPLOY_HEALTHCHECK_HEADERS || '';
 
 /** Best-effort GitHub step summary writer. */
 function writeSummary(...lines) {
@@ -325,9 +329,15 @@ async function main() {
   }
   console.log(`  project page: https://${REGION === 'china' ? 'console.cloud.tencent.com' : 'console.intl.cloud.tencent.com'}/edgeone/pages/project/${project.projectId}`);
 
-  if (HEALTH_URL) {
-    console.log(`> verifying live deployment at ${HEALTH_URL}...`);
-    const health = await checkLiveSite(HEALTH_URL, { attempts: 6, delayMs: 5000 });
+  if (HEALTH.url) {
+    console.log(`> verifying live deployment (${describeHealthUrlChoice(REGION, process.env)})...`);
+    let headers;
+    try {
+      headers = parseHeaderConfig(HEALTH_HEADERS_RAW);
+    } catch (e) {
+      die(`invalid health-check header config: ${e?.message || e}`);
+    }
+    const health = await checkLiveSite(HEALTH.url, { attempts: 6, delayMs: 5000, headers });
     if (!health.ok) {
       console.error(`health check failed after ${health.attempts} attempts: ${(health.errors || []).join('; ')}`);
       if (previousId && previousId !== deployed.deploymentId) {
@@ -348,13 +358,13 @@ async function main() {
     }
   } else {
     console.log('::warning::health check URL not configured - post-deploy probe and automatic revert are disabled');
-    console.log('::warning::set the repository Variable EO_HEALTHCHECK_URL (or EO_CN_HEALTHCHECK_URL / EO_GOL_HEALTHCHECK_URL) to enable them');
+    console.log('::warning::set any one of EO_HEALTHCHECK_URL / EO_CN_HEALTHCHECK_URL / EO_GOL_HEALTHCHECK_URL (Secret or Variable) to enable it');
     writeSummary(
       '## EdgeOne health check skipped',
       '',
       'No health check URL is configured. The artifact was deployed but not probed,',
       'so a broken release would not be reverted automatically.',
-      'Set `EO_HEALTHCHECK_URL` (or the per-site `EO_CN_HEALTHCHECK_URL` / `EO_GOL_HEALTHCHECK_URL`) to enable the probe.',
+      'Set any one of `EO_HEALTHCHECK_URL`, `EO_CN_HEALTHCHECK_URL` or `EO_GOL_HEALTHCHECK_URL` to enable the probe.',
     );
   }
 }

@@ -365,12 +365,6 @@ jobs:
       needs.artifact.result == 'success' &&
       needs.build.result == 'success' &&
       needs.checks-gate.result == 'success'
-    env:
-      # Post-deploy probe. Set the repository Variable DEPLOY_HEALTHCHECK_URL to
-      # the production site URL; the repo itself never contains the production
-      # domain. When unset, the probe and automatic rollback are skipped with a
-      # visible warning in the deploy summary.
-      DEPLOY_HEALTHCHECK_URL: ${{ vars.DEPLOY_HEALTHCHECK_URL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -429,6 +423,13 @@ jobs:
           DB_FAILOVER: ${{ vars.DB_FAILOVER }}
           # Left empty on purpose: setup-kv.mjs then reads the KV_COUNT file in the repo.
           KV_COUNT: ${{ vars.KV_COUNT }}
+          # Post-deploy probe. Both the Secret and Variable storage locations are
+          # accepted; the workflow never contains the production domain. Header
+          # config is optional (JSON object or "Name: value" lines) and the probe
+          # sends browser-like defaults either way. Unset URL = probe and
+          # automatic rollback skipped with a visible warning.
+          DEPLOY_HEALTHCHECK_URL: ${{ secrets.DEPLOY_HEALTHCHECK_URL || vars.DEPLOY_HEALTHCHECK_URL }}
+          DEPLOY_HEALTHCHECK_HEADERS: ${{ secrets.DEPLOY_HEALTHCHECK_HEADERS || vars.DEPLOY_HEALTHCHECK_HEADERS }}
         run: node scripts/deploy.mjs
 
   # ---------------------------------------------------------------------------
@@ -453,9 +454,6 @@ jobs:
       needs.artifact.result == 'success' &&
       needs.build.result == 'success' &&
       needs.checks-gate.result == 'success'
-    env:
-      # Optional post-deploy probe; set the EO_HEALTHCHECK_URL variable to enable.
-      EDGEONE_HEALTHCHECK_URL: ${{ vars.EO_HEALTHCHECK_URL }}
     steps:
       # Checkout is mandatory: npm ci reads package.json / package-lock.json and
       # deploy-edgeone.mjs needs @edgeone/makers-sdk. This job used to skip entirely
@@ -563,7 +561,13 @@ jobs:
           EDGEONE_PROJECT: ${{ vars.EDGEONE_PROJECT }}
           EDGEONE_ENV: ${{ vars.EDGEONE_ENV }}
           EDGEONE_REGION: china
-          DEPLOY_HEALTHCHECK_URL: ${{ vars.EO_CN_HEALTHCHECK_URL || vars.EO_HEALTHCHECK_URL }}
+          # All three EO health URL names are passed raw: the deploy script
+          # picks the site-specific one, then the shared one, then the only one
+          # configured among the three - so binding just one is enough.
+          EO_HEALTHCHECK_URL: ${{ secrets.EO_HEALTHCHECK_URL || vars.EO_HEALTHCHECK_URL }}
+          EO_CN_HEALTHCHECK_URL: ${{ secrets.EO_CN_HEALTHCHECK_URL || vars.EO_CN_HEALTHCHECK_URL }}
+          EO_GOL_HEALTHCHECK_URL: ${{ secrets.EO_GOL_HEALTHCHECK_URL || vars.EO_GOL_HEALTHCHECK_URL }}
+          EO_HEALTHCHECK_HEADERS: ${{ secrets.EO_HEALTHCHECK_HEADERS || vars.EO_HEALTHCHECK_HEADERS }}
         run: node scripts/deploy-edgeone.mjs
 
       - name: Deploy to EdgeOne (International)
@@ -589,8 +593,14 @@ jobs:
           EDGEONE_PROJECT: ${{ vars.EDGEONE_PROJECT }}
           EDGEONE_ENV: ${{ vars.EDGEONE_ENV }}
           EDGEONE_REGION: global
-          DEPLOY_HEALTHCHECK_URL: ${{ vars.EO_GOL_HEALTHCHECK_URL || vars.EO_HEALTHCHECK_URL }}
           CN_OUTCOME: ${{ steps.deploy-cn.outcome }}
+          # All three EO health URL names are passed raw: the deploy script
+          # picks the site-specific one, then the shared one, then the only one
+          # configured among the three - so binding just one is enough.
+          EO_HEALTHCHECK_URL: ${{ secrets.EO_HEALTHCHECK_URL || vars.EO_HEALTHCHECK_URL }}
+          EO_CN_HEALTHCHECK_URL: ${{ secrets.EO_CN_HEALTHCHECK_URL || vars.EO_CN_HEALTHCHECK_URL }}
+          EO_GOL_HEALTHCHECK_URL: ${{ secrets.EO_GOL_HEALTHCHECK_URL || vars.EO_GOL_HEALTHCHECK_URL }}
+          EO_HEALTHCHECK_HEADERS: ${{ secrets.EO_HEALTHCHECK_HEADERS || vars.EO_HEALTHCHECK_HEADERS }}
         run: |
           code=0
           node scripts/deploy-edgeone.mjs || code=$?
@@ -625,7 +635,13 @@ jobs:
           EDGEONE_PROJECT: ${{ vars.EDGEONE_PROJECT }}
           EDGEONE_ENV: ${{ vars.EDGEONE_ENV }}
           EDGEONE_REGION: china
-          DEPLOY_HEALTHCHECK_URL: ${{ vars.EO_CN_HEALTHCHECK_URL || vars.EO_HEALTHCHECK_URL }}
+          # All three EO health URL names are passed raw: the deploy script
+          # picks the site-specific one, then the shared one, then the only one
+          # configured among the three - so binding just one is enough.
+          EO_HEALTHCHECK_URL: ${{ secrets.EO_HEALTHCHECK_URL || vars.EO_HEALTHCHECK_URL }}
+          EO_CN_HEALTHCHECK_URL: ${{ secrets.EO_CN_HEALTHCHECK_URL || vars.EO_CN_HEALTHCHECK_URL }}
+          EO_GOL_HEALTHCHECK_URL: ${{ secrets.EO_GOL_HEALTHCHECK_URL || vars.EO_GOL_HEALTHCHECK_URL }}
+          EO_HEALTHCHECK_HEADERS: ${{ secrets.EO_HEALTHCHECK_HEADERS || vars.EO_HEALTHCHECK_HEADERS }}
         run: node scripts/deploy-edgeone.mjs
 
       - name: Deploy to EdgeOne (API Token)
@@ -636,7 +652,10 @@ jobs:
           EDGEONE_PROJECT: ${{ vars.EDGEONE_PROJECT }}
           EDGEONE_ENV: ${{ vars.EDGEONE_ENV }}
           EDGEONE_REGION: ${{ vars.EDGEONE_REGION }}
-          DEPLOY_HEALTHCHECK_URL: ${{ vars.EO_HEALTHCHECK_URL }}
+          EO_HEALTHCHECK_URL: ${{ secrets.EO_HEALTHCHECK_URL || vars.EO_HEALTHCHECK_URL }}
+          EO_CN_HEALTHCHECK_URL: ${{ secrets.EO_CN_HEALTHCHECK_URL || vars.EO_CN_HEALTHCHECK_URL }}
+          EO_GOL_HEALTHCHECK_URL: ${{ secrets.EO_GOL_HEALTHCHECK_URL || vars.EO_GOL_HEALTHCHECK_URL }}
+          EO_HEALTHCHECK_HEADERS: ${{ secrets.EO_HEALTHCHECK_HEADERS || vars.EO_HEALTHCHECK_HEADERS }}
         run: node scripts/deploy-edgeone.mjs
 
   # ---------------------------------------------------------------------------

@@ -25,7 +25,7 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { decideR2Binding, stripR2Binding, addR2Binding, R2_BUCKET as BIND_BUCKET } from './lib/r2-binding.mjs';
-import { checkLiveSite } from './lib/health-check.mjs';
+import { checkLiveSite, parseHeaderConfig } from './lib/health-check.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TOML_PATH = path.join(ROOT, 'wrangler.toml');
@@ -387,7 +387,14 @@ if (SKIP_HEALTH || !process.env.DEPLOY_HEALTHCHECK_URL?.trim()) {
     );
   }
 } else {
-  const health = await checkLiveSite(process.env.DEPLOY_HEALTHCHECK_URL, { attempts: 6, delayMs: 5000 });
+  let headers;
+  try {
+    headers = parseHeaderConfig(process.env.DEPLOY_HEALTHCHECK_HEADERS || process.env.HEALTHCHECK_HEADERS || '');
+  } catch (e) {
+    console.error(`FAILED: invalid health-check header config: ${e?.message || e}`);
+    process.exit(1);
+  }
+  const health = await checkLiveSite(process.env.DEPLOY_HEALTHCHECK_URL, { attempts: 6, delayMs: 5000, headers });
   if (!health.ok) {
     console.error(`health check failed after ${health.attempts} attempts: ${(health.errors || []).join('; ')}`);
     if (previousVersion) {

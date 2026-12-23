@@ -5,7 +5,7 @@
 // Usage:
 //   node scripts/verify-live.mjs https://pan.example.com
 //   node scripts/verify-live.mjs https://pan.example.com --attempts 8 --delay 4000
-import { checkLiveSite, normalizeBaseUrl } from './lib/health-check.mjs';
+import { checkLiveSite, normalizeBaseUrl, parseHeaderConfig } from './lib/health-check.mjs';
 
 const args = process.argv.slice(2);
 const positional = args.filter((a) => !a.startsWith('--'));
@@ -33,7 +33,15 @@ try {
   process.exit(2);
 }
 
-const result = await checkLiveSite(base, { attempts, delayMs });
+let headers;
+try {
+  headers = parseHeaderConfig(process.env.DEPLOY_HEALTHCHECK_HEADERS || process.env.EO_HEALTHCHECK_HEADERS || '');
+} catch (e) {
+  console.error(`invalid health-check header config: ${e?.message || e}`);
+  process.exit(2);
+}
+
+const result = await checkLiveSite(base, { attempts, delayMs, headers });
 if (!result.ok) {
   console.error(`health check failed after ${result.attempts} attempts: ${(result.errors || []).join('; ')}`);
   process.exit(1);

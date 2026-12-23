@@ -354,7 +354,10 @@ Variables（不是 Secret）里可选：
 | `EDGEONE_PROJECT` | 项目名，默认 `cloudreve-worker-edgeone` |
 | `EDGEONE_ENV` | 环境 slug，默认 `Production` |
 | `DEPLOY_HEALTHCHECK_URL` | Cloudflare 部署后的只读探测地址，填自己站点的公网地址（仓库里不写生产域名）；不填则跳过探测。探测失败会自动 `wrangler rollback` 到上一个版本 |
-| `EO_HEALTHCHECK_URL` / `EO_CN_HEALTHCHECK_URL` / `EO_GOL_HEALTHCHECK_URL` | EdgeOne 部署后的探测地址（可分别覆盖国内/国际站）；不填则跳过探测。探测失败会自动 `revert` 到上一个生产部署 |
+| `EO_HEALTHCHECK_URL` / `EO_CN_HEALTHCHECK_URL` / `EO_GOL_HEALTHCHECK_URL` | EdgeOne 部署后的探测地址：国内站优先 `EO_CN_HEALTHCHECK_URL`、国际站优先 `EO_GOL_HEALTHCHECK_URL`，都没有则用 `EO_HEALTHCHECK_URL`；**三个只配一个也能用**（会套到实际部署的站点上）。不填则跳过探测。探测失败会自动 `revert` 到上一个生产部署 |
+| `DEPLOY_HEALTHCHECK_HEADERS` / `EO_HEALTHCHECK_HEADERS` | 可选，探测请求附带的额外请求头，JSON 对象或每行 `Name: value`。不配就不带；配了探测会先带这些头、失败再自动退回不带，站点要不要请求头都能过 |
+
+以上健康检查相关的名字 **Secret 和 Variable 都可以**（CI 读取时 `secrets.X || vars.X`，两处填一处即可）。
 
 EdgeOne 项目必须是「直接上传」类型。绑着 Git 集成的项目，push 会在平台上再构建一次，可能把这次上传的内容覆盖回旧版。
 
