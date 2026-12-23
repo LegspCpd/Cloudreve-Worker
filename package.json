@@ -137,16 +137,19 @@
   "dependencies": {
     "@neondatabase/serverless": "^1.2.2",
     "hashids": "^2.3.0",
-    "hono": "^5.0.2",
+    "hono": "^5.0.5",
     "postgres": "^4.3.0"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261210.1",
-    "@edgeone/makers-sdk": "^0.5.0",
-    "@electric-sql/pglite": "^0.6.3",
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "@edgeone/makers-sdk": "^0.5.5",
+    "@electric-sql/pglite": "^0.6.4",
     "@types/node": "^24.19.4",
-    "typescript": "^7.0.2",
-    "wrangler": "^4.172.1"
+    "typescript": "^7.1.2",
+    "wrangler": "^4.177.0"
+  },
+  "overrides": {
+    "minimatch": "^11.0.22"
   },
   "cloudflare": {
     "bindings": {
