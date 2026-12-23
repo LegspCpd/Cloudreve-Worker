@@ -358,8 +358,11 @@ jobs:
       needs.build.result == 'success' &&
       needs.checks-gate.result == 'success'
     env:
-      # Post-deploy probe; defaults to the production domain, override with a repo Variable.
-      DEPLOY_HEALTHCHECK_URL: ${{ vars.DEPLOY_HEALTHCHECK_URL || 'https://pan.legspcpd.top' }}
+      # Post-deploy probe. Set the repository Variable DEPLOY_HEALTHCHECK_URL to
+      # the production site URL; the repo itself never contains the production
+      # domain. When unset, the probe and automatic rollback are skipped with a
+      # visible warning in the deploy summary.
+      DEPLOY_HEALTHCHECK_URL: ${{ vars.DEPLOY_HEALTHCHECK_URL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

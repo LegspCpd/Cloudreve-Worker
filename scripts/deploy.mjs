@@ -21,7 +21,7 @@
  * exits non-zero.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { decideR2Binding, stripR2Binding, addR2Binding, R2_BUCKET as BIND_BUCKET } from './lib/r2-binding.mjs';
@@ -33,6 +33,17 @@ const WORKER_NAME = 'cloudreve-worker';
 const R2_BUCKET = 'cloudreve-worker';
 const WRANGLER_ENTRY = path.join(ROOT, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
 const SKIP_HEALTH = process.argv.includes('--no-health-check');
+
+/** Best-effort GitHub step summary writer. */
+function writeSummary(...lines) {
+  const target = process.env.GITHUB_STEP_SUMMARY;
+  if (!target) return;
+  try {
+    appendFileSync(target, `${lines.join('\n')}\n`);
+  } catch {
+    /* summary is informational only */
+  }
+}
 
 /** Prefix used by setup-kv.mjs for placeholder IDs still awaiting provisioning. */
 const KV_PLACEHOLDER_MARK = 'REPLACE_WITH_YOUR_KV';
@@ -362,7 +373,19 @@ if (process.env.KV_PURGE_AFTER_DEPLOY !== '0') {
 
 console.log('[7/7] verifying live deployment...');
 if (SKIP_HEALTH || !process.env.DEPLOY_HEALTHCHECK_URL?.trim()) {
-  console.log('  health check skipped (DEPLOY_HEALTHCHECK_URL not set or --no-health-check)');
+  const why = SKIP_HEALTH ? '--no-health-check' : 'DEPLOY_HEALTHCHECK_URL not set';
+  console.log(`  health check skipped (${why})`);
+  if (!SKIP_HEALTH) {
+    console.log('::warning::DEPLOY_HEALTHCHECK_URL is not configured - post-deploy health check and automatic rollback are disabled');
+    console.log('::warning::set the repository Variable DEPLOY_HEALTHCHECK_URL to the public site URL to enable them');
+    writeSummary(
+      '## Cloudflare health check skipped',
+      '',
+      '`DEPLOY_HEALTHCHECK_URL` is not configured. The Worker was deployed but not probed,',
+      'so a broken release would not be rolled back automatically.',
+      'Set the repository Variable `DEPLOY_HEALTHCHECK_URL` to the public site URL to enable the probe.',
+    );
+  }
 } else {
   const health = await checkLiveSite(process.env.DEPLOY_HEALTHCHECK_URL, { attempts: 6, delayMs: 5000 });
   if (!health.ok) {

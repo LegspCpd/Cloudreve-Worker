@@ -76,7 +76,7 @@ await check('B3 deploy jobs scope secrets to the deploy step only', () => {
   }
   const cf = jobBlock(ci, 'deploy-cloudflare');
   const cfHeader = cf.slice(0, cf.indexOf('    steps:'));
-  assert.match(cfHeader, /DEPLOY_HEALTHCHECK_URL: \$\{\{ vars\.DEPLOY_HEALTHCHECK_URL \|\| 'https:\/\/pan\.legspcpd\.top' \}\}/);
+  assert.match(cfHeader, /DEPLOY_HEALTHCHECK_URL: \$\{\{ vars\.DEPLOY_HEALTHCHECK_URL \}\}/);
   const deployStep = cf.slice(cf.indexOf('name: Deploy (auto reuse/create KV'));
   assert.match(deployStep, /CLOUDFLARE_API_TOKEN: \$\{\{ secrets\.CLOUDFLARE_API_TOKEN \}\}/);
   assert.match(deployStep, /DATABASE_URL: \$\{\{ secrets\.DATABASE_URL \}\}/);

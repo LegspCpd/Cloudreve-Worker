@@ -35,7 +35,7 @@
  * Usage: node scripts/deploy-edgeone.mjs [--dry-run]
  */
 import { createHash, createHmac } from 'node:crypto';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkLiveSite } from './lib/health-check.mjs';
@@ -57,6 +57,17 @@ const ENV_SLUG = (process.env.EDGEONE_ENV || 'Production').trim();
 const REGION = (process.env.EDGEONE_REGION || 'global').trim();
 const PUBLISH_DIR = path.resolve(ROOT, process.env.EDGEONE_PUBLISH_DIR || 'edgeone-publish');
 const HEALTH_URL = (process.env.DEPLOY_HEALTHCHECK_URL || process.env.EDGEONE_HEALTHCHECK_URL || '').trim();
+
+/** Best-effort GitHub step summary writer. */
+function writeSummary(...lines) {
+  const target = process.env.GITHUB_STEP_SUMMARY;
+  if (!target) return;
+  try {
+    appendFileSync(target, `${lines.join('\n')}\n`);
+  } catch {
+    /* summary is informational only */
+  }
+}
 
 function die(msg) {
   console.error(`FAILED: ${msg}`);
@@ -335,6 +346,16 @@ async function main() {
       }
       process.exit(1);
     }
+  } else {
+    console.log('::warning::health check URL not configured - post-deploy probe and automatic revert are disabled');
+    console.log('::warning::set the repository Variable EO_HEALTHCHECK_URL (or EO_CN_HEALTHCHECK_URL / EO_GOL_HEALTHCHECK_URL) to enable them');
+    writeSummary(
+      '## EdgeOne health check skipped',
+      '',
+      'No health check URL is configured. The artifact was deployed but not probed,',
+      'so a broken release would not be reverted automatically.',
+      'Set `EO_HEALTHCHECK_URL` (or the per-site `EO_CN_HEALTHCHECK_URL` / `EO_GOL_HEALTHCHECK_URL`) to enable the probe.',
+    );
   }
 }
 
