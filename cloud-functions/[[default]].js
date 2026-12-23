@@ -3091,9 +3091,9 @@ API \u5165\u53E3\uFF1A/api/v4/site/ping
   if (!('serviceWorker' in navigator) || !navigator.serviceWorker.getRegistration) return;
   setTimeout(function () {
     var root = document.getElementById('root');
-    if (root && root.childElementCount > 0) return; // \u5E94\u7528\u6B63\u5E38\u8D77\u6765\u4E86
+    if (root && root.childElementCount > 0) return; // app booted normally
     navigator.serviceWorker.getRegistration().then(function (reg) {
-      if (!reg || !reg.waiting) return; // \u6CA1\u6709\u5F85\u6FC0\u6D3B\u7684\u65B0\u7248\u672C\u5C31\u4E0D\u52A8
+      if (!reg || !reg.waiting) return; // no waiting version - leave the page alone
       sessionStorage.setItem(KEY, '1');
       reg.waiting.postMessage({ type: 'SKIP_WAITING' });
       // \u4E0D\u7528\u7B49 controllerchange\uFF1Asw.js \u6CA1\u5F00 clientsClaim\uFF0C\u73B0\u6709\u9875\u9762\u4E0D\u4F1A\u7ACB\u523B\u6362
