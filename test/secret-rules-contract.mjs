@@ -71,7 +71,7 @@ check('inline allow marker suppresses a single line only', () => {
   ].join('\n');
   const found = hits(text);
   assert.equal(found.length, 1);
-  assert.equal(found[0].line, 2);
+  assert.match(found[0].line, /const b =/);
 });
 
 check('heuristic catches credential env assignment', () => {

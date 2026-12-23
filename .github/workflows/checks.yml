@@ -480,7 +480,7 @@ jobs:
         # Generated bundles and test fixtures are excluded to keep findings
         # actionable. Non-zero exit just means findings; only an empty report fails.
         run: |
-          pip install --quiet semgrep==1.190.0
+          pipx install semgrep==1.190.0
           semgrep scan \
             --config p/security-audit \
             --config p/owasp-top-ten \
