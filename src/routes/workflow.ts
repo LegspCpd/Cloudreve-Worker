@@ -461,7 +461,7 @@ workflowRoutes.post('/rebuildFtsIndex', async (c) => {
       } catch (e) {
         // 单个文件失败不中断重建 —— 与上游一致（计数后继续）
         state.failed += 1;
-        console.error(`rebuild FTS: failed to index file ${file.id}`, e);
+        console.error('rebuild FTS: failed to index file %s', file.id, e);
       }
     }
 

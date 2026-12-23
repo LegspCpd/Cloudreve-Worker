@@ -58,6 +58,7 @@ import { publish } from './events';
 import { ensureAuditTables } from '../db/auditTables';
 import { kvFor } from '../lib/kvRouter';
 import { bumpAuthEpoch } from '../lib/edgeCacheAuth';
+import { compileUserPattern, testUserPattern } from '../lib/safeRegex';
 
 const SESSION_PREFIX = 'upload_session:';
 /** 原版 uploadSentinelCheckMargin = 5 分钟 */
@@ -465,13 +466,10 @@ export class UploadService {
     }
 
     if (settings.file_regexp) {
-      let re: RegExp;
-      try {
-        re = new RegExp(settings.file_regexp);
-      } catch {
-        re = /^$/;
-      }
-      const matches = re.test(name);
+      // 策略里的正则是管理员填的，但主体（文件名）是上传者可控的：编译和执行
+      // 都走上限版本，否则一条 `(a+)+$` 就能让每次上传烧穿 CPU 预算。
+      const re = compileUserPattern(settings.file_regexp);
+      const matches = re ? testUserPattern(re, name) : false;
       if (settings.is_name_regexp_deny_list ? matches : !matches) {
         throw new AppError(CodeFileTypeNotAllowed, 'File name is not allowed by this policy');
       }

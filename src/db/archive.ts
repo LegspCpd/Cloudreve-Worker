@@ -156,7 +156,7 @@ export async function archiveAcrossDatabases(
     } catch (e) {
       // 单库失败不影响其他库；归档不是业务必需路径。但记一下，便于排障
       // —— 归档是「只增不改」的凭证，静默丢失比报错更危险。
-      console.error(`archiveAcrossDatabases: write to db #${i + 1} failed`, e);
+      console.error('archiveAcrossDatabases: write to db #%d failed', i + 1, e);
     }
   }
   return ok;

@@ -140,7 +140,7 @@ export function logAudit(
   const type = TYPE_IDS[name];
   const repo = new AuditRepo(ctx.env);
   const p = repo.create({ user_id: userId, type, meta }).catch((e) => {
-    console.error(`audit log ${name} failed:`, e);
+    console.error('audit log %s failed:', name, e);
   });
   ctx.waitUntil?.(p);
 }
@@ -159,6 +159,6 @@ export function logAuditByEnv(
   const type = TYPE_IDS[name];
   const p = new AuditRepo(env)
     .create({ user_id: userId, type, meta })
-    .catch((e) => console.error(`audit log ${name} failed:`, e));
+    .catch((e) => console.error('audit log %s failed:', name, e));
   waitUntil?.(p);
 }

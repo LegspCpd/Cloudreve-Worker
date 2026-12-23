@@ -314,12 +314,13 @@ if (previousVersion) console.log(`  previous Worker version: ${previousVersion}`
 
 console.log('[4/7] publishing Worker...');
 {
-  // `--minify`：Workers 冷启动要下载并解析整个脚本，体积是冷启动的主要成本。
-  // 实测（wrangler 4.173）：index.js 1.96 MB / gzip 512 KB → 1.04 MB / gzip 333 KB。
-  // 顺带把 3 MB（免费档）单脚本上限的余量从 1 MB 拉到 2 MB。EdgeOne / ESA 的
-  // 构建脚本本来就开了 minify，这里只是把 Cloudflare 对齐。
-  // ⚠️ 不能写成 wrangler.toml 的 `[build] minify`：v4 已删掉这个字段，会报
-  // "Unexpected fields found in build field" 并静默忽略。
+  // `--minify`: a Worker cold start downloads and parses the whole script, so
+  // size is the dominant cost. Measured on wrangler 4.173: index.js went from
+  // 1.96 MB / gzip 512 KB to 1.04 MB / gzip 333 KB, which also moves the
+  // headroom under the 3 MB free-plan single-script limit from 1 MB to 2 MB.
+  // The EdgeOne / ESA build scripts already minify; this just aligns Cloudflare.
+  // Do NOT move this into wrangler.toml as `[build] minify`: v4 dropped the
+  // field, so it warns "Unexpected fields found in build field" and ignores it.
   const args = ['deploy', '--minify'];
   for (const key of ['SITE_URL', 'FRONTEND_URL']) {
     const v = process.env[key];

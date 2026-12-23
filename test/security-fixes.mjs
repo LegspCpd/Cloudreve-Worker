@@ -501,5 +501,58 @@ check('A1 agent 递归有深度上限', agentSrc.includes('MAX_WALK_DEPTH') && a
   check('A2 新建文件按父目录校验后放行', resolveInRoot('sub/new.txt').startsWith(rootDir));
 }
 
+// ---------------------------------------------------------------------------
+// Semgrep `--config auto` 告警（code scanning 的 semgrep 类别）
+// 1 error + 4 warning：动态正则 3 处、原型链遍历 1 处、误报 1 处
+// ---------------------------------------------------------------------------
+const safeRegexOut = path.join(tmp, 'saferegex.mjs');
+await esbuild.build({
+  entryPoints: [path.join(ROOT, 'src/lib/safeRegex.ts')],
+  bundle: true, format: 'esm', platform: 'node', target: 'node22', outfile: safeRegexOut, logLevel: 'silent',
+});
+const { compileUserPattern, testUserPattern, MAX_PATTERN_LENGTH } = await import(`file://${safeRegexOut}?v=${Date.now()}`);
+
+// 灾难性回溯的几个经典形状必须编译失败
+for (const evil of ['(a+)+$', '(a*)*b', '([a-z]+){2,}', 'a**', 'x'.repeat(MAX_PATTERN_LENGTH + 1)]) {
+  check(`R1 拒绝回溯爆炸/超长正则 ${JSON.stringify(evil.slice(0, 12))}`, compileUserPattern(evil) === null);
+}
+check('R1 非法正则返回 null', compileUserPattern('[unclosed') === null);
+check('R1 非字符串返回 null', compileUserPattern(undefined) === null && compileUserPattern(42) === null);
+// 正常规则不能被误伤
+check('R1 ^\\.(pdf|docx)$ 可用', testUserPattern(compileUserPattern('^\\.(pdf|docx)$'), '.pdf') === true);
+check('R1 (ab)+ 可用（组内无嵌套量词）', compileUserPattern('(ab)+') !== null);
+check('R1 ^(.+)$ 可用', compileUserPattern('^(.+)$') !== null);
+check('R1 主体超长时截断而不是整段回溯',
+  testUserPattern(compileUserPattern('^a+$'), 'a'.repeat(200_000)) === true);
+check('R1 上传策略走上限版本', read('src/services/upload.ts').includes('compileUserPattern(settings.file_regexp)')
+  && read('src/services/upload.ts').includes('testUserPattern(re, name)'));
+
+// 动态正则：属性名/标签名改成静态表
+const noDynamicRegExp = (src) => !src.split('\n').some((l) => !/^\s*(\/\/|\*)/.test(l) && /new RegExp\(/.test(l));
+check('R2 WOPI 属性解析不再拼正则', noDynamicRegExp(read('src/routes/admin.ts'))
+  && read('src/routes/admin.ts').includes('WOPI_ATTRS'));
+check('R2 S3 列表标签解析不再拼正则', noDynamicRegExp(read('src/storage/s3.ts'))
+  && read('src/storage/s3.ts').includes('LIST_ITEM_TAGS'));
+
+// 原型链：模板路径只能走自有属性
+const mailOut = path.join(tmp, 'mail.mjs');
+// smtp.ts 顶层 `import { connect } from 'cloudflare:sockets'`，Node 加载不了这个
+// scheme；模板渲染跟 socket 无关，用一个只会在被调用时抛错的桩替掉。
+const socketStub = path.join(tmp, 'cf-sockets-stub.mjs');
+writeFileSync(socketStub, 'export const connect = () => { throw new Error("cf:sockets stub"); };\n');
+await esbuild.build({
+  entryPoints: [path.join(ROOT, 'src/services/mail.ts')],
+  bundle: true, format: 'esm', platform: 'node', target: 'node22', outfile: mailOut, logLevel: 'silent',
+  alias: { 'cloudflare:sockets': socketStub, 'cloudflare:workers': socketStub },
+});
+const { renderTemplate } = await import(`file://${mailOut}?v=${Date.now()}`);
+check('R3 正常占位符仍然渲染', renderTemplate('hi {{ .user.name }}', { user: { name: 'a' } }) === 'hi a');
+check('R3 取不到的字段渲染成空串', renderTemplate('[{{ .user.nope }}]', { user: {} }) === '[]');
+check('R3 __proto__ 被挡', renderTemplate('[{{ .__proto__.x }}]', {}) === '[]');
+check('R3 constructor 被挡', renderTemplate('[{{ .constructor.constructor }}]', {}) === '[]');
+check('R3 冒充自有属性也不行', renderTemplate('[{{ .a.constructor }}]', { a: { b: 1 } }) === '[]');
+check('R3 原型上的继承属性不可见', renderTemplate('[{{ .toString }}]', { a: 1 }) === '[]');
+
+
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);

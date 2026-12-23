@@ -29,6 +29,9 @@ interface MailTemplateEntry {
   body: string;
 }
 
+/** 占位符路径里不允许出现的原型关键字。 */
+const BLOCKED_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
+
 /**
  * 全部邮件模板设置键。上游开源版只有激活 / 重置两个；「支付收据」与
  * 「存储配额超出」在原版是 Pro 闭源功能 —— 边缘版已实现对应业务
@@ -52,7 +55,12 @@ export function renderTemplate(template: string, data: Record<string, unknown>):
     let current: unknown = data;
     for (const segment of path.split('.')) {
       if (current === null || typeof current !== 'object') return '';
-      current = (current as Record<string, unknown>)[segment];
+      // 模板是管理员贴进来的文本，`{{ .constructor.constructor }}` 这类路径不该
+      // 顺着原型链爬出数据对象；只走自有属性，并显式挡掉三个原型关键字。
+      if (BLOCKED_SEGMENTS.has(segment)) return '';
+      const own = Object.getOwnPropertyDescriptor(current, segment);
+      if (!own) return '';
+      current = own.value;
     }
     if (current === undefined || current === null) return '';
     if (current instanceof Date) return current.toISOString();

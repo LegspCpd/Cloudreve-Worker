@@ -684,8 +684,15 @@ export class S3CompatibleDriver implements StorageDriver {
         .replace(/&#(\d+);/g, (_, d: string) => String.fromCodePoint(Number(d)))
         .replace(/&amp;/g, '&');
 
-    const pick = (block: string, tag: string): string =>
-      decodeEntities(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(block)?.[1] ?? '');
+    // 标签名固定三个，用静态表代替拼正则：`new RegExp(`<${tag}>…`)` 一旦
+    // 有调用方传进 `.*` 之类的字符串就会退化成跨结点匹配。
+    const LIST_ITEM_TAGS = {
+      Key: /<Key>([\s\S]*?)<\/Key>/,
+      Size: /<Size>([\s\S]*?)<\/Size>/,
+      LastModified: /<LastModified>([\s\S]*?)<\/LastModified>/,
+    } as const;
+    const pick = (block: string, tag: keyof typeof LIST_ITEM_TAGS): string =>
+      decodeEntities(LIST_ITEM_TAGS[tag].exec(block)?.[1] ?? '');
 
     const keys: { key: string; size: number; lastModified: Date }[] = [];
     const contentsRe = /<Contents>([\s\S]*?)<\/Contents>/g;

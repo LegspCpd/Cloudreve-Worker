@@ -395,12 +395,15 @@ function davLockRealm(c: AppRequest): string {
 // XML 工具
 // ---------------------------------------------------------------------------
 
+const XML_ESCAPES: Record<string, string> = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+};
+
 function escapeXml(s: string): string {
-  return s
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;');
+  return s.replace(/[&<>"]/g, (ch) => XML_ESCAPES[ch]!);
 }
 
 /** RFC 1123（HTTP-date）。 */

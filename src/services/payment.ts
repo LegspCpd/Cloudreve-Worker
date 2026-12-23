@@ -471,7 +471,7 @@ export class PaymentService {
         await this.fulfillOrder(order.order_no, order.fulfillment_key ?? `retry:${order.id}`);
         done += 1;
       } catch (e) {
-        console.error(`payment fulfillment retry failed for ${order.order_no}:`, e instanceof Error ? e.message : e);
+        console.error('payment fulfillment retry failed for %s:', order.order_no, e instanceof Error ? e.message : e);
       }
     }
     return done;
