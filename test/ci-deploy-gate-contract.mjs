@@ -59,7 +59,7 @@ for (const name of ['deploy-cloudflare', 'deploy-edgeone']) {
 
   check(`T5 ${name} requires main ref and successful gate/build`, () => {
     const d = job(name);
-    const cond = /if: >-([\s\S]*?)\n    env:/.exec(d);
+    const cond = /if: >-([\s\S]*?)\n    (?:env:|steps:)/.exec(d);
     assert.ok(cond, `${name} missing folded if condition`);
     const expr = cond[1].replace(/\s+/g, ' ').trim();
     // always() is required so a skipped PR-only artifact job cannot propagate
