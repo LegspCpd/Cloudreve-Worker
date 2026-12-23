@@ -378,5 +378,14 @@ await check('H3 any single EO health URL variable works for either site', () => 
   assert.equal(resolveEdgeOneHealthUrl('china', {}).url, '');
 });
 
+await check('B12 EdgeOne fallback steps stay reachable after a failed deploy step', () => {
+  const eo = jobBlock(ci, 'deploy-edgeone');
+  const intl = eo.slice(eo.indexOf('id: deploy-intl'), eo.indexOf('name: Fallback - retry China deploy'));
+  assert.match(intl, /if: >-[\s\S]*always\(\)[\s\S]*steps\.deploy-cn\.outcome == 'failure'/, 'intl fallback needs always()');
+  assert.match(intl, /steps\.verify-artifact\.outcome == 'success'/);
+  const retry = eo.slice(eo.indexOf('name: Fallback - retry China deploy'));
+  assert.match(retry, /always\(\)/, 'China retry needs always()');
+});
+
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);

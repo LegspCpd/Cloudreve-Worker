@@ -544,6 +544,7 @@ jobs:
       # Verifies the downloaded artifact against the manifest produced by the
       # build job: any missing, extra or modified file aborts before upload.
       - name: Verify downloaded artifact
+        id: verify-artifact
         if: steps.creds.outputs.cn == 'true' || steps.creds.outputs.intl == 'true' || steps.creds.outputs.token == 'true'
         run: node scripts/verify-build.mjs --dir edgeone-publish --verify-manifest edgeone-publish.sha256
 
@@ -584,7 +585,14 @@ jobs:
         # that can see the workspace but gets rejected by CAM on the deploy
         # API (sub-account without Makers permission) is a common setup state.
         # Failure degrades to a warning + summary.
-        if: steps.creds.outputs.intl == 'true' && steps.deploy-cn.outcome != 'success'
+        # `always()` is required: without a status function GitHub implicitly
+        # ANDs the condition with success(), so a failed China step would skip
+        # this fallback instead of running it.
+        if: >-
+          always() &&
+          steps.creds.outputs.intl == 'true' &&
+          steps.verify-artifact.outcome == 'success' &&
+          (steps.deploy-cn.outcome == 'failure' || steps.deploy-cn.outcome == 'skipped')
         continue-on-error: true
         env:
           EO_ID: ${{ secrets.EO_GOL_ID }}
@@ -626,6 +634,8 @@ jobs:
         # Also retry when international credentials are not configured and the
         # international step was skipped after a failed China deploy.
         if: >-
+          always() &&
+          steps.verify-artifact.outcome == 'success' &&
           (steps.deploy-intl.outcome == 'failure' || steps.deploy-intl.outcome == 'skipped') &&
           steps.deploy-cn.outcome == 'failure'
         env:
