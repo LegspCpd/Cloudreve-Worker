@@ -87,7 +87,7 @@ jobs:
     name: Unit & contract tests
     if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -474,11 +474,26 @@ jobs:
           python-version: '3.12'
 
       - name: Scan
-        # `--config auto` pulls the registry rules for whichever languages it
-        # finds. Non-zero exit just means findings; only an empty report fails.
+        # `--config auto` pulls the registry rules for the detected languages;
+        # the explicit packs add OWASP, security-audit, TypeScript and CI rules.
+        # Generated bundles and test fixtures are excluded to keep findings
+        # actionable; --metrics=off disables registry telemetry.
+        # Non-zero exit just means findings; only an empty report fails.
         run: |
           pip install --quiet semgrep
-          semgrep scan --config auto --sarif --output semgrep.sarif --quiet || true
+          semgrep scan \
+            --config auto \
+            --config p/security-audit \
+            --config p/owasp-top-ten \
+            --config p/typescript \
+            --config p/ci \
+            --metrics=off \
+            --exclude 'frontend/**' \
+            --exclude 'cloud-functions/**' \
+            --exclude 'dist/**' \
+            --exclude 'node_modules/**' \
+            --exclude 'test/**' \
+            --sarif --output semgrep.sarif --quiet || true
           test -s semgrep.sarif
 
       - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
@@ -635,6 +650,27 @@ jobs:
         # esbuild/vite advisories would otherwise turn this red every week.
         run: npm audit --omit=dev --audit-level=high
 
+      - name: Full dependency advisory report
+        # Report-only view of dev dependencies too, so a new esbuild/vite
+        # advisory shows up before it becomes a build problem.
+        continue-on-error: true
+        shell: bash
+        run: |
+          npm audit --json > npm-audit.json || true
+          {
+            echo '## Dependency audit'
+            echo ''
+            node -e '
+              const d = JSON.parse(require("fs").readFileSync("npm-audit.json", "utf8"));
+              const m = d.metadata?.vulnerabilities || {};
+              console.log(`| Severity | Count |`);
+              console.log(`| --- | --- |`);
+              for (const k of ["info", "low", "moderate", "high", "critical"]) {
+                console.log(`| ${k} | ${m[k] ?? 0} |`);
+              }
+            '
+          } >> "$GITHUB_STEP_SUMMARY"
+
   # -------------------------------------------------------------------------
   # Dependency vulnerabilities (OSV)
   #
@@ -782,6 +818,56 @@ jobs:
             echo ''
             if [ -f secret-scan.log ]; then
               sed -n '1,80p' secret-scan.log
+            else
+              echo '(no output)'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+
+  # -------------------------------------------------------------------------
+  # Static code audit (push / pull_request / dispatch)
+  #
+  # Dependency-free source-level rules for dangerous APIs, SQL string
+  # interpolation, plaintext remote URLs and unsafe random values. Blocking
+  # findings fail the job and publish SARIF; advisory findings go to the log.
+  # -------------------------------------------------------------------------
+  static-audit:
+    name: Static code audit
+    if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24.24.0'
+
+      - name: Scan shipped source
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/ci/static-audit.mjs --sarif static-audit.sarif 2>&1 | tee static-audit.log
+
+      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+        if: always()
+        continue-on-error: true
+        with:
+          sarif_file: static-audit.sarif
+          category: static-audit
+
+      - name: Archive result
+        if: always()
+        run: |
+          {
+            echo '## Static code audit'
+            echo ''
+            if [ -f static-audit.log ]; then
+              sed -n '1,80p' static-audit.log
             else
               echo '(no output)'
             fi

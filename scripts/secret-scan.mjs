@@ -25,6 +25,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { scanText } from './ci/lib/secret-rules.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.dirname(HERE);
@@ -36,77 +37,9 @@ const onlyHistory = args.has('--history');
 /** 单文件最大扫描体积：再大的多半是产物或二进制。 */
 const MAX_BYTES = 2_000_000;
 
-/**
- * 命中即失败的规则。
- *
- * 每条都要求足够的长度/熵，避免把文档里的 `sk-xxx` 占位符也算进来 ——
- * 占位符通常很短或是重复字符。
- */
-const STRICT_RULES = [
-  // ---- AI / 大模型 ----
-  { name: 'OpenAI key', re: /\bsk-[A-Za-z0-9]{20,}\b/g },
-  { name: 'OpenAI project key', re: /\bsk-proj-[A-Za-z0-9_-]{20,}\b/g },
-  { name: 'Anthropic key', re: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/g },
-  { name: 'Google API key', re: /\bAIza[0-9A-Za-z_-]{35}\b/g },
-  { name: 'HuggingFace token', re: /\bhf_[A-Za-z0-9]{30,}\b/g },
-  { name: 'Groq key', re: /\bgsk_[A-Za-z0-9]{40,}\b/g },
-  { name: 'xAI key', re: /\bxai-[A-Za-z0-9]{40,}\b/g },
-  { name: 'Replicate token', re: /\br8_[A-Za-z0-9]{30,}\b/g },
-  { name: 'Perplexity key', re: /\bpplx-[A-Za-z0-9]{30,}\b/g },
-  { name: 'Cohere key', re: /\b[A-Za-z0-9]{40}\b(?=.*cohere)/gi },
-  // ---- 代码托管 / CI ----
-  { name: 'GitHub token', re: /\bgh[pousr]_[A-Za-z0-9]{36,}\b/g },
-  { name: 'GitHub fine-grained PAT', re: /\bgithub_pat_[A-Za-z0-9_]{60,}\b/g },
-  { name: 'GitLab token', re: /\bglpat-[A-Za-z0-9_-]{20,}\b/g },
-  // ---- 云厂商 ----
-  { name: 'AWS access key', re: /\bAKIA[0-9A-Z]{16}\b/g },
-  { name: 'AWS secret (ctx)', re: /aws_?secret_?access_?key\s*[:=]\s*["']?[A-Za-z0-9/+=]{40}\b/gi },
-  { name: 'Alibaba Cloud AK', re: /\bLTAI[0-9A-Za-z]{12,}\b/g },
-  { name: 'Tencent Cloud AK', re: /\bAKID[0-9A-Za-z]{32}\b/g },
-  { name: 'Cloudflare global key', re: /\bv1\.0-[A-Za-z0-9_-]{40,}\b/g },
-  // ---- 支付 / 通讯 ----
-  { name: 'Stripe live key', re: /\b[sr]k_live_[A-Za-z0-9]{20,}\b/g },
-  { name: 'Slack token', re: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
-  { name: 'Discord bot token', re: /\b[MN][A-Za-z\d]{23,}\.[\w-]{6}\.[\w-]{27}\b/g },
-  { name: 'Telegram bot token', re: /\b\d{8,10}:AA[A-Za-z0-9_-]{33}\b/g },
-  // ---- 数据库 ----
-  { name: 'Neon API key', re: /\bnpg_[A-Za-z0-9]{16,}\b/g },
-  { name: 'Postgres URI with password', re: /postgres(?:ql)?:\/\/[^\s'"`:@]{2,}:[^\s'"`@]{6,}@[^\s'"`]+/g },
-  { name: 'MySQL URI with password', re: /mysql:\/\/[^\s'"`:@]{2,}:[^\s'"`@]{6,}@[^\s'"`]+/g },
-  { name: 'Redis URI with password', re: /rediss?:\/\/[^\s:@]{0,32}:[^\s'"`@]{6,}@[^\s'"`]+/g },
-  // ---- 私钥 / 证书 ----
-  { name: 'Private key block', re: /-----BEGIN (?:RSA |EC |OPENSSH |PGP |DSA )?PRIVATE KEY-----/g },
-  // ---- 通用 JWT（长度/段数足够才算；短的是测试样例） ----
-  { name: 'JWT (long)', re: /\beyJ[A-Za-z0-9_-]{16,}\.eyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b/g },
-];
-
-/**
- * 只报告、不判失败的启发式规则。
- * 这些形态在文档/示例里合法出现，机械判定会误伤。
- */
-const HEURISTIC_RULES = [
-  { name: 'possible hardcoded password', re: /(?:password|passwd|pwd)\s*[:=]\s*["'][^"'{}<>$\s]{8,}["']/gi },
-  { name: 'possible hardcoded secret', re: /(?:secret|token|api_?key|access_?key)\s*[:=]\s*["'][A-Za-z0-9_\-+/=]{16,}["']/gi },
-];
-
-/**
- * 白名单：占位符、示例、明显的假值。
- * 加一条要有理由，别为了消警告放行真实形态。
- */
-const BENIGN = [
-  /REPLACE_WITH/i,
-  /your[-_]?(?:token|key|secret|password)/i,
-  /example\.(?:com|invalid|org)/i,
-  /(?:xxx+|X{4,}|\*{6,}|\.\.\.)/,
-  /ep-test\d+/i, // 测试里用的假 Neon 主机
-  // Neon 官方文档的示例主机名：ep-cool-name-123456 / ep-xxx / ep-example
-  /ep-(?:xxx|cool-name|example|random|sample|your)/i,
-  // 示例连接串里的占位账号：user:pass / neondb_owner:AbCdEf123 / postgres:password
-  /:\s*(?:pass|password|pwd|secret|AbCdEf\d*|[xX]+)@/,
-  /\$\{\{?\s*[A-Z_]+\s*\}?\}/, // 变量引用
-  /process\.env\./,
-  /<[A-Z_]+>/, // 文档占位 <TOKEN>
-];
+// Strict, heuristic, benign rules and scanText live in
+// scripts/ci/lib/secret-rules.mjs so the CI scanner and its contract tests
+// always judge with the exact same rule set.
 
 /** 明确允许的文件：本脚本自身、依赖锁文件（哈希不是密钥）。 */
 const FILE_ALLOW = new Set([
@@ -118,52 +51,6 @@ for (const extra of (process.env.SCAN_ALLOWLIST ?? '').split(',')) {
 
 const BINARY_RE = /\.(png|jpe?g|gif|webp|ico|woff2?|ttf|otf|zip|gz|tar|pdf|mp4|wasm|node)$/i;
 const SKIP_RE = /^(node_modules|dist|dist-server|\.wrangler|frontend|_frontend-src)\//;
-
-function isBenign(match) {
-  return BENIGN.some((re) => re.test(match));
-}
-
-/**
- * 行内放行标记。命中所在行带 `secret-scan:allow` 就跳过 ——
- * 用于上游公开常量（云厂商示例、官方 CLI 的固定 client secret 之类），
- * 比把整个文件加白名单精确得多，不会连带掩盖同文件里的真密钥。
- */
-const INLINE_ALLOW = 'secret-scan:allow';
-
-/** 扫描一段文本，返回命中列表。 */
-function scanText(text) {
-  const hits = [];
-  for (const rule of STRICT_RULES) {
-    rule.re.lastIndex = 0;
-    let m;
-    while ((m = rule.re.exec(text)) !== null) {
-      const line = matchLine(text, m.index);
-      if (!isBenign(m[0]) && !line.includes(INLINE_ALLOW)) {
-        hits.push({ kind: 'strict', rule: rule.name, value: m[0] });
-      }
-      if (m[0].length === 0) break; // 防零宽匹配死循环
-    }
-  }
-  for (const rule of HEURISTIC_RULES) {
-    rule.re.lastIndex = 0;
-    let m;
-    while ((m = rule.re.exec(text)) !== null) {
-      const line = matchLine(text, m.index);
-      // 变量引用、占位符、文档示例都放过
-      if (!isBenign(m[0]) && !isBenign(line) && !line.includes(INLINE_ALLOW)) {
-        hits.push({ kind: 'heuristic', rule: rule.name, value: m[0] });
-      }
-      if (m[0].length === 0) break;
-    }
-  }
-  return hits;
-}
-
-function matchLine(text, index) {
-  const start = text.lastIndexOf('\n', index) + 1;
-  const end = text.indexOf('\n', index);
-  return text.slice(start, end === -1 ? text.length : end);
-}
 
 /** 打码：只留前后各 4 个字符，避免把密钥再打印到 CI 日志里。 */
 function redact(v) {

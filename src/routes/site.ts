@@ -339,7 +339,7 @@ async function domainStatus(env: import('../env').Env): Promise<unknown[]> {
       ])) as Array<{ exists: boolean }>;
       entry.table = probe[0]?.exists ? 'exists' : 'MISSING';
       if (probe[0]?.exists) {
-        const rows = (await handle.sql(`SELECT count(*)::int AS count FROM ${table}`, [])) as Array<{
+        const rows = (await handle.sql(`SELECT count(*)::int AS count FROM ${table}`, [])) as Array<{ // static-audit:allow - fixed table whitelist
           count: number;
         }>;
         entry.rows = rows[0]?.count;

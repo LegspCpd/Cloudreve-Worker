@@ -208,7 +208,7 @@ async function syncTable(
     // 分批导出：文本格式、显式列序，保证与目标表列序无关（只依赖列名）。
     const copied = (await withRetry(
       () =>
-        from(`COPY (SELECT ${colList} FROM ${ident(table)} ORDER BY 1 OFFSET ${offset} LIMIT ${CHUNK_ROWS}) TO STDOUT WITH (FORMAT text)`),
+        from(`COPY (SELECT ${colList} FROM ${ident(table)} ORDER BY 1 OFFSET ${offset} LIMIT ${CHUNK_ROWS}) TO STDOUT WITH (FORMAT text)`), // static-audit:allow - ident() escaped identifiers
     )) as unknown;
 
     const text = firstStringValue(copied);

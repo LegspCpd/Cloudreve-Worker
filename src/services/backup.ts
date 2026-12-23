@@ -108,7 +108,7 @@ export async function runDailyBackup(env: Env): Promise<void> {
   for (const table of BACKUP_TABLES) {
     try {
       // 表名来自上方常量白名单，不来自请求；行数走参数占位。
-      const rows = (await sql(`SELECT * FROM ${table} LIMIT $1`, [MAX_ROWS_PER_TABLE])) as unknown[];
+      const rows = (await sql(`SELECT * FROM ${table} LIMIT $1`, [MAX_ROWS_PER_TABLE])) as unknown[]; // static-audit:allow - BACKUP_TABLES whitelist
       const list = Array.isArray(rows) ? rows : [];
       tables[table] = {
         rows: list.length,
