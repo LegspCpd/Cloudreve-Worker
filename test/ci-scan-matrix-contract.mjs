@@ -77,7 +77,7 @@ check('Semgrep enables language packs, project taint rules and disables telemetr
   const rules = readFileSync(path.join(ROOT, '.semgrep/rules.yml'), 'utf8');
   for (const id of [
     'cloudreve-ssrf-unguarded-fetch',
-    'cloudreve-response-header-injection',
+    'cloudreve-response-header-echo',
     'cloudreve-open-redirect',
     'cloudreve-dom-html-sink',
     'cloudreve-dynamic-code-execution',

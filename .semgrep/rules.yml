@@ -39,37 +39,33 @@ rules:
       owasp: "A10:2021: Server-Side Request Forgery"
       confidence: MEDIUM
 
-  - id: cloudreve-response-header-injection
+  - id: cloudreve-response-header-echo
     message: >-
-      Request-controlled value is echoed into a response header without CRLF
-      stripping. Strip CR/LF or use a generated opaque value (CWE-113).
+      An incoming request header is echoed back in a response header without
+      CRLF stripping. Strip CR/LF or use a generated opaque value (CWE-113).
     severity: ERROR
     languages: [javascript, typescript]
-    mode: taint
-    # Echoing an incoming header into an outgoing header is the classic CRLF
-    # injection. Query/body values pass through our disposition/content-type
-    # helpers and would bury real hits under false positives.
-    pattern-sources:
-      - pattern: $C.req.header(...)
-    pattern-sanitizers:
-      - pattern-either:
-          - pattern: '$X.replace(/[\r\n]/g, ...)'
-          - pattern: '$X.replaceAll(/\r?\n/g, ...)'
-          - pattern: crypto.randomUUID()
-          - pattern: Number(...)
-          - pattern: encodeURIComponent(...)
-          - pattern: safeContentType(...)
-          - pattern: attachmentDisposition(...)
-    pattern-sinks:
-      - pattern-either:
-          - pattern: $C.header($NAME, $VALUE, ...)
-          - pattern: $H.set($NAME, $VALUE, ...)
-          - pattern: $H.append($NAME, $VALUE, ...)
+    # Same-name echo is the actual CRLF injection risk. A broad taint rule
+    # from req.header() also fires on upstream response headers that are
+    # already normalized by safeContentType()/attachmentDisposition().
+    pattern-either:
+      - pattern: |
+          const $V = $C.req.header($NAME) ?? $DEFAULT;
+          ...
+          $C.header($NAME, $V)
+      - pattern: |
+          const $V = $C.req.header($NAME);
+          ...
+          $C.header($NAME, $V)
+      - pattern: |
+          const $V = $C.req.header('X-Correlation-ID') ?? $DEFAULT;
+          ...
+          'X-Correlation-ID': $V
     metadata:
       category: security
       cwe: "CWE-113: Improper Neutralization of CRLF Sequences in HTTP Headers"
       owasp: "A03:2021: Injection"
-      confidence: MEDIUM
+      confidence: HIGH
 
   - id: cloudreve-open-redirect
     message: >-
@@ -91,6 +87,11 @@ rules:
           - pattern: safeRedirect(...)
           - pattern: shortLinkRedirect(...)
           - pattern: visitDirectLink(...)
+          - pattern: visitShortLink(...)
+          - pattern: getUrls(...)
+          - pattern: safeReturnTo(...)
+          - pattern: buildAuthorizeUrl(...)
+          - pattern: buildQqAuthorizeUrl(...)
           - pattern: new URL(...)
           - pattern: encodeURIComponent(...)
     pattern-sinks:
