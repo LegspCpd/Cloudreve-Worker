@@ -119,6 +119,41 @@ try {
   await mustReject('aud 不符被拒', makeToken(), { clientId: 'another-client' });
   await mustReject('kid 无匹配 JWK 被拒', makeToken(), { jwks: [{ ...jwk, kid: 'other' }] });
   await mustReject('缺 jwks_uri 且未注入 JWKS 被拒', makeToken(), { jwks: undefined, jwksUri: undefined });
+  // nonce 比对不能靠「长度不同就返回」：长度相同的前缀猜测也必须被拒。
+  await mustReject('nonce 等长但不同被拒', makeToken({ claims: { nonce: 'nonce-abc-124' } }));
+  await mustReject('nonce 前缀相同被拒', makeToken({ claims: { nonce: 'nonce-abc-' } }));
+
+  console.log('\n[3] 受众与 azp（OIDC Core 3.1.3.7）');
+  // 同一 IdP 上签给别的 RP 的 token，aud 里顺带带了我们 —— 没有 azp 就不能收。
+  await mustReject('多受众但缺 azp 被拒',
+    makeToken({ claims: { aud: ['another-client', clientId] } }));
+  await mustReject('azp 指向别的客户端被拒',
+    makeToken({ claims: { aud: ['another-client', clientId], azp: 'another-client' } }));
+  await mustReject('单受众但 azp 不符被拒',
+    makeToken({ claims: { azp: 'another-client' } }));
+  {
+    let okFlag = false;
+    try {
+      const c = await verifyIdToken({
+        ...base,
+        idToken: makeToken({ claims: { aud: ['another-client', clientId], azp: clientId } }),
+      });
+      okFlag = c.sub === 'user-123';
+    } catch {
+      okFlag = false;
+    }
+    check('多受众 + azp 正确放行', okFlag);
+  }
+  {
+    let okFlag = false;
+    try {
+      const c = await verifyIdToken({ ...base, idToken: makeToken({ claims: { azp: clientId } }) });
+      okFlag = c.sub === 'user-123';
+    } catch {
+      okFlag = false;
+    }
+    check('单受众 + azp 正确放行', okFlag);
+  }
 } catch (e) {
   failed += 1;
   console.error('  ERROR', e);
