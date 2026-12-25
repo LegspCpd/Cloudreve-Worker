@@ -528,7 +528,7 @@ fileRoutes.get('/thumbcover/:id/:name', async (c) => {
   const sign = c.req.query('sign');
   if (!sign) return fail(c, Err.param('missing sign'));
   try {
-    await ctx.signer.check(new URL(c.req.url).pathname, sign);
+    await ctx.signer.checkUrlWith(new URL(c.req.url), sign);
   } catch {
     return fail(c, Err.noPermission());
   }
@@ -642,7 +642,7 @@ fileRoutes.get('/videocover/:id/:name', async (c) => {
   const sign = c.req.query('sign');
   if (!sign) return fail(c, Err.param('missing sign'));
   try {
-    await ctx.signer.check(new URL(c.req.url).pathname, sign);
+    await ctx.signer.checkUrlWith(new URL(c.req.url), sign);
   } catch {
     return fail(c, Err.noPermission());
   }
@@ -733,7 +733,7 @@ const serveContent = async (c: AppRequest) => {
   const entityHash = c.req.param('id') ?? '';
   const name = c.req.param('name') ?? '';
 
-  // 校验签名：路径参与签名，query 里的 sign 本身不参与
+  // 校验签名：v2 覆盖 pathname + query（sign 自身不参与），旧签名仍按 pathname
   const url = new URL(c.req.url);
   const sign = url.searchParams.get('sign');
   if (!sign) {
@@ -748,7 +748,7 @@ const serveContent = async (c: AppRequest) => {
     }
   } else {
     try {
-      await ctx.signer.check(url.pathname, sign);
+      await ctx.signer.checkUrlWith(url, sign);
     } catch (e) {
       return fail(c, e);
     }
@@ -2146,7 +2146,7 @@ async function wopiPutRelative(
 fileRoutes.get('/archive/:sessionID/archive.zip', async (c) => {
   const ctx = ctxOf(c);
 
-  // 与实体内容分发同一套签名校验：签名只覆盖 pathname
+  // 与实体内容分发同一套签名校验（v2 覆盖 pathname + query，旧签名兼容）
   const url = new URL(c.req.url);
   const sign = url.searchParams.get('sign');
   if (!sign) {
@@ -2161,7 +2161,7 @@ fileRoutes.get('/archive/:sessionID/archive.zip', async (c) => {
     }
   } else {
     try {
-      await ctx.signer.check(url.pathname, sign);
+      await ctx.signer.checkUrlWith(url, sign);
     } catch (e) {
       return fail(c, e);
     }

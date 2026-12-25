@@ -420,11 +420,11 @@ export class DownloadService {
     const base = this.ctx.settings.siteUrl.replace(/\/+$/, '');
     const entityHash = this.ctx.codec.encodeEntityID(entityId);
     const path = `/api/v4/file/content/${entityHash}/${speed}/${encodeURIComponent(name)}`;
-    const sign = await this.ctx.signer.sign(path, expiresAt);
     // 上游语义（pkg/cluster/routes/routes.go:15）：query 里 `download` 非空
-    // 即表示强制下载；签名只覆盖 pathname，query 参数不参与签名
-    const suffix = download ? '?download=true&sign=' : '?sign=';
-    return `${base}${path}${suffix}${encodeURIComponent(sign)}`;
+    // 即表示强制下载。v2 签名把 query 一起签（见 lib/sign.ts）——
+    // 只签 pathname 时这个参数随便改，而且下一个人往 query 塞「选资源」的
+    // 参数就成可篡改授权了。
+    return this.ctx.signer.signUrl(`${base}${path}${download ? '?download=true' : ''}`, expiresAt);
   }
 
   /**
@@ -766,9 +766,9 @@ export class DownloadService {
       if (size > 0 && size <= maxSize) {
         const entityHash = this.ctx.codec.encodeEntityID(entity.id);
         const path = `/api/v4/file/thumbcover/${entityHash}/${encodeURIComponent(file.name)}`;
-        const sign = await this.ctx.signer.sign(path, expires);
+        // w/h 决定 resize 成本与边缘缓存键，必须进签名
         return {
-          url: `${base}${path}?w=${w}&h=${h}&sign=${encodeURIComponent(sign)}`,
+          url: await this.ctx.signer.signUrl(`${base}${path}?w=${w}&h=${h}`, expires),
           expires: null,
         };
       }
@@ -783,9 +783,8 @@ export class DownloadService {
       if (meta.some((m) => m.name === 'thumb:cover')) {
         const entityHash = this.ctx.codec.encodeEntityID(entity.id);
         const path = `/api/v4/file/videocover/${entityHash}/${encodeURIComponent(file.name)}`;
-        const sign = await this.ctx.signer.sign(path, expires);
         return {
-          url: `${base}${path}?w=${w}&h=${h}&sign=${encodeURIComponent(sign)}`,
+          url: await this.ctx.signer.signUrl(`${base}${path}?w=${w}&h=${h}`, expires),
           expires: null,
         };
       }
@@ -1106,9 +1105,8 @@ export class DownloadService {
 
     const base = this.ctx.settings.siteUrl.replace(/\/+$/, '');
     const path = `/api/v4/file/archive/${sessionId}/archive.zip`;
-    const sign = await this.ctx.signer.sign(path, expiresAt);
     return {
-      urls: [{ url: `${base}${path}?sign=${encodeURIComponent(sign)}` }],
+      urls: [{ url: await this.ctx.signer.signUrl(`${base}${path}`, expiresAt) }],
       expires: new Date(expiresAt * 1000).toISOString(),
     };
   }
