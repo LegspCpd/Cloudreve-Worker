@@ -74,7 +74,7 @@ const TARBALL_PATH = path.join(ROOT, '_frontend.tar.gz');
 const SRC_DIR = path.join(ROOT, '_frontend-src');
 
 /** 上游 .gitmodules 固定的前端提交，更新前端版本就改这里。 */
-const COMMIT = '092c1f54dfbead46213fc7d389283d8528779fc9';
+const COMMIT = 'cfa94b3f6156f81af1df69e8ec580a69e4276007';
 const UPSTREAM_TARBALL = `https://codeload.github.com/cloudreve/frontend/tar.gz/${COMMIT}`;
 
 /**
