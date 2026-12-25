@@ -22,7 +22,7 @@
  * `sign` 本身）；校验端按前缀分流，**旧的无前缀签名继续有效到过期为止**，
  * 不会让已经发出去的链接（前端图片、从机下载）突然 403。
  */
-import { base64UrlToString, bytesToBase64UrlPadded } from './crypto';
+import { base64UrlToString, bytesToBase64UrlPadded, timingSafeEqual } from './crypto';
 import { AppError, CodeInvalidSign, CodeSignExpired } from './errors';
 
 export class Signer {
@@ -72,7 +72,7 @@ export class Signer {
     }
     const expected = await this.sign(body, expires);
     // 恒时比较：`!==` 提前返回的字符串比较可被逐字节计时侧信道利用
-    if (!timingSafeEqualStr(expected, raw)) {
+    if (!timingSafeEqual(expected, raw)) {
       throw new AppError(CodeInvalidSign, 'invalid sign');
     }
   }
@@ -132,13 +132,3 @@ export function signedUrlBody(url: URL): string {
 }
 
 export { base64UrlToString };
-
-/** 恒时字符串比较（长度不同立即失败不泄漏内容差异，长度相同逐位累计）。 */
-function timingSafeEqualStr(a: string, b: string): boolean {
-  const ab = new TextEncoder().encode(a);
-  const bb = new TextEncoder().encode(b);
-  if (ab.length !== bb.length) return false;
-  let diff = 0;
-  for (let i = 0; i < ab.length; i++) diff |= ab[i]! ^ bb[i]!;
-  return diff === 0;
-}
