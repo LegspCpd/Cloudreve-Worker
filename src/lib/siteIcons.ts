@@ -20,14 +20,17 @@ export interface SiteIconSettings {
 const BUILD_SMALL = '/static/img/favicon.ico';
 const BUILD_MEDIUM = '/static/img/logo192.png';
 
+const HTML_ESCAPES: Record<string, string> = {
+  '&': '&amp;',
+  '"': '&quot;',
+  "'": '&#39;',
+  '<': '&lt;',
+  '>': '&gt;',
+};
+
 /** HTML 属性上下文转义，防止设置里的 URL 带引号闭合标签注入脚本。 */
 function attrEscape(value: string): string {
-  return value
-    .replaceAll('&', '&amp;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;');
+  return value.replace(/[&"'<>]/g, (ch) => HTML_ESCAPES[ch]!);
 }
 
 function escapeRegExp(s: string): string {

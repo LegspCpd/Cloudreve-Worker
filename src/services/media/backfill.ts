@@ -67,7 +67,7 @@ export async function backfillMediaMeta(
       if (n > 0) updated++;
     } catch (e) {
       failed++;
-      console.error(`media backfill failed for file ${file.id} (${file.name})`, e);
+      console.error('media backfill failed for file %s (%s)', file.id, file.name, e);
     }
   }
 

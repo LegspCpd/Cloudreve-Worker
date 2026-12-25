@@ -256,7 +256,7 @@ export async function syncNodeTasks(env: Env): Promise<{ checked: number; update
       }
     } catch (e) {
       // 单条同步失败不影响其它任务；下一轮 cron 再试
-      console.error(`node task sync failed for task ${task.id}:`, e instanceof Error ? e.message : e);
+      console.error('node task sync failed for task %s:', task.id, e instanceof Error ? e.message : e);
     }
   }
   return { checked: tasks.length, updated };

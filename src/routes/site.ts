@@ -14,7 +14,7 @@ import type { AppBindings } from '../middleware/app';
 import { safeFetch } from '../lib/ssrf';
 import { ctxOf } from '../middleware/app';
 import { ok, fail } from '../lib/response';
-import { AppError, Err } from '../lib/errors';
+import { AppError, CodeRateLimited, Err } from '../lib/errors';
 import { randomString, timingSafeEqual } from '../lib/crypto';
 import { UserService } from '../services/user';
 import { publicOidcInfo } from '../services/oidc';
@@ -31,6 +31,7 @@ import { CACHE_ENTRIES, purgeableEntries } from '../lib/cacheRegistry';
 import { DEFAULT_FILE_VIEWERS, parseFileViewers } from '../settings/fileViewers';
 import { edgeRuntimeScripts } from '../services/edge-runtime';
 import { coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
+import { RATE_LIMITS, clientIp, clientIpTrusted, hitRateLimit } from '../lib/rateLimit';
 
 const CAPTCHA_PREFIX = 'captcha:';
 const CAPTCHA_TTL = 1800; // 与原版 CaptchaTTL 一致（30 分钟）
@@ -681,6 +682,18 @@ async function collectThumbExts(ctx: ReturnType<typeof ctxOf>): Promise<string[]
  * 内置的 SVG 验证码，足够自用（见 README「已知差异」）。
  */
 siteRoutes.get('/captcha', async (c) => {
+  // 每次调用都写一条 KV（TTL 30 分钟）。不限速就是「匿名请求 → KV 写入」的
+  // 放大器，刷满日写配额会连带 2FA 会话 / 重置令牌一起写不进去。
+  const gate = await hitRateLimit(c.env, {
+    ...RATE_LIMITS.captchaByIp,
+    id: clientIp(c, c.env),
+    ipTrusted: clientIpTrusted(c, c.env),
+  });
+  if (!gate.ok) {
+    c.header('Retry-After', String(gate.retryAfter));
+    return fail(c, new AppError(CodeRateLimited, `Too many requests, retry in ${gate.retryAfter}s`));
+  }
+
   const code = randomString(5).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4).padEnd(4, 'A');
   const ticket = randomString(32);
   await kvFor(c.env, 'session').put(`${CAPTCHA_PREFIX}${ticket}`, code, { expirationTtl: CAPTCHA_TTL });

@@ -314,7 +314,14 @@ if (previousVersion) console.log(`  previous Worker version: ${previousVersion}`
 
 console.log('[4/7] publishing Worker...');
 {
-  const args = ['deploy'];
+  // `--minify`: a Worker cold start downloads and parses the whole script, so
+  // size is the dominant cost. Measured on wrangler 4.173: index.js went from
+  // 1.96 MB / gzip 512 KB to 1.04 MB / gzip 333 KB, which also moves the
+  // headroom under the 3 MB free-plan single-script limit from 1 MB to 2 MB.
+  // The EdgeOne / ESA build scripts already minify; this just aligns Cloudflare.
+  // Do NOT move this into wrangler.toml as `[build] minify`: v4 dropped the
+  // field, so it warns "Unexpected fields found in build field" and ignores it.
+  const args = ['deploy', '--minify'];
   for (const key of ['SITE_URL', 'FRONTEND_URL']) {
     const v = process.env[key];
     // wrangler --var overrides [vars] in toml; pass only when CI really sets it.

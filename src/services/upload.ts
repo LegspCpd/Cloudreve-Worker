@@ -31,7 +31,6 @@ import {
   CodeCredentialInvalid,
   CodeFileNotFound,
   CodeFileTooLarge,
-  CodeFileTypeNotAllowed,
   CodeIllegalObjectName,
   CodeInvalidChunkIndex,
   CodeInvalidContentLength,
@@ -53,6 +52,7 @@ import {
 } from '../lib/encCrypto';
 import { AEAD_CHUNK_SIZE, aeadCipherLength, encryptAeadStream } from '../lib/encAead';
 import { extOf } from './savepath';
+import { assertPolicyNameAllowed } from '../lib/policyName';
 import { isRelayEnabled, type UploadedPart, type UploadSession } from '../storage/types';
 import { publish } from './events';
 import { ensureAuditTables } from '../db/auditTables';
@@ -445,37 +445,15 @@ export class UploadService {
     return `${p}/`;
   }
 
-  /** 策略级限制：单文件大小上限、扩展名黑白名单、名称正则。 */
+  /** 策略级限制：单文件大小上限 + 文件名约束（扩展名、名称正则）。 */
   private assertPolicyConstraints(policy: StoragePolicyRow, name: string, size: number): void {
     const maxSize = Number(policy.max_size ?? 0);
     if (maxSize > 0 && size > maxSize) {
       throw new AppError(CodeFileTooLarge, `File size exceeds the policy limit of ${maxSize} bytes`);
     }
-
-    const settings = policy.settings ?? {};
-    const ext = extOf(name).replace(/^\./, '').toLowerCase();
-
-    if (settings.file_type && settings.file_type.length > 0) {
-      const listed = settings.file_type.map((e) => e.replace(/^\./, '').toLowerCase());
-      const inList = listed.includes(ext);
-      const isDenyList = settings.is_file_type_deny_list === true;
-      if (isDenyList ? inList : !inList) {
-        throw new AppError(CodeFileTypeNotAllowed, `File type "${ext}" is not allowed by this policy`);
-      }
-    }
-
-    if (settings.file_regexp) {
-      let re: RegExp;
-      try {
-        re = new RegExp(settings.file_regexp);
-      } catch {
-        re = /^$/;
-      }
-      const matches = re.test(name);
-      if (settings.is_name_regexp_deny_list ? matches : !matches) {
-        throw new AppError(CodeFileTypeNotAllowed, 'File name is not allowed by this policy');
-      }
-    }
+    // 文件名约束与 fs.create / rename / COPY-MOVE 共用同一份实现（lib/policyName），
+    // 否则 WebDAV 与改名路径会绕开这里。
+    assertPolicyNameAllowed(policy, name);
   }
 
   // -------------------------------------------------------------------------

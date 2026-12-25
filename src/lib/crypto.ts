@@ -70,11 +70,23 @@ export function fromHex(hex: string): Uint8Array {
   return out;
 }
 
-/** 恒定时间比较，避免签名比对被计时攻击。 */
+/**
+ * 恒定时间比较，避免签名 / 口令比对被计时攻击。
+ *
+ * 长度差异**折进 diff**，循环次数取两者较长的长度 —— 原来「长度不同立即
+ * return false」少做一整轮比较，是同一个响应里可测的信号（分享密码的长度
+ * 本身就是可用信息：据此判断口令是否被截断、是不是空、是不是文件名）。
+ * 循环上限只由调用方自己的输入决定，攻击者撑大它也只是让自己等。
+ *
+ * 逐 UTF-16 码元比较，非 ASCII 走同一条路径；两侧长度差异用 `length ^ length`
+ * 记录，所以「等长但内容不同」与「长度不同」都只会得到 diff != 0。
+ */
 export function timingSafeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) {
+  const n = a.length > b.length ? a.length : b.length;
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < n; i++) {
+    // 越界时 charCodeAt 返回 NaN，`NaN ^ x` 按 ToInt32 折算成 0 —— 等价于补零，
+    // 而且两侧每次都取一次，循环体工作量不随长度变化。
     diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   }
   return diff === 0;

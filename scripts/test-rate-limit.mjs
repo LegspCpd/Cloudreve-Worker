@@ -137,6 +137,13 @@ try {
     RATE_LIMITS.sharePassword.limit === 10 && RATE_LIMITS.sharePassword.windowSec === 60,
   );
 
+  // 内置验证码：完全匿名 + 每次一条 KV 写（TTL 30 分钟），不限速就是
+  // 「匿名请求 → KV 写入」放大器，刷满配额会连带 2FA 会话 / 重置令牌写失败。
+  check(
+    '验证码 30/min',
+    RATE_LIMITS.captchaByIp?.limit === 30 && RATE_LIMITS.captchaByIp.windowSec === 60,
+  );
+
   // 三个密码校验入口都是独立的匿名面，导航器的限速管不到 info / save。
   // 少接一个就是一个无限速爆破预言机，静态钉住每个入口都调了 hitRateLimit。
   console.log('\n[9] 分享密码限速接线');
@@ -164,6 +171,20 @@ try {
   const gateCalls = (shareSrc.match(/RATE_LIMITS\.sharePassword/g) || []).length +
     (fsSrc.match(/RATE_LIMITS\.sharePassword/g) || []).length;
   check('三处共用 sharePassword 策略', gateCalls === 3, `found ${gateCalls}`);
+
+  console.log('\n[10] 匿名写 KV 的入口接线');
+  {
+    const { readFileSync } = await import('node:fs');
+    const siteSrc = readFileSync(path.join(ROOT, 'src/routes/site.ts'), 'utf8');
+    const captchaAt = siteSrc.indexOf("siteRoutes.get('/captcha'");
+    const kvWriteAt = siteSrc.indexOf('captcha:', captchaAt);
+    check(
+      '验证码端点在写 KV 之前先过限速',
+      captchaAt >= 0 &&
+        siteSrc.slice(captchaAt, kvWriteAt).includes('RATE_LIMITS.captchaByIp'),
+      '限速必须在 randomString/kv put 之前',
+    );
+  }
 
   console.log(`\n${failed === 0 ? '全部通过' : `${failed} 项不通过`}（${passed} 项通过，${failed} 项失败）`);
   process.exitCode = failed === 0 ? 0 : 1;

@@ -22,6 +22,7 @@ import { cors } from 'hono/cors';
 import type { Context } from 'hono';
 import type { Env } from './env';
 import { appContext, ctxOf, securityHeaders, type AppBindings, type AppRequest } from './middleware/app';
+import { jsonBodyCapFor, jsonBodyLimit } from './middleware/jsonBodyLimit';
 import { cachePublicAnon, cachePublicAnonStore } from './middleware/cachePublic';
 import { cacheAuthed } from './middleware/cacheAuthed';
 import { applySiteIcons } from './lib/siteIcons';
@@ -59,7 +60,6 @@ import { sharePreview } from './middleware/sharePreview';
 import { runCronTasks } from './services/cron';
 import { BOOTSTRAP_FLAG } from './db/provision';
 import { ShareService } from './services/share';
-import { isSocialMediaBot, renderSharePreview } from './services/share-preview';
 
 /**
  * 自举完成标记。**版本号要随「自举内容变化」递增**：KV 里的旧标记不会
@@ -261,6 +261,10 @@ app.use('/api/*', cors({
 // 安全响应头。放在两个缓存中间件**之前**：写进边缘缓存的那份响应也要带上
 // （否则命中缓存的请求没有 nosniff / Referrer-Policy）。
 app.use('*', securityHeaders());
+// JSON 正文的全局上限：几十个 `c.req.json()` 端点原来没有任何大小限制，
+// 100MB 的 JSON 能把 128MB 的 isolate 连并发请求一起打爆。放在 appContext
+// 之前 —— 超限请求不该付任何 KV/DB 成本。
+
 // 公共匿名接口（ping / site/config/*）的边缘缓存：命中即短路，跳过 appContext
 // 的 KV 读与冷启动。必须在 appContext 之前注册，否则缓存命中也要先跑一通中间件。
 app.use('*', cachePublicAnon());
@@ -270,6 +274,10 @@ app.use('*', cachePublicAnon());
 // token 在 30~60s TTL 内仍能读到缓存里的个人数据。代价是命中请求多走一次
 // appContext，但 loadSettings 与 userCache 都有 L1/KV 缓存，不是 DB 往返。
 app.use('*', appContext());
+// JSON 正文上限放在 appContext **之后**：上限要跟着站点的批量上限
+// （`max_batched_file`）算，设置得等这个中间件解析出来。appContext 不读正文，
+// 顺序上互不影响。
+app.use('/api/*', jsonBodyLimit((c) => jsonBodyCapFor(ctxOf(c).settings.maxBatchedFile)));
 app.use('*', cacheAuthed());
 // 社交媒体爬虫看分享链接时回 OG 预览页（非爬虫原样放行）。
 // 必须放在 appContext 之后 —— 它要读站点设置和分享信息。
@@ -365,16 +373,16 @@ app.use('/d/*', contentCors);
  * 交给前端展示「链接失效」。这里保持一致 —— 失败也照常跳，不吞错误码。
  *
  * 例外（上游 PR #3234）：社交媒体爬虫不重定向，直接渲染带 og:* meta 的
- * 预览页，社交平台卡片能展示分享名/大小/属主。
+ * 预览页，社交平台卡片能展示分享名/大小/属主。这一分支在
+ * `middleware/sharePreview` 里就短路了（`/s/*` 与 `/home?path=` 都覆盖），
+ * 走不到下面这两个 handler —— 原来这里还挂了一份独立的渲染实现，两份模板
+ * 各自维护转义，已删除。
  */
 const shareShortLinkHandler = async (c: AppRequest) => {
   const ctx = ctxOf(c);
   const share = new ShareService(ctx, new FileSystemService(ctx));
   const query = new URL(c.req.url).searchParams;
   const target = share.shortLinkRedirect(c.req.param('id') ?? '', undefined, query);
-  if (isSocialMediaBot(c.req.header('User-Agent'))) {
-    return await renderSharePreview(c, ctx, c.req.param('id') ?? '', undefined, target);
-  }
   return c.redirect(target, 302);
 };
 // 带尾斜杠的也挂上：Hono 5 严格匹配路径，`/s/xxx/` 会漏到 SPA fallback，
@@ -387,9 +395,6 @@ const shareShortLinkWithPasswordHandler = async (c: AppRequest) => {
   const share = new ShareService(ctx, new FileSystemService(ctx));
   const query = new URL(c.req.url).searchParams;
   const target = share.shortLinkRedirect(c.req.param('id') ?? '', c.req.param('password'), query);
-  if (isSocialMediaBot(c.req.header('User-Agent'))) {
-    return await renderSharePreview(c, ctx, c.req.param('id') ?? '', c.req.param('password'), target);
-  }
   return c.redirect(target, 302);
 };
 app.get('/s/:id/:password', shareShortLinkWithPasswordHandler);

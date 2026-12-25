@@ -42,7 +42,8 @@ import { checkPassword, digestPassword, sha256Hex, timingSafeEqual } from '../li
 import { md5 } from '../lib/md5';
 import { hashUserState, RevokeTokenPrefix, UsedRefreshPrefix, type Claims } from '../lib/jwt';
 import { randomString } from '../lib/crypto';
-import { generateTotpSecret, validateTotp } from '../lib/totp';
+import { generateTotpSecret, verifyTotpStep } from '../lib/totp';
+import { consumeTotpStep, consumeTotpStepOnce } from '../lib/totpReplay';
 import { MailService } from './mail';
 import { kvFor } from '../lib/kvRouter';
 import { ensureAuditTables, isUndefinedTableError } from '../db/auditTables';
@@ -299,6 +300,40 @@ const RESET_TTL_SECONDS = 3600;
 export class UserService {
   constructor(private readonly ctx: AppContext) {}
 
+  /**
+   * 校验 TOTP 并**消费**命中的时间片：同一个验证码只能用一次。
+   *
+   * 不消费的话，`validateTotp` 接受的 ±1 窗口让一个码在最长约 90 秒内反复可用 ——
+   * 被截获的登录请求、或者已经用过的码，都能在这段时间里再来一次。判定与记录
+   * 在 `lib/totpReplay.ts` 里用一条 SQL 完成，并发重放只会成功一次。
+   *
+   * 失败一律回 `Code2FACodeErr`；「码正确但已用过」给一句能看懂的提示，
+   * 免得用户以为是打错了。
+   */
+  /**
+   * 本请求已经消费过的时间片。
+   *
+   * 「关 2FA + 改密码」一个请求会用同一个码过两道闸（关 2FA 的校验，加上
+   * `reauth_2fa` 的二次验证）—— 第一次消费落库后，第二次再走
+   * `consumeTotpStep` 会被判成重放，合法请求直接失败。状态挂在实例上而不是
+   * 模块级：`UserService` 每请求新建，跨请求重放照样被库拒绝。
+   */
+  private totpStepState: { step: number | null } = { step: null };
+
+  private async consumeTotp(userId: number, code: string, secret: string | null | undefined): Promise<void> {
+    if (!secret) throw new AppError(Code2FACodeErr, 'Incorrect 2FA code');
+    const step = await verifyTotpStep(code, secret);
+    if (step === null) throw new AppError(Code2FACodeErr, 'Incorrect 2FA code');
+    const ok = await consumeTotpStepOnce(
+      this.totpStepState,
+      (s) => consumeTotpStep(this.ctx.sql, userId, s),
+      step,
+    );
+    if (!ok) {
+      throw new AppError(Code2FACodeErr, 'This 2FA code has already been used; wait for the next one');
+    }
+  }
+
   // -------------------------------------------------------------------------
   // 响应构造
   // -------------------------------------------------------------------------
@@ -334,16 +369,31 @@ export class UserService {
       // Pro 组级设置 default_pinned：用户组默认固定分享（数字 ID 列表）。
       // 与用户自己固定的分享合并去重；默认项不写入用户 settings，因此用户无法取消。
       const pinned = [...((settings.pined as { uri: string; name?: string }[] | undefined) ?? [])];
-      const defaultPinned = Array.isArray(g?.settings?.default_pinned) ? g!.settings!.default_pinned! : [];
-      for (const rawId of defaultPinned) {
+      // 批量取：逐条 `byId` 是 2N 次串行往返（分享 + 文件），而这段代码在
+      // 每次登录 / `/user` 上都会跑。改成两条 IN 查询后与固定项数无关。
+      const defaultIds: number[] = [];
+      for (const rawId of Array.isArray(g?.settings?.default_pinned) ? g!.settings!.default_pinned! : []) {
         const sid = Number(rawId);
-        if (!Number.isInteger(sid) || sid <= 0) continue;
-        const share = await this.ctx.shares.byId(sid);
-        if (!share) continue;
-        const uri = `cloudreve://${this.ctx.codec.encodeShareID(share.id)}@share`;
-        if (pinned.some((p) => p.uri === uri)) continue;
-        const file = share.file_shares != null ? await this.ctx.files.byId(share.file_shares) : null;
-        pinned.push({ uri, ...(file?.name ? { name: file.name } : {}) });
+        if (!Number.isInteger(sid) || sid <= 0 || defaultIds.includes(sid)) continue;
+        defaultIds.push(sid);
+      }
+      if (defaultIds.length > 0) {
+        const shareMap = await this.ctx.shares.byIds(defaultIds);
+        const fileIds: number[] = [];
+        for (const sid of defaultIds) {
+          const fid = shareMap.get(sid)?.file_shares;
+          if (fid != null) fileIds.push(fid);
+        }
+        const fileMap = await this.ctx.files.byIds(fileIds);
+        // 顺序沿用管理端配置的顺序，而不是查询返回的顺序
+        for (const sid of defaultIds) {
+          const share = shareMap.get(sid);
+          if (!share) continue;
+          const uri = `cloudreve://${this.ctx.codec.encodeShareID(share.id)}@share`;
+          if (pinned.some((p) => p.uri === uri)) continue;
+          const file = share.file_shares != null ? fileMap.get(share.file_shares) : undefined;
+          pinned.push({ uri, ...(file?.name ? { name: file.name } : {}) });
+        }
       }
       res.pined = pinned.length ? pinned : undefined;
       res.language = settings.email_language;
@@ -491,9 +541,11 @@ export class UserService {
       logAudit(this.ctx, 'user_login_failed', uid, { reason: '2fa_disabled_midway' });
       throw new AppError(CodeNotFound, 'Session not found');
     }
-    if (!(await validateTotp(otp, user.two_factor_secret))) {
+    try {
+      await this.consumeTotp(uid, otp, user.two_factor_secret);
+    } catch (e) {
       logAudit(this.ctx, 'user_login_failed', uid, { reason: '2fa' });
-      throw new AppError(Code2FACodeErr, 'Incorrect 2FA code');
+      throw e;
     }
 
     await kvFor(this.ctx.env, 'session').delete(`user_2fa_${sessionId}`);
@@ -1198,9 +1250,8 @@ export class UserService {
     if (!this.ctx.settings.getBool('reauth_2fa', false)) return;
     const user = this.ctx.requireUser();
     if (!user.two_factor_secret) return;
-    if (!code || !(await validateTotp(code, user.two_factor_secret))) {
-      throw new AppError(Code2FACodeErr, '2FA code required for this operation');
-    }
+    if (!code) throw new AppError(Code2FACodeErr, '2FA code required for this operation');
+    await this.consumeTotp(user.id, code, user.two_factor_secret);
   }
 
   async updateSettings(patch: {
@@ -1238,16 +1289,13 @@ export class UserService {
         if (!pending) {
           throw new AppError(CodeInternalSetting, 'You have not initiated 2FA session');
         }
-        if (!(await validateTotp(code, pending))) {
-          throw new AppError(Code2FACodeErr, 'Incorrect 2FA code');
-        }
+        await this.consumeTotp(user.id, code, pending);
         await this.ctx.users.setTwoFactorSecret(user.id, pending);
         await kvFor(this.ctx.env, 'session').delete(`2fa_init_${user.id}`);
         logAudit(this.ctx, 'enable_2fa', user.id);
       } else {
-        if (!user.two_factor_secret || !(await validateTotp(code, user.two_factor_secret))) {
-          throw new AppError(Code2FACodeErr, 'Incorrect 2FA code');
-        }
+        if (!user.two_factor_secret) throw new AppError(Code2FACodeErr, 'Incorrect 2FA code');
+        await this.consumeTotp(user.id, code, user.two_factor_secret);
         await this.ctx.users.setTwoFactorSecret(user.id, null);
         logAudit(this.ctx, 'disable_2fa', user.id);
       }

@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as esbuild from 'esbuild';
+import { Hono } from 'hono';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.dirname(HERE);
@@ -399,11 +400,123 @@ check('J1 授权码解析走 safeJsonParse', read('src/services/oauth.ts').inclu
 check('J1 passkey 会话解析走 safeJsonParse', read('src/services/passkey.ts').includes('safeJsonParse<AuthnSession>(raw)'));
 check('J1 上传会话不再用 get(..., json)', !read('src/services/upload.ts').includes(".get(`${SESSION_PREFIX}${sessionId}`, 'json')"));
 
-// 分享 OG 页：脚本内联不能用 HTML 转义
-const ogSrc = read('src/services/share-preview.ts');
-check('O1 脚本不再复用 HTML 转义', !ogSrc.includes('window.location.href = "${e(d.redirectUrl)}"'));
-check('O1 脚本用 jsString 序列化', ogSrc.includes('window.location.href = ${jsString(d.redirectUrl)}'));
-check('O1 < 被转义防止提前闭合', ogSrc.includes("replace(/</g, '\\\\u003c')"));
+// 分享 OG 页：内联脚本里的字符串必须自己转义 `<`，否则 `</script>` 会提前
+// 闭合标签。动态构建真实渲染器来断言（唯一存活的那一份，见 V1）。
+const ogDir = tmpdir();
+const ogOut = path.join(ogDir, `og-${Date.now()}.mjs`);
+await esbuild.build({
+  entryPoints: [path.join('src/lib/shareOg.ts')],
+  bundle: true, format: 'esm', platform: 'node', target: 'node22', outfile: ogOut, logLevel: 'silent',
+});
+const { renderOgPage } = await import(`file://${ogOut}?v=${Date.now()}`);
+const ogHtml = renderOgPage({
+  siteName: '站点',
+  title: '</title><img src=x onerror=alert(1)>',
+  description: 'a & b',
+  image: 'https://pan.example.com/i.png',
+  shareUrl: 'https://pan.example.com/s/m5fM',
+  redirectUrl: 'https://pan.example.com/home?path=</script><script>alert(1)</script>',
+});
+check('O1 标题里的标签被转义', !ogHtml.includes('<img src=x'));
+check('O1 redirect 里的 </script> 不闭合标签', !ogHtml.includes('</script><script>'));
+check('O1 redirect 的 < 被转成 \\u003c', ogHtml.includes('\\u003c/script\\u003e'));
+
+// 曾经有两套 OG 渲染器（services/share-preview.ts 与 lib/shareOg.ts），
+// 后者才是 middleware/sharePreview 实际调用的那份；两份各自维护转义，
+// 修一份漏一份是必然的。只留一套。
+check('V1 只剩一套 OG 渲染器', !fsLib.existsSync('src/services/share-preview.ts'));
+
+// JSON 正文上限：`lib/bodyLimit` 只保护显式改用它的一小批端点，其余几十个
+// `c.req.json()` 端点没有上限 —— 100MB 的 JSON 能把 128MB 的 isolate 打爆。
+const limitOut = path.join(ogDir, `jsonlimit-${Date.now()}.mjs`);
+await esbuild.build({
+  entryPoints: [path.join('src/middleware/jsonBodyLimit.ts')],
+  bundle: true, format: 'esm', platform: 'node', target: 'node22', outfile: limitOut, logLevel: 'silent',
+});
+const { jsonBodyLimit } = await import(`file://${limitOut}?v=${Date.now()}`);
+const mini = new Hono();
+mini.use('/api/*', jsonBodyLimit(1024));
+mini.post('/api/echo', async (c) => c.json(await c.req.json().catch(() => 'parse-failed')));
+// 只声明了「字节不在这里缓冲」的那几个端点：它们必须原样收到整个流
+mini.put('/api/v4/file/content', async (c) => {
+  const body = c.req.raw.body;
+  const len = body ? (await new Response(body).arrayBuffer()).byteLength : 0;
+  return c.json({ streamed: len });
+});
+const postJson = (body, headers = { 'content-type': 'application/json' }) =>
+  mini.fetch(new Request('http://t/api/echo', { method: 'POST', headers, body }));
+
+let limRes = await postJson(JSON.stringify({ a: 1 }));
+check('N1 正常 JSON 正文放行', limRes.status === 200 && (await limRes.json()).a === 1);
+limRes = await postJson('{"a":"' + 'x'.repeat(4096) + '"}');
+check('N1 超限（带 Content-Length）回 413', limRes.status === 413);
+
+// 上限不能只看 Content-Type：路由里的 c.req.json() 根本不检查声明类型，
+// 换一个 Content-Type 就能把 100MB 的 JSON 直接送进 JSON.parse。
+const bigJson = '{"a":"' + 'x'.repeat(4096) + '"}';
+for (const headers of [
+  { 'content-type': 'text/plain' },
+  { 'content-type': 'application/octet-stream' },
+  { 'content-type': 'image/png' },
+  {},
+]) {
+  const label = headers['content-type'] ?? '(无 Content-Type)';
+  limRes = await postJson(bigJson, headers);
+  check(`N1 超限正文配 ${label} 同样回 413`, limRes.status === 413);
+}
+const chunked = new ReadableStream({
+  start(ctrl) {
+    ctrl.enqueue(new TextEncoder().encode('{"a":"'));
+    for (let i = 0; i < 40; i += 1) ctrl.enqueue(new TextEncoder().encode('y'.repeat(100)));
+    ctrl.enqueue(new TextEncoder().encode('"}'));
+    ctrl.close();
+  },
+});
+limRes = await mini.fetch(new Request('http://t/api/echo', {
+  method: 'POST', headers: { 'content-type': 'application/json' }, body: chunked, duplex: 'half',
+}));
+check('N1 超限（分块、无 Content-Length）也回 413', limRes.status === 413);
+// 反方向也要钉住：字节流端点不能被缓冲/截断，否则大文件上传与头像全部坏掉。
+limRes = await mini.fetch(new Request('http://t/api/v4/file/content', {
+  method: 'PUT', headers: { 'content-type': 'application/octet-stream' }, body: new Uint8Array(4096),
+}));
+check('N1 字节流端点（/file/content）不受上限影响', limRes.status === 200
+  && (await limRes.json()).streamed === 4096);
+
+// 白名单按「方法 + 路径」精确匹配：同一路径换个方法就不是字节流端点
+limRes = await mini.fetch(new Request('http://t/api/v4/file/content', {
+   method: 'PATCH', headers: { 'content-type': 'application/json' }, body: bigJson,
+ }));
+check('N1 白名单不按路径前缀放行（同路径别的方仍受限）', limRes.status === 404 || limRes.status === 413);
+
+const { isStreamingBodyRoute } = await import(`file://${limitOut}?v=${Date.now()}-stream`);
+check('N1 白名单命中 PUT /file/content',
+  isStreamingBodyRoute('PUT', '/api/v4/file/content') === true);
+check('N1 白名单命中分片上传',
+  isStreamingBodyRoute('POST', '/api/v4/file/upload/abc/3') === true);
+check('N1 白名单命中头像上传',
+  isStreamingBodyRoute('PUT', '/api/v4/user/setting/avatar') === true);
+check('N1 白名单命中 WOPI PutFile',
+  isStreamingBodyRoute('POST', '/api/v4/file/wopi/abc/contents') === true);
+check('N1 白名单不含创建上传会话（JSON 端点）',
+  isStreamingBodyRoute('PUT', '/api/v4/file/upload') === false);
+check('N1 白名单不含普通 JSON 端点',
+  isStreamingBodyRoute('POST', '/api/v4/share/create') === false);
+check('N1 白名单方法敏感',
+  isStreamingBodyRoute('GET', '/api/v4/file/content') === false
+  && isStreamingBodyRoute('POST', '/api/v4/file/content') === false);
+
+// 上限不是拍脑袋的常数：要跟着站点的批量上限（max_batched_file）走，
+// 否则管理员把它调大以后，正常的大批量请求会被 413 误杀。
+const { jsonBodyCapFor, MAX_JSON_BODY_BYTES, HARD_MAX_JSON_BODY_BYTES } = await import(
+  `file://${limitOut}?v=${Date.now()}-cap`
+);
+check('N2 默认批量上限（3000）落到兜底 1 MiB', jsonBodyCapFor(3000) === MAX_JSON_BODY_BYTES);
+check('N2 批量上限调大后上限跟着涨', jsonBodyCapFor(20000) === Math.min(HARD_MAX_JSON_BODY_BYTES, 20000 * 256));
+check('N2 批量上限调大后不再误杀 1.2 MB 正文', jsonBodyCapFor(20000) > 1_200_000);
+check('N2 上限有硬顶（8 MiB）', jsonBodyCapFor(10_000_000) === HARD_MAX_JSON_BODY_BYTES);
+check('N2 非法 / 负数 / NaN 退回兜底', jsonBodyCapFor(Number.NaN) === MAX_JSON_BODY_BYTES
+  && jsonBodyCapFor(-5) === MAX_JSON_BODY_BYTES && jsonBodyCapFor(0) === MAX_JSON_BODY_BYTES);
 
 // WOPI token 常量时间比较
 check('W1 WOPI token 用 timingSafeEqual', fileSrc.includes('timingSafeEqual(session.token, accessToken)'));
@@ -434,6 +547,62 @@ check('A1 agent 递归有深度上限', agentSrc.includes('MAX_WALK_DEPTH') && a
   check('A2 根内符号链接仍可用', resolveInRoot('alias/ok.txt').startsWith(rootDir));
   check('A2 新建文件按父目录校验后放行', resolveInRoot('sub/new.txt').startsWith(rootDir));
 }
+
+// ---------------------------------------------------------------------------
+// Semgrep `--config auto` 告警（code scanning 的 semgrep 类别）
+// 1 error + 4 warning：动态正则 3 处、原型链遍历 1 处、误报 1 处
+// ---------------------------------------------------------------------------
+const safeRegexOut = path.join(tmp, 'saferegex.mjs');
+await esbuild.build({
+  entryPoints: [path.join(ROOT, 'src/lib/safeRegex.ts')],
+  bundle: true, format: 'esm', platform: 'node', target: 'node22', outfile: safeRegexOut, logLevel: 'silent',
+});
+const { compileUserPattern, testUserPattern, MAX_PATTERN_LENGTH } = await import(`file://${safeRegexOut}?v=${Date.now()}`);
+
+// 灾难性回溯的几个经典形状必须编译失败
+for (const evil of ['(a+)+$', '(a*)*b', '([a-z]+){2,}', 'a**', 'x'.repeat(MAX_PATTERN_LENGTH + 1)]) {
+  check(`R1 拒绝回溯爆炸/超长正则 ${JSON.stringify(evil.slice(0, 12))}`, compileUserPattern(evil) === null);
+}
+check('R1 非法正则返回 null', compileUserPattern('[unclosed') === null);
+check('R1 非字符串返回 null', compileUserPattern(undefined) === null && compileUserPattern(42) === null);
+// 正常规则不能被误伤
+check('R1 ^\\.(pdf|docx)$ 可用', testUserPattern(compileUserPattern('^\\.(pdf|docx)$'), '.pdf') === true);
+check('R1 (ab)+ 可用（组内无嵌套量词）', compileUserPattern('(ab)+') !== null);
+check('R1 ^(.+)$ 可用', compileUserPattern('^(.+)$') !== null);
+check('R1 主体超长时截断而不是整段回溯',
+  testUserPattern(compileUserPattern('^a+$'), 'a'.repeat(200_000)) === true);
+// 文件名策略已抽到 lib/policyName（WebDAV / 改名 / COPY-MOVE 复用同一份校验），
+// 所以这里跟着改到新位置：判定逻辑仍必须走上限版本。
+check('R1 上传策略走上限版本', read('src/lib/policyName.ts').includes('compileUserPattern(pattern)')
+  && read('src/lib/policyName.ts').includes('testUserPattern(re, name)')
+  && read('src/services/upload.ts').includes('assertPolicyNameAllowed(policy, name)'));
+
+// 动态正则：属性名/标签名改成静态表
+const noDynamicRegExp = (src) => !src.split('\n').some((l) => !/^\s*(\/\/|\*)/.test(l) && /new RegExp\(/.test(l));
+check('R2 WOPI 属性解析不再拼正则', noDynamicRegExp(read('src/routes/admin.ts'))
+  && read('src/routes/admin.ts').includes('WOPI_ATTRS'));
+check('R2 S3 列表标签解析不再拼正则', noDynamicRegExp(read('src/storage/s3.ts'))
+  && read('src/storage/s3.ts').includes('LIST_ITEM_TAGS'));
+
+// 原型链：模板路径只能走自有属性
+const mailOut = path.join(tmp, 'mail.mjs');
+// smtp.ts 顶层 `import { connect } from 'cloudflare:sockets'`，Node 加载不了这个
+// scheme；模板渲染跟 socket 无关，用一个只会在被调用时抛错的桩替掉。
+const socketStub = path.join(tmp, 'cf-sockets-stub.mjs');
+writeFileSync(socketStub, 'export const connect = () => { throw new Error("cf:sockets stub"); };\n');
+await esbuild.build({
+  entryPoints: [path.join(ROOT, 'src/services/mail.ts')],
+  bundle: true, format: 'esm', platform: 'node', target: 'node22', outfile: mailOut, logLevel: 'silent',
+  alias: { 'cloudflare:sockets': socketStub, 'cloudflare:workers': socketStub },
+});
+const { renderTemplate } = await import(`file://${mailOut}?v=${Date.now()}`);
+check('R3 正常占位符仍然渲染', renderTemplate('hi {{ .user.name }}', { user: { name: 'a' } }) === 'hi a');
+check('R3 取不到的字段渲染成空串', renderTemplate('[{{ .user.nope }}]', { user: {} }) === '[]');
+check('R3 __proto__ 被挡', renderTemplate('[{{ .__proto__.x }}]', {}) === '[]');
+check('R3 constructor 被挡', renderTemplate('[{{ .constructor.constructor }}]', {}) === '[]');
+check('R3 冒充自有属性也不行', renderTemplate('[{{ .a.constructor }}]', { a: { b: 1 } }) === '[]');
+check('R3 原型上的继承属性不可见', renderTemplate('[{{ .toString }}]', { a: 1 }) === '[]');
+
 
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);

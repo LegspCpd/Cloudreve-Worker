@@ -268,4 +268,14 @@ export const RATE_LIMITS = {
    * 无限速时是无认证可放大的写库入口。
    */
   oauthAppByIp: { bucket: 'oauth:app:ip', limit: 120, windowSec: 60 },
+  /**
+   * 内置 SVG 验证码（GET /site/captcha）：30 次 / 分钟。
+   *
+   * 这个端点完全匿名，且**每次调用写一条 KV**（`captcha:<ticket>` → 答案，
+   * TTL 30 分钟，与上游 `CaptchaTTL` 一致）。不限速时是一个「每请求一次 KV
+   * 写 + 30 分钟存储」的放大器：刷满 KV 日写配额后，同一个 KV 命名空间里的
+   * 2FA 会话、找回密码令牌、上传会话都会写失败 —— 登录直接不可用。
+   * 30/分钟对正常人（点一次刷新一次）绰绰有余。
+   */
+  captchaByIp: { bucket: 'site:captcha:ip', limit: 30, windowSec: 60 },
 } as const;

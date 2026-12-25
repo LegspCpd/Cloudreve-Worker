@@ -17,6 +17,7 @@ import { BooleanSet, EntityType, FileType, GroupPermission, PolicyType } from '.
 import { walkForDelete, type DeleteNodeRow } from '../lib/deleteWalker';
 import { generateSavePath } from './savepath';
 import { mimeByExt } from '../lib/mime';
+import { assertPolicyNameAllowed } from '../lib/policyName';
 import { timingSafeEqual } from '../lib/crypto';
 import {
   deriveFileMasterKey,
@@ -1496,6 +1497,11 @@ export class FileSystemService {
       policy = await actor.resolvePolicy(null);
     }
 
+    // 文件名约束（扩展名黑白名单 / 名称正则）必须在建行**之前**过：
+    // WebDAV PUT 是「fs.create 建空行 → overwriteContent 再校验」，晚一步校验
+    // 会留下 0 字节的空文件行，还把 40050 变成 500。
+    if (type === 'file') assertPolicyNameAllowed(policy, name);
+
     // 「保存到我的网盘」的落点：前端用 `POST /file/create` 建一个目录，并在 metadata 里
     // 带 `sys:shared_redirect` 指向分享 URI；服务端据此把它标成**符号目录**
     // （原版 `manager.Create` 的 operation.go:116-135 → `dbfs.WithSymbolicLink()`）。
@@ -1598,6 +1604,17 @@ export class FileSystemService {
 
     const nameError = validateName(newName);
     if (nameError) throw new AppError(CodeIllegalObjectName, nameError);
+
+    // 改名同样受策略约束：先传成 `a.txt` 再改名成 `a.exe` 能直接绕开扩展名
+    // 黑名单 / 名称正则（上传路径的校验管不到这里）。策略行查不到（已删除的
+    // 策略、历史脏数据）时不拦，避免把改名整体锁死。
+    if (file.type === FileType.File) {
+      const policy =
+        file.storage_policy_files != null
+          ? await this.ctx.policies.byId(file.storage_policy_files)
+          : null;
+      assertPolicyNameAllowed(policy, newName);
+    }
 
     // 目标目录下不能已有同名节点
     const sibling = await this.ctx.files.childByName(file.file_children, newName);
@@ -1704,6 +1721,18 @@ export class FileSystemService {
       }
       const nameError = validateName(finalName);
       if (nameError) throw new AppError(CodeIllegalObjectName, nameError);
+
+      // COPY / MOVE 带改名（WebDAV 的 Destination 换了名字）是第三条改名入口：
+      // 只校验语法不管策略的话，`a.txt` 复制/移动成 `a.exe` 同样绕开黑名单。
+      // 用文件当前所在策略判定（与 rename 一致）；整盘搬家不改名时不动，
+      // 免得把「把已有文件挪个目录」变成策略错误。
+      if (finalName !== src.name && src.type === FileType.File) {
+        const srcPolicy =
+          src.storage_policy_files != null
+            ? await this.ctx.policies.byId(src.storage_policy_files)
+            : null;
+        assertPolicyNameAllowed(srcPolicy, finalName);
+      }
 
       if (copy) {
         // 防止把目录复制到自己内部（与 move 分支一致），否则 copyRecursive 会无限

@@ -14,6 +14,7 @@
 import { oidcFetchJson } from './oidcHttp';
 import type { Env } from '../env';
 import { kvFor } from './kvRouter';
+import { timingSafeEqual } from './crypto';
 
 const JWKS_TTL = 3600;
 const JWKS_PREFIX = 'oidc_jwks_';
@@ -148,13 +149,27 @@ export async function verifyIdToken(args: VerifyIdTokenArgs): Promise<Record<str
     ? claims.aud.map(String)
     : [String(claims.aud ?? '')];
   if (!aud.includes(args.clientId)) throw new Error('OIDC id_token audience mismatch');
+  // 多受众 token 必须说明「为谁签发」（OIDC Core 3.1.3.7，go-oidc 的 Verify 同样要求）。
+  // 只看 aud 包含自己，等于接受「这张 token 本来是发给别的 RP 的」：
+  // 同一个 IdP 上另一个客户端拿到的 token，只要 aud 里顺便带了我们，就能登进来。
+  const azp = typeof claims.azp === 'string' ? claims.azp : '';
+  if (aud.length > 1 && !azp) {
+    throw new Error('OIDC id_token has multiple audiences but no azp claim');
+  }
+  if (azp) {
+    // 常数时间比较：azp 是我们自己的 client_id（可公开），但这里和 nonce 共用同一条
+    // 约束，不必为省一次比较留一个「长度不同提前返回」的形状。
+    if (!timingSafeEqual(azp, args.clientId)) throw new Error('OIDC id_token azp mismatch');
+  }
   if (typeof claims.exp !== 'number' || claims.exp <= now) throw new Error('OIDC id_token expired');
   if (typeof claims.iat === 'number' && claims.iat > now + 60) {
     throw new Error('OIDC id_token issued in the future');
   }
   if (typeof claims.sub !== 'string' || !claims.sub) throw new Error('OIDC id_token missing sub');
   // 我们每次发起登录都写了 nonce，所以 id_token 必须带且必须匹配。
-  if (typeof claims.nonce !== 'string' || claims.nonce !== args.expectedNonce) {
+  // nonce 是一次性防重放凭据（存在我们这边的 KV 里），比对走恒时比较：
+  // 逐字符提前返回会把「猜对了几位」泄漏在响应时间里。
+  if (typeof claims.nonce !== 'string' || !timingSafeEqual(claims.nonce, args.expectedNonce)) {
     throw new Error('OIDC id_token nonce mismatch');
   }
   return claims;

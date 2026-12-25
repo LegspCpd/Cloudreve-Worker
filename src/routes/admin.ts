@@ -1476,8 +1476,17 @@ adminRoutes.get('/tool/wopi', async (c) => {
   }
   const xml = await res.text();
 
-  const attr = (tag: string, name: string): string =>
-    new RegExp(`${name}="([^"]*)"`).exec(tag)?.[1] ?? '';
+  // 属性名是本文件里的字面量，用固定表替代 `new RegExp(...)`：既不引入
+  // 动态正则（WOPI 服务器返回的 XML 是外部输入，模式不该跟着它变），也让
+  // 调用方在类型上无法传进任意字符串。
+  const WOPI_ATTRS = {
+    ext: /\bext="([^"]*)"/,
+    name: /\bname="([^"]*)"/,
+    urlsrc: /\burlsrc="([^"]*)"/,
+    favIconUrl: /\bfavIconUrl="([^"]*)"/,
+  } as const;
+  const attr = (tag: string, name: keyof typeof WOPI_ATTRS): string =>
+    WOPI_ATTRS[name].exec(tag)?.[1] ?? '';
 
   const viewers: Record<string, unknown>[] = [];
   const appRe = /<app\b([^>]*?)(?:\/>|>([\s\S]*?)<\/app>)/g;

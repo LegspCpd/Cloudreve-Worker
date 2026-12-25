@@ -170,7 +170,7 @@ export async function warmAllCaches(env: Env): Promise<{ id: string; ok: boolean
     try {
       ok = await entry.warm(env);
     } catch (e) {
-      console.error(`cache warm failed: ${entry.id}`, e instanceof Error ? e.message : String(e));
+      console.error('cache warm failed: %s', entry.id, e instanceof Error ? e.message : String(e));
       ok = false;
     }
     out.push({ id: entry.id, ok });

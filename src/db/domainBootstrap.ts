@@ -187,7 +187,7 @@ export async function ensureDomainShards(env: Env): Promise<void> {
       console.log(`domain shard ready: ${name} (own database)`);
     } catch (e) {
       // 失败已在 ensureDomain 内做了长 TTL 降级（该域回退主库），cron 每小时重试
-      console.error(`domain shard bootstrap failed for ${name}:`, e instanceof Error ? e.message : String(e));
+      console.error('domain shard bootstrap failed for %s:', name, e instanceof Error ? e.message : String(e));
     }
   }
 }

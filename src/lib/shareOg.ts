@@ -46,6 +46,22 @@ export function extractShare(path: string, query: (name: string) => string | und
   return null;
 }
 
+/**
+ * 内联 `<script>` 里的字符串字面量。
+ *
+ * `JSON.stringify` 不转义 `<`，所以 `</script>` 会把标签提前闭合，后面的
+ * 内容按 HTML 解析 —— 一个 `redirectUrl` 就能在本站种下脚本。当前唯一的
+ * 调用方（middleware/sharePreview）已用 `encodeURIComponent` 编过路径，
+ * 但这层不该依赖调用方的编码习惯：模板对任何入参都必须自洽。
+ */
+export function jsString(value: string): string {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
 export function escapeHtml(value: string): string {
   return value
     .replace(/&/g, '&amp;')
@@ -89,7 +105,7 @@ export function renderOgPage(data: OgPageData): string {
   const description = escapeHtml(data.description);
   const image = escapeHtml(data.image);
   const shareUrl = escapeHtml(data.shareUrl);
-  const redirect = JSON.stringify(data.redirectUrl);
+  const redirect = jsString(data.redirectUrl);
   return `<!DOCTYPE html>
 <html>
 <head>

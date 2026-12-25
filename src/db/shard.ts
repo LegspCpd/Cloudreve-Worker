@@ -270,7 +270,7 @@ export function resolveDomainHandle(env: Env, domain: DomainName): DbHandle {
     };
   } catch (e) {
     noteDomainFailure(domain);
-    console.error(`domain "${domain}" client init failed, falling back to primary:`, e instanceof Error ? e.message : String(e));
+    console.error('domain "%s" client init failed, falling back to primary:', domain, e instanceof Error ? e.message : String(e));
     return { sql: getSql(env), index: 0, source: SOURCE_NAMES[0], degraded: true };
   }
 }

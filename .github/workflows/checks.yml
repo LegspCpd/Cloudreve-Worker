@@ -262,6 +262,14 @@ jobs:
           npm run test:rate-limit
           npm run test:sse
           npm run test:multidb
+          # Archive dispatch end to end, including zip entry traversal never
+          # reaching disk: declared in package.json but called from no workflow
+          # means the agent-side path-escape regression has no net at all.
+          npm run test:agent-archive
+          # Paid-share charge SQL build plus contract. The *.mjs suites above
+          # already cover the runtime side; nothing ran the build script itself,
+          # so a break there waited for a developer to hit it locally.
+          npm run test:share-purchase
 
   # -------------------------------------------------------------------------
   # Repo structure (push / pull_request / dispatch)
