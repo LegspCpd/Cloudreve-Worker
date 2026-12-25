@@ -437,6 +437,12 @@ const { jsonBodyLimit } = await import(`file://${limitOut}?v=${Date.now()}`);
 const mini = new Hono();
 mini.use('/api/*', jsonBodyLimit(1024));
 mini.post('/api/echo', async (c) => c.json(await c.req.json().catch(() => 'parse-failed')));
+// 只声明了「字节不在这里缓冲」的那几个端点：它们必须原样收到整个流
+mini.put('/api/v4/file/content', async (c) => {
+  const body = c.req.raw.body;
+  const len = body ? (await new Response(body).arrayBuffer()).byteLength : 0;
+  return c.json({ streamed: len });
+});
 const postJson = (body, headers = { 'content-type': 'application/json' }) =>
   mini.fetch(new Request('http://t/api/echo', { method: 'POST', headers, body }));
 
@@ -444,6 +450,20 @@ let limRes = await postJson(JSON.stringify({ a: 1 }));
 check('N1 正常 JSON 正文放行', limRes.status === 200 && (await limRes.json()).a === 1);
 limRes = await postJson('{"a":"' + 'x'.repeat(4096) + '"}');
 check('N1 超限（带 Content-Length）回 413', limRes.status === 413);
+
+// 上限不能只看 Content-Type：路由里的 c.req.json() 根本不检查声明类型，
+// 换一个 Content-Type 就能把 100MB 的 JSON 直接送进 JSON.parse。
+const bigJson = '{"a":"' + 'x'.repeat(4096) + '"}';
+for (const headers of [
+  { 'content-type': 'text/plain' },
+  { 'content-type': 'application/octet-stream' },
+  { 'content-type': 'image/png' },
+  {},
+]) {
+  const label = headers['content-type'] ?? '(无 Content-Type)';
+  limRes = await postJson(bigJson, headers);
+  check(`N1 超限正文配 ${label} 同样回 413`, limRes.status === 413);
+}
 const chunked = new ReadableStream({
   start(ctrl) {
     ctrl.enqueue(new TextEncoder().encode('{"a":"'));
@@ -456,8 +476,35 @@ limRes = await mini.fetch(new Request('http://t/api/echo', {
   method: 'POST', headers: { 'content-type': 'application/json' }, body: chunked, duplex: 'half',
 }));
 check('N1 超限（分块、无 Content-Length）也回 413', limRes.status === 413);
-limRes = await postJson(new Uint8Array(4096), { 'content-type': 'image/png' });
-check('N1 非 JSON 正文不受影响', limRes.status === 200);
+// 反方向也要钉住：字节流端点不能被缓冲/截断，否则大文件上传与头像全部坏掉。
+limRes = await mini.fetch(new Request('http://t/api/v4/file/content', {
+  method: 'PUT', headers: { 'content-type': 'application/octet-stream' }, body: new Uint8Array(4096),
+}));
+check('N1 字节流端点（/file/content）不受上限影响', limRes.status === 200
+  && (await limRes.json()).streamed === 4096);
+
+// 白名单按「方法 + 路径」精确匹配：同一路径换个方法就不是字节流端点
+limRes = await mini.fetch(new Request('http://t/api/v4/file/content', {
+   method: 'PATCH', headers: { 'content-type': 'application/json' }, body: bigJson,
+ }));
+check('N1 白名单不按路径前缀放行（同路径别的方仍受限）', limRes.status === 404 || limRes.status === 413);
+
+const { isStreamingBodyRoute } = await import(`file://${limitOut}?v=${Date.now()}-stream`);
+check('N1 白名单命中 PUT /file/content',
+  isStreamingBodyRoute('PUT', '/api/v4/file/content') === true);
+check('N1 白名单命中分片上传',
+  isStreamingBodyRoute('POST', '/api/v4/file/upload/abc/3') === true);
+check('N1 白名单命中头像上传',
+  isStreamingBodyRoute('PUT', '/api/v4/user/setting/avatar') === true);
+check('N1 白名单命中 WOPI PutFile',
+  isStreamingBodyRoute('POST', '/api/v4/file/wopi/abc/contents') === true);
+check('N1 白名单不含创建上传会话（JSON 端点）',
+  isStreamingBodyRoute('PUT', '/api/v4/file/upload') === false);
+check('N1 白名单不含普通 JSON 端点',
+  isStreamingBodyRoute('POST', '/api/v4/share/create') === false);
+check('N1 白名单方法敏感',
+  isStreamingBodyRoute('GET', '/api/v4/file/content') === false
+  && isStreamingBodyRoute('POST', '/api/v4/file/content') === false);
 
 // 上限不是拍脑袋的常数：要跟着站点的批量上限（max_batched_file）走，
 // 否则管理员把它调大以后，正常的大批量请求会被 413 误杀。

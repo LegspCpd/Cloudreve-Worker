@@ -1,18 +1,25 @@
 /**
- * JSON 正文的全局大小上限。
+ * 请求正文的全局大小上限。
  *
- * `lib/bodyLimit.ts` 里的 `readJsonLimited` 只保护显式改用它的一小批端点
- * （登录/注册/支付/DAV）；其余几十个 `await c.req.json()` 的登录态端点
- * 没有任何上限。平台层最多允许 100MB 请求体，而 isolate 只有 128MB ——
- * 一个 1 亿字节的 JSON POST 会让 `JSON.parse` 把整池打爆，同 isolate 上
- * 并发的其它请求一起 1102。注册开放的站点上这等价于匿名 DoS。
+ * 为什么需要：`lib/bodyLimit.ts` 里的 `readJsonLimited` 只保护显式改用它的一小批
+ * 端点（登录/注册/支付/DAV）；其余几十个 `await c.req.json()` 的端点没有上限。
+ * 平台层允许 100MB 请求体，而 isolate 只有 128MB —— 一个 1 亿字节的正文会让
+ * `JSON.parse` 把整池打爆，同 isolate 上并发的其它请求一起 1102。
  *
- * 做法：在路由之前把 JSON 正文**读到有上限的缓冲区**，超限直接 413；
- * 读数在限内则用缓冲区重建 Request，下游 `c.req.json()` 行为不变。
- * 只读一次、只在限内多占一份内存（≤ 上限），比让 `JSON.parse` 吃满整个
- * isolate 便宜得多，也不依赖各路由记得自己限制。
+ * ⚠️ 判定**不能看 Content-Type**。之前这里是
+ * `if (!contentType.includes('json')) return next();` —— 而路由里的
+ * `c.req.json()` 并不检查声明类型（Hono 的 `json()` 就是
+ * `JSON.parse(await this.text())`），所以 `Content-Type: text/plain` 配一个
+ * 100MB 的 JSON 正文照样进 `JSON.parse`，上限形同虚设。
  *
- * 非 JSON（二进制上传、DAV PUT、表单）原样放行 —— 它们各自已有流式限制。
+ * 现在的判据是「方法 + 路径」：
+ *   - 除了 `STREAMING_BODY_ROUTES` 里列出的**文件字节流**端点，其余
+ *     POST/PUT/PATCH/DELETE 一律按上限读进缓冲区，声明什么类型都一样；
+ *   - 字节流端点原样放行，它们各有自己的上限（`avatar_size`、分片大小、
+ *     驱动的流式写入），在这里缓冲等于把它们一起打死。
+ *
+ * 这个白名单必须「方法 + 精确路径」匹配。用「像不像上传路径」或
+ * 「Content-Type 是不是二进制」来猜，就又回到了见 Content-Type 就信的老问题。
  */
 import type { MiddlewareHandler } from 'hono';
 import { readBytesLimited } from '../lib/bodyLimit';
@@ -27,6 +34,30 @@ export const HARD_MAX_JSON_BODY_BYTES = 8 * 1024 * 1024;
 
 /** 每条 URI 预留的字节数（`cloudreve://my/a/b/c.txt` 实测 30~120 字节）。 */
 const BYTES_PER_URI = 256;
+
+/**
+ * 正文是**文件字节流**的端点，原样放行（不在这里读进内存）。
+ *
+ * - `PUT  /file/content`            覆盖文件内容（原始字节流交给驱动）
+ * - `POST /file/upload/:sid/:index` 分片上传
+ * - `PUT  /user/setting/avatar`     头像（路由自己的上限是 `avatar_size`）
+ * - `POST /file/wopi/:id/contents`  WOPI PutFile
+ *
+ * 都允许尾斜杠：Hono 不匹配带尾斜杠的请求（会 404），但上限判定不该因为多一个
+ * 斜杠就变成「缓冲一个几十 MB 的上传」。
+ */
+export const STREAMING_BODY_ROUTES: ReadonlyArray<{ method: string; re: RegExp }> = [
+  { method: 'PUT', re: /^\/api\/v4\/file\/content\/?$/ },
+  { method: 'POST', re: /^\/api\/v4\/file\/upload\/[^/]+\/[^/]+\/?$/ },
+  { method: 'PUT', re: /^\/api\/v4\/user\/setting\/avatar\/?$/ },
+  { method: 'POST', re: /^\/api\/v4\/file\/wopi\/[^/]+\/contents\/?$/ },
+];
+
+/** 该请求的正文是不是「文件字节流」（不能在这里缓冲）。 */
+export function isStreamingBodyRoute(method: string, path: string): boolean {
+  const m = method.toUpperCase();
+  return STREAMING_BODY_ROUTES.some((r) => r.method === m && r.re.test(path));
+}
 
 /**
  * 按站点的批量上限推算本请求的正文上限。
@@ -47,10 +78,11 @@ export function jsonBodyLimit(
   limit: number | ((c: Parameters<MiddlewareHandler>[0]) => number) = MAX_JSON_BODY_BYTES,
 ): MiddlewareHandler {
   return async (c, next) => {
-    if (!BODY_METHODS.has(c.req.method)) return next();
-    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
-    if (!contentType.includes('json')) return next();
+    const method = c.req.method.toUpperCase();
+    if (!BODY_METHODS.has(method)) return next();
     if (!c.req.raw.body) return next();
+    // 字节流端点自己限制；其余一律按上限读 —— 不声明 Content-Type 也读。
+    if (isStreamingBodyRoute(method, c.req.path)) return next();
 
     const maxBytes = typeof limit === 'function' ? limit(c) : limit;
     let bytes: Uint8Array;

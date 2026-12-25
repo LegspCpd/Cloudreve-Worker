@@ -86,7 +86,7 @@ async function bundle(name, entry) {
 }
 
 const { totpCodeAt, verifyTotpStep, validateTotp, generateTotpSecret } = await bundle('totp', 'src/lib/totp.ts');
-const { consumeTotpStep } = await bundle('totpReplay', 'src/lib/totpReplay.ts');
+const { consumeTotpStep, consumeTotpStepOnce } = await bundle('totpReplay', 'src/lib/totpReplay.ts');
 
 const db = new PGlite();
 const sql = makeSql(db);
@@ -134,6 +134,40 @@ check('另一个用户的时间片独立计数', (await consumeTotpStep(sql, 9, 
   check('并发 5 次同一时间片只成功一次', results.filter(Boolean).length === 1, JSON.stringify(results));
 }
 
+// 首次使用（表里还没有行）的并发：这是三步写法会撞 23505 的路径。
+// PGlite 只有一条连接、查询天然串行，所以这里真正钉住的是「不抛异常且只成功
+// 一次」；跨连接的原子性由单条 `INSERT ... ON CONFLICT` 语句本身保证
+// （见文件末尾的源码级断言）。
+{
+  await db.query(`DELETE FROM key_values WHERE key = $1`, ['totp_step:77']);
+  const results = await Promise.all(
+    Array.from({ length: 8 }, () => consumeTotpStep(sql, 77, COUNTER + 200)),
+  );
+  check('首次使用并发 8 次：不抛异常、只成功一次',
+    results.filter(Boolean).length === 1, JSON.stringify(results));
+}
+
+// --- 脏行不能变成后门 ------------------------------------------------------
+{
+  // value 不是数字：既不能比较大小，也不该被覆盖放行
+  await db.query(
+    `INSERT INTO key_values (key, value, metadata, expire_at) VALUES ($1, 'not-a-number', NULL, now() + interval '1 hour')
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, expire_at = EXCLUDED.expire_at`,
+    ['totp_step:88'],
+  );
+  check('value 非数字的脏行按「已用过」处理', (await consumeTotpStep(sql, 88, COUNTER + 300)) === false);
+}
+{
+  // expire_at 为 NULL：没有过期时间不等于「可以覆盖」
+  await db.query(
+    `INSERT INTO key_values (key, value, metadata, expire_at) VALUES ($1, $2, NULL, NULL)
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, expire_at = NULL`,
+    ['totp_step:99', String(COUNTER + 400)],
+  );
+  check('expire_at 为 NULL 的同一时间片被拒', (await consumeTotpStep(sql, 99, COUNTER + 400)) === false);
+  check('expire_at 为 NULL 但时间片更新时放行', (await consumeTotpStep(sql, 99, COUNTER + 401)) === true);
+}
+
 // --- 过期记录视同不存在 ----------------------------------------------------
 {
   await consumeTotpStep(sql, 55, COUNTER);
@@ -160,10 +194,80 @@ check('另一个用户的时间片独立计数', (await consumeTotpStep(sql, 9, 
   check('user.ts 有 4 处消费调用（登录 / 二次验证 / 开启 / 关闭）', consumeCalls.length === 4, `${consumeCalls.length}`);
   check('user.ts 不再直接调用裸 validateTotp', !/validateTotp\(/.test(src));
   check('consumeTotp 里同时校验并消费', src.includes('await verifyTotpStep(code, secret)')
-    && src.includes('await consumeTotpStep(this.ctx.sql, userId, step)'));
+    && /consumeTotpStep\(this\.ctx\.sql, userId, s\)/.test(src));
   const replaySrc = readFileSync(path.join(ROOT, 'src/lib/totpReplay.ts'), 'utf8');
-  check('消费是「判定 + 写入」单条 SQL（UPDATE ... RETURNING / INSERT ... NOT EXISTS）',
-    replaySrc.includes('RETURNING key') && replaySrc.includes('WHERE NOT EXISTS'));
+  // 只看代码，不看注释：注释里会提到旧的三步写法（NOT EXISTS / DELETE）作为背景。
+  const replayCode = replaySrc
+    .split('\n')
+    .filter((line) => {
+      const t = line.trim();
+      return !(t.startsWith('*') || t.startsWith('//') || t.startsWith('/*'));
+    })
+    .join('\n');
+  // 判定与写入必须是**同一条**语句。三步写法（DELETE 过期行 → UPDATE → INSERT …
+  // WHERE NOT EXISTS）在首次使用时会让两个并发请求都看到「没有行」：
+  // 一个插进去，另一个撞主键 23505 → 500 而不是 false。
+  check('消费用单条 INSERT ... ON CONFLICT',
+    replayCode.includes('ON CONFLICT (key) DO UPDATE') && replayCode.includes('RETURNING key'));
+  check('不再有 NOT EXISTS 的「先查后插」', !replayCode.includes('WHERE NOT EXISTS'));
+  check('不再有需要单独清理的过期行 DELETE', !replayCode.includes('DELETE FROM'));
+  check('只有一条写语句（update/insert 合并后仅剩一次 sql(...) 调用）',
+    (replayCode.match(/await sql\(/g) ?? []).length === 1,
+    JSON.stringify(replayCode.match(/await sql\(/g)));
+}
+
+// --- 单请求内「一个码过两道闸」只落一次库 ---------------------------------
+// 关 2FA + 改密码（站点开了 reauth_2fa）会用同一个码验两次。第一次消费把它
+// 写进库，第二次必须被认成「本请求已验过的人」，而不是重放。
+{
+  const state = { step: null };
+  let calls = 0;
+  const consume = async () => {
+    calls += 1;
+    return true;
+  };
+  const first = await consumeTotpStepOnce(state, consume, COUNTER);
+  const second = await consumeTotpStepOnce(state, consume, COUNTER);
+  check('同一请求内同一个码两次都通过', first === true && second === true);
+  check('但只落一次库', calls === 1, `calls=${calls}`);
+  check('状态记的是这个时间片', state.step === COUNTER);
+}
+{
+  // 不同的码在同一请求里仍然要各自落库（不是「本请求只消费一次」）
+  const state = { step: null };
+  let calls = 0;
+  const consume = async () => {
+    calls += 1;
+    return true;
+  };
+  await consumeTotpStepOnce(state, consume, COUNTER);
+  await consumeTotpStepOnce(state, consume, COUNTER + 1);
+  check('同一请求里换一个码会重新落库', calls === 2, `calls=${calls}`);
+}
+{
+  // 库拒绝（跨请求重放 / 更早的码）时必须如实返回 false，且不推进状态
+  const state = { step: null };
+  let calls = 0;
+  const deny = async () => {
+    calls += 1;
+    return false;
+  };
+  const got = await consumeTotpStepOnce(state, deny, COUNTER);
+  check('库拒绝时返回 false', got === false);
+  check('被拒后状态不推进', state.step === null);
+  const next = await consumeTotpStepOnce(state, async () => {
+    calls += 1;
+    return true;
+  }, COUNTER + 1);
+  check('被拒后下一个码照常落库', next === true && calls === 2, `calls=${calls}`);
+}
+
+// --- 源码级：UserService 用单请求闸门，而不是模块级缓存 ---------------------
+{
+  const src = readFileSync(path.join(ROOT, 'src/services/user.ts'), 'utf8');
+  check('user.ts 用 consumeTotpStepOnce', src.includes('consumeTotpStepOnce('));
+  check('闸门状态挂在实例上（每请求新建）', src.includes('this.totpStepState'));
+  check('没有模块级可变状态（跨请求共享就等于不消费）', !/^let\s+totp\w*\s*[:=]/m.test(src));
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

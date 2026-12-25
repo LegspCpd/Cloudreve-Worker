@@ -43,7 +43,7 @@ import { md5 } from '../lib/md5';
 import { hashUserState, RevokeTokenPrefix, UsedRefreshPrefix, type Claims } from '../lib/jwt';
 import { randomString } from '../lib/crypto';
 import { generateTotpSecret, verifyTotpStep } from '../lib/totp';
-import { consumeTotpStep } from '../lib/totpReplay';
+import { consumeTotpStep, consumeTotpStepOnce } from '../lib/totpReplay';
 import { MailService } from './mail';
 import { kvFor } from '../lib/kvRouter';
 import { ensureAuditTables, isUndefinedTableError } from '../db/auditTables';
@@ -310,11 +310,26 @@ export class UserService {
    * 失败一律回 `Code2FACodeErr`；「码正确但已用过」给一句能看懂的提示，
    * 免得用户以为是打错了。
    */
+  /**
+   * 本请求已经消费过的时间片。
+   *
+   * 「关 2FA + 改密码」一个请求会用同一个码过两道闸（关 2FA 的校验，加上
+   * `reauth_2fa` 的二次验证）—— 第一次消费落库后，第二次再走
+   * `consumeTotpStep` 会被判成重放，合法请求直接失败。状态挂在实例上而不是
+   * 模块级：`UserService` 每请求新建，跨请求重放照样被库拒绝。
+   */
+  private totpStepState: { step: number | null } = { step: null };
+
   private async consumeTotp(userId: number, code: string, secret: string | null | undefined): Promise<void> {
     if (!secret) throw new AppError(Code2FACodeErr, 'Incorrect 2FA code');
     const step = await verifyTotpStep(code, secret);
     if (step === null) throw new AppError(Code2FACodeErr, 'Incorrect 2FA code');
-    if (!(await consumeTotpStep(this.ctx.sql, userId, step))) {
+    const ok = await consumeTotpStepOnce(
+      this.totpStepState,
+      (s) => consumeTotpStep(this.ctx.sql, userId, s),
+      step,
+    );
+    if (!ok) {
       throw new AppError(Code2FACodeErr, 'This 2FA code has already been used; wait for the next one');
     }
   }
