@@ -106,9 +106,9 @@ test('owner lookup failure stops a callback before accounting', async () => {
   await assert.rejects(service.completeByCallback(session.id, 'key'), /database offline/);
   assert.deepEqual(writes, []);
 });
-test('node direct uploads recheck active accounts and current scope before accounting', async () => {
-  for (const change of ['removed', 'suspended', 'revoked', 'group', 'disabled', 'allowed', 'legacy']) {
-    const { ctx, session, service, writes } = fixture();
+test('node direct uploads check access before completion and again before accounting', async () => {
+  for (const change of ['removed', 'suspended', 'revoked', 'group', 'disabled', 'allowed', 'legacy', 'during']) {
+    const { ctx, session, service, writes, driver } = fixture();
     session.nodeId = 3;
     const user = { id: session.uid, status: change === 'disabled' ? 'banned' : 'active' };
     const node = {
@@ -123,12 +123,33 @@ test('node direct uploads recheck active accounts and current scope before accou
       return change === 'removed' ? null : node;
     } };
     ctx.withUser = user => ({ user, groupSettingIdList: () => change === 'group' ? [5] : [3] });
+    driver.completeUpload = async () => {
+      writes.push('finish');
+      if (change === 'during') node.status = 'suspended';
+    };
+    ctx.entities.markRecyclable = async (entityId, id) => {
+      assert.deepEqual([entityId, id], [session.entityId, session.id]);
+      return { source: 'node-output' };
+    };
+    driver.delete = async paths => { assert.deepEqual(paths, ['node-output']); writes.push('remove'); return []; };
+    ctx.entities.hardDelete = async ids => { assert.deepEqual(ids, [session.entityId]); writes.push('retire'); };
     if (change === 'allowed' || change === 'legacy') {
       await service.completeByCallback(session.id, 'key');
-      assert.equal(writes.filter(w => w === 'claim').length, 1);
+      assert.deepEqual(writes, ['finish', 'claim', 'delete']);
     } else {
       await assert.rejects(service.completeByCallback(session.id, 'key'), /Unauthorized action/);
-      assert.deepEqual(writes, []);
+      assert.deepEqual(writes, change === 'during'
+        ? ['finish', 'remove', 'retire', 'delete']
+        : ['remove', 'retire', 'delete'], change);
     }
   }
+});
+test('a failed permission lookup is retryable and cannot finish or delete a node upload', async () => {
+  const { ctx, session, service, writes, driver } = fixture();
+  session.nodeId = 3;
+  ctx.nodes = { byId: async () => { throw Error('scope unavailable'); } };
+  driver.completeUpload = async () => { writes.push('finish'); };
+  driver.delete = async () => { writes.push('remove'); return []; };
+  await assert.rejects(service.completeByCallback(session.id, 'key'), /scope unavailable/);
+  assert.deepEqual(writes, []);
 });

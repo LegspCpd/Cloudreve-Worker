@@ -686,6 +686,21 @@ export class UploadService {
   // 收尾
   // -------------------------------------------------------------------------
 
+  /** Direct storage callbacks bypass the slave route. A lookup failure must
+   * leave the upload retryable. Only a definite denial may retire it. */
+  private async checkNodeUpload(
+    session: UploadSession, driver: StorageDriver, alreadyStored: boolean,
+  ): Promise<UserWithGroup> {
+    const [owner, node] = await Promise.all([
+      this.ctx.users.byIdWithGroup(session.uid),
+      this.ctx.nodes.byId(session.nodeId!),
+    ]);
+    if (owner && nodeAllowsAccount(node, this.ctx.withUser(owner))) return owner;
+    if (alreadyStored) await this.discardUploadedSession(session, driver);
+    else await this.discardSession(session);
+    throw Err.noPermission();
+  }
+
   private async finishUpload(session: UploadSession, external = false): Promise<void> {
     // 快速重试拦截：已完成过的会话直接跳过（省掉一次远端 completeUpload）。
     // 注意 KV 写是弱一致、且这里是 check-then-set，单独靠它挡不住真并发 ——
@@ -708,6 +723,9 @@ export class UploadService {
     const storedParts = await this.loadSessionParts(session.id);
     if (storedParts.length > 0) session.parts = storedParts;
 
+    // A direct or stateless callback reports bytes already written by the
+    // client. A revoked node must never trigger server-side completion.
+    if (session.nodeId) await this.checkNodeUpload(session, driver, external);
     await driver.completeUpload(session);
 
     // Direct and node uploads never pass through the Worker. Verify their
@@ -740,16 +758,13 @@ export class UploadService {
 
     // 配额上限按**文件归属人**算。普通上传时就是当前用户（零额外查询）；
     // 分享上传时属主 != 上传者，甚至可能没有登录态（直传回调），必须回查属主。
-    const storageOwner =
-      !session.nodeId && session.uid === this.ctx.user?.id
+    // The account or node may change while storage completes the upload.
+    const storageOwner = session.nodeId
+      ? await this.checkNodeUpload(session, driver, true)
+      : session.uid === this.ctx.user?.id
         ? this.ctx.user
         : await this.ctx.users.byIdWithGroup(session.uid);
     if (!storageOwner) throw Err.noPermission();
-    // Direct storage callbacks authenticate the session secret and do not pass
-    // through the slave route. Recheck the node and user before publishing.
-    if (session.nodeId && !nodeAllowsAccount(
-      await this.ctx.nodes.byId(session.nodeId), this.ctx.withUser(storageOwner),
-    )) throw Err.noPermission();
     const maxStorage = this.ctx.maxStorageFor(storageOwner);
 
     const result = await this.ctx.entities.commitUpload(session, maxStorage);
