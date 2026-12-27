@@ -7,7 +7,8 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const ci = readFileSync(path.join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+const workflow = name => readFileSync(path.join(ROOT, '.github/workflows', name), 'utf8').replace(/\r\n/g, '\n');
+const ci = workflow('ci.yml');
 
 const starts = [...ci.matchAll(/^  ([a-z][a-z0-9-]*):\s*$/gm)];
 function job(name) {
@@ -97,7 +98,7 @@ check('T8 gate polling window outlasts a queued Checks run', () => {
 });
 
 check('T9 frontend pin sync never uses [skip ci] (keeps a Checks run for the gate)', () => {
-  const checks = readFileSync(path.join(ROOT, '.github/workflows/checks.yml'), 'utf8');
+  const checks = workflow('checks.yml');
   const starts = [...checks.matchAll(/^  ([a-z][a-z0-9-]*):\s*$/gm)];
   const i = starts.findIndex((m) => m[1] === 'sync-frontend');
   assert.ok(i >= 0, 'job sync-frontend missing');
@@ -108,7 +109,7 @@ check('T9 frontend pin sync never uses [skip ci] (keeps a Checks run for the gat
 });
 
 check('T10 checks.yml keeps least-privilege defaults at workflow level', () => {
-  const checks = readFileSync(path.join(ROOT, '.github/workflows/checks.yml'), 'utf8');
+  const checks = workflow('checks.yml');
   const block = /^permissions:\n((?:  .*\n)+)/m.exec(checks);
   assert.ok(block, 'top-level permissions missing');
   assert.equal(block[1].trim(), 'contents: read');
