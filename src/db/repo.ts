@@ -2525,15 +2525,17 @@ export class EntityRepo {
     return rows.length === 1;
   }
 
-  /** Release an abandoned write only if it was never committed. */
-  async markRecyclable(id: number, sessionId: string): Promise<void> {
-    await this.sql`
+  /** Only the request that retires the pending write may remove its object. */
+  async markRecyclable(id: number, sessionId: string): Promise<{ source: string } | null> {
+    const rows = await this.sql`
       UPDATE entities SET reference_count = 0, upload_session_id = NULL,
         recycle_options = COALESCE(recycle_options, '{}'::jsonb) || '{"recyclable":true}'::jsonb,
         updated_at = now()
       WHERE id = ${id} AND upload_session_id = ${sessionId}::uuid
         AND NOT EXISTS (SELECT 1 FROM file_entities WHERE entity_id = ${id})
-    `;
+      RETURNING source
+    ` as { source: string }[];
+    return rows[0] ?? null;
   }
 
   /** Only the request that actually detached a historical version may release it. */

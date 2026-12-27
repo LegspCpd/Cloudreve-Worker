@@ -54,7 +54,7 @@ import {
 } from '../lib/encCrypto';
 import { AEAD_CHUNK_SIZE, aeadCipherLength, encryptAeadStream } from '../lib/encAead';
 import { extOf } from './savepath';
-import { canWriteTaskOutput, isRelayEnabled, type UploadedPart, type UploadSession } from '../storage/types';
+import { canWriteTaskOutput, isRelayEnabled, type StorageDriver, type UploadedPart, type UploadSession } from '../storage/types';
 import { publish } from './events';
 import { ensureAuditTables } from '../db/auditTables';
 import { kvFor } from '../lib/kvRouter';
@@ -756,7 +756,7 @@ export class UploadService {
     if (result === 'duplicate') return;
     if (result === 'stale') throw new AppError(CodeUploadSessionExpired, 'Upload session is stale');
     if (result === 'quota') {
-      await this.discardSession(session);
+      await this.discardUploadedSession(session, driver);
       this.ctx.throwCapacity();
     }
     await evictUserCache(session.uid).catch(() => {});
@@ -1005,16 +1005,20 @@ export class UploadService {
       throw error;
     }
 
+    let result;
     try {
-      const result = await this.ctx.entities.commitUpload({
+      result = await this.ctx.entities.commitUpload({
         fileId: file.id, entityId: entity.id, uid: actorId, id: sessionId, size: length,
       }, maxStorage, options.previous ? file.primary_entity : undefined);
-      if (result === 'quota') this.ctx.throwCapacity();
       if (result === 'stale') throw new AppError(CodeStaleVersion, 'File has been modified by others');
     } catch (error) {
       // An ambiguous DB error must not remove an object that actually committed.
       await this.ctx.entities.markRecyclable(entity.id, sessionId).catch(() => {});
       throw error;
+    }
+    if (result === 'quota') {
+      await this.removeRejectedObject(entity.id, sessionId, driver);
+      this.ctx.throwCapacity();
     }
     await evictUserCache(actorId).catch(() => {});
     await this.fs.invalidateDirList(actorId, file.file_children);
@@ -1055,9 +1059,30 @@ export class UploadService {
   async discardSession(session: UploadSession, cancelRemote = true): Promise<void> {
     // KV can return a stale record after a successful callback. Let the DB
     // arbitrate cancellation before touching the object or its file.
-    const parentId = (await this.ctx.files.byId(session.fileId))?.file_children;
     if (!await this.ctx.entities.discardPending(session.entityId, session.id)) return;
     if (cancelRemote) await this.ctx.driverFor(session.policy).cancelToken(session).catch(() => {});
+    await this.clearDiscardedSession(session);
+  }
+
+  /** Aborting a token cannot remove a completed OneDrive upload or simple PUT.
+   * Retire the pending entity first. If storage is unavailable, its source
+   * stays on the zero-reference row for the scheduled collector to retry. */
+  private async removeRejectedObject(entityId: number, sessionId: string, driver: StorageDriver): Promise<boolean> {
+    const retired = await this.ctx.entities.markRecyclable(entityId, sessionId);
+    if (!retired) return false;
+    const failed = await driver.delete([retired.source]).catch(() => [retired.source]);
+    if (!failed.length) await this.ctx.entities.hardDelete([entityId]);
+    return true;
+  }
+
+  private async discardUploadedSession(session: UploadSession, driver: StorageDriver): Promise<void> {
+    if (await this.removeRejectedObject(session.entityId, session.id, driver)) {
+      await this.clearDiscardedSession(session);
+    }
+  }
+
+  private async clearDiscardedSession(session: UploadSession): Promise<void> {
+    const parentId = (await this.ctx.files.byId(session.fileId))?.file_children;
     if (session.newFileCreated) {
       await this.ctx.files.deleteEmptyUpload(session.fileId, session.uid);
     }

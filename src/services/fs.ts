@@ -2225,36 +2225,33 @@ export class FileSystemService {
       const stale = await this.ctx.entities.listStale(limit, afterId);
       if (stale.length === 0) break;
       afterId = stale[stale.length - 1]!.id;
-      await this.recycleStaleBatch(stale);
-      removed += stale.length;
+      removed += await this.recycleStaleBatch(stale);
       if (stale.length < limit) break;
     }
     return removed;
   }
 
   /** 回收一批孤儿实体：删物理对象 + 删行。失败不抛，留到下一轮。 */
-  private async recycleStaleBatch(stale: EntityRow[]): Promise<void> {
+  private async recycleStaleBatch(stale: EntityRow[]): Promise<number> {
     const policyIds = Array.from(new Set(stale.map((e) => e.storage_policy_entities)));
     const policies = await this.ctx.policies.byIds(policyIds);
-    const policyById = new Map(policies.map((p) => [p.id, p]));
-    const sourcesByPolicy = new Map<number, string[]>();
-    for (const entity of stale) {
-      const sources = sourcesByPolicy.get(entity.storage_policy_entities) ?? [];
-      sources.push(entity.source);
-      sourcesByPolicy.set(entity.storage_policy_entities, sources);
-    }
-    for (const [policyId, sources] of sourcesByPolicy) {
-      const policy = policyById.get(policyId);
-      if (!policy) continue;
-      try {
-        for (let i = 0; i < sources.length; i += 100) {
-          await this.ctx.driverFor(policy).delete(sources.slice(i, i + 100));
+    const removed: number[] = [];
+    for (const policy of policies) {
+      const entries = stale.filter(e => e.storage_policy_entities === policy.id);
+      for (let i = 0; i < entries.length; i += 100) {
+        const batch = entries.slice(i, i + 100);
+        try {
+          const failed = new Set(await this.ctx.driverFor(policy).delete(batch.map(e => e.source)));
+          for (const entity of batch) {
+            if (!failed.has(entity.source)) removed.push(entity.id);
+          }
+        } catch {
+          // A failed batch must retain its database rows for the next run.
         }
-      } catch {
-        // 对象还在桶里：不阻塞删行，容量已按 0 计
       }
     }
-    await this.ctx.entities.hardDelete(stale.map((e) => e.id));
+    if (removed.length) await this.ctx.entities.hardDelete(removed);
+    return removed.length;
   }
 
   // -------------------------------------------------------------------------

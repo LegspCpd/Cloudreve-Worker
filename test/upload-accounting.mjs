@@ -9,11 +9,12 @@ import { pathToFileURL } from 'node:url';
 const outfile = path.resolve('.tmpbuild/upload-accounting.mjs');
 await build({
   stdin: { contents: `export * from './src/db/repo'; export * from './src/services/upload';
-    export * from './src/services/fs';`, resolveDir: process.cwd() },
+    export * from './src/services/fs';
+    export { OneDriveDriver } from './src/storage/onedrive';`, resolveDir: process.cwd() },
   platform: 'node', format: 'esm', bundle: true, packages: 'external', outfile,
   alias: { 'cloudflare:sockets': './src/esa/socket-stub.ts' },
 });
-const { EntityRepo, FileRepo, UserRepo, UploadService, FileSystemService } = await import(pathToFileURL(outfile));
+const { EntityRepo, FileRepo, UserRepo, UploadService, FileSystemService, OneDriveDriver } = await import(pathToFileURL(outfile));
 const db = new PGlite();
 const sql = (strings, ...values) => {
   const text = strings.reduce((s, part, i) => s + (i ? '$' + i : '') + part, '');
@@ -65,8 +66,12 @@ try {
   await upload.completeStatelessSession(first);
   assert.deepEqual(await snapshot(), initial, 'a replay cannot charge twice');
   let canceled = 0;
+  const deleted = [];
+  driver.delete = async paths => { deleted.push(...paths); return []; };
   driver.cancelToken = async () => { canceled++; };
   await upload.discardSession(first);
+  await upload.discardUploadedSession(first, driver);
+  assert.deepEqual(deleted, [], 'a late rejection cannot remove the published object');
   assert.equal(canceled, 0, 'a stale cancellation must not touch committed bytes');
   assert.deepEqual(await snapshot(), initial);
 
@@ -87,10 +92,13 @@ try {
   assert.deepEqual(await snapshot(), current);
   assert.deepEqual((await ctx.entities.listByFile(10)).map(e => e.id), [older.entityId]);
 
+  deleted.length = 0; // Version retention already removed earlier objects.
   const denied = await make(9, 1, null);
   denied.newFileCreated = false;
   ctx.maxStorageFor = () => 10;
   await assert.rejects(upload.completeStatelessSession(denied), /quota/);
+  await upload.discardUploadedSession(denied, driver);
+  assert.deepEqual(deleted, [denied.savePath], 'only one request may delete a rejected object');
   assert.deepEqual(await snapshot(), current);
   assert.equal(await ctx.entities.byId(denied.entityId), null);
 
@@ -130,7 +138,69 @@ try {
   await assert.rejects(upload.createSession({ uri: 'cloudreve://my/new.bin', size: 42 }), /storage unavailable/);
   assert.equal((await sql`SELECT id FROM files WHERE name = 'new.bin'`).length, 0);
   assert.equal((await sql`SELECT id FROM entities WHERE size = 42`).length, 0);
-  assert.equal(canceled, 1, 'only the rejected quota reservation canceled a remote token');
+
+  // Exercise the OneDrive driver, replacing only its Graph transport.
+  const policy = { id: 1, type: 'onedrive', settings: {} };
+  const drive = new OneDriveDriver(env, policy);
+  const objects = new Set();
+  const removed = [];
+  let failDelete = false;
+  drive.request = async (method, url, init) => {
+    if (method === 'PUT') {
+      assert.equal(await new Response(init.body).text(), 'small');
+      objects.add(url.split('/root:/')[1].split(':/content')[0]);
+      return new Response(null, { status: 201 });
+    }
+    assert.equal(method, 'POST');
+    assert.ok(url.endsWith('/$batch'));
+    if (failDelete === 'offline') throw Error('Graph offline');
+    const responses = JSON.parse(init.body).requests.map(r => {
+      assert.equal(r.method, 'DELETE');
+      const key = r.url.split('/root:/')[1];
+      if (failDelete) return { id: r.id, status: 503 };
+      removed.push(key);
+      objects.delete(key);
+      return { id: r.id, status: 204 };
+    });
+    return Response.json({ responses });
+  };
+  ctx.driverFor = () => drive;
+  ctx.resolvePolicy = async () => policy;
+  ctx.policies.byIds = async () => [policy];
+  ctx.maxStorageFor = () => 16;
+  drive.meta = async () => ({ size: 5 });
+  const before = await snapshot();
+  for (const uploadId of [undefined, 'completed-session']) {
+    const session = { ...await make(5, 1, null), policy, uploadId, newFileCreated: false };
+    objects.add(session.savePath);
+    await assert.rejects(upload.completeStatelessSession(session), /quota/);
+    assert.equal(objects.size, 0, 'OneDrive still contains the rejected object');
+    assert.equal(removed.at(-1), session.savePath);
+    assert.equal(await ctx.entities.byId(session.entityId), null);
+    assert.deepEqual(await snapshot(), before);
+  }
+  await fs.setCurrentVersion({}, last.entityId);
+  const overwrite = () => upload.overwriteContent({ parent: () => ({ isRoot: true }) },
+    new Response('small').body, 5, 'text/plain');
+  await assert.rejects(overwrite(), /quota/);
+  assert.equal(objects.size, 0);
+  assert.equal(removed.length, 3);
+  assert.equal((await snapshot()).storage, 16);
+  failDelete = true;
+  await assert.rejects(overwrite(), /quota/);
+  assert.equal(objects.size, 1);
+  await db.exec("UPDATE entities SET updated_at=now()-interval '7 hours' WHERE size=5");
+  assert.equal(await fs.collectStaleEntities(), 0);
+  assert.equal((await ctx.entities.listStale()).length, 1);
+  failDelete = 'offline';
+  assert.equal(await fs.collectStaleEntities(), 0);
+  assert.equal((await ctx.entities.listStale()).length, 1);
+  failDelete = false;
+  assert.equal(await fs.collectStaleEntities(), 1);
+  assert.equal(objects.size, 0);
+  assert.equal((await snapshot()).storage, 16);
+  assert.equal(canceled, 0, 'a completed object must be deleted instead of aborting an upload token');
+  console.log('OneDrive quota cleanup, simple PUT, completed sessions and retry passed');
   console.log('Upload replay, cancellation, rollback, retention, quota and version restoration passed');
 } finally {
   await db.close();
