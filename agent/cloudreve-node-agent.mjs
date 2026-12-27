@@ -1038,7 +1038,7 @@ function safeEntryPath(name) {
 async function downloadToFile(url, abs, maxBytes, onProgress) {
   assertSafeRemoteUrl(url);
   const res = await safeFetch(url);
-  if (!res.ok || !res.body) throw new Error(`failed to fetch ${url}: HTTP ${res.status}`);
+  if (!res.ok || !res.body) throw new Error(`archive source returned HTTP ${res.status}`);
   let seen = 0;
   const counter = new Transform({
     transform(chunk, _enc, cb) {
@@ -1057,23 +1057,8 @@ async function downloadToFile(url, abs, maxBytes, onProgress) {
 
 /** 走 statelessUpload 通道把一个本地文件落库到 dst URI。 */
 async function uploadToMaster(st, dstUri, abs, size) {
-  const session = await masterRpc(st.master_site_url, 'PUT', 'statelessUpload/prepare', {
-    upload_request: { props: { uri: dstUri, size } },
-    user_id: st.user_id,
-  }, st.node_id);
-  const sessionId = session?.Props?.UploadSessionID ?? null;
-  const savePath = session?.Props?.SavePath;
-  if (!savePath || !sessionId) throw new Error('master did not return a usable upload session');
-  const target = resolveInRoot(savePath);
-  await fsp.mkdir(path.dirname(target), { recursive: true });
-  if (path.resolve(target) !== path.resolve(abs)) {
-    await fsp.copyFile(abs, target);
-    await fsp.rm(abs, { force: true });
-  }
-  await masterRpc(st.master_site_url, 'POST', 'statelessUpload/complete', {
-    upload_session: { Props: { UploadSessionID: sessionId } },
-    user_id: st.user_id,
-  }, st.node_id);
+  const output = { ...st, dst: dstUri };
+  await withTaskUpload(output, size, undefined, session => publishTaskFile(output, session, abs, size));
 }
 
 async function runCreateArchiveTask(st, taskId) {
@@ -1089,11 +1074,14 @@ async function runCreateArchiveTask(st, taskId) {
     for (const src of st.sources) {
       idx += 1;
       const abs = tmpPathFor(`archive_src_${taskId}_${idx}`);
-      await downloadToFile(src.url, abs, MAX_CREATE_TOTAL, (n) => {
+      tmpFiles.push({ name: src.name, abs });
+      const size = Number(src.size);
+      if (!Number.isSafeInteger(size) || size < 0) throw new Error('Invalid archive source size');
+      const bytes = await downloadToFile(src.url, abs, Math.min(size, MAX_CREATE_TOTAL - done), (n) => {
         tasks.get(taskId).progress = { loaded: done + n, total };
       });
-      tmpFiles.push({ name: src.name, abs });
-      done += Number(src.size || 0);
+      if (bytes !== size) throw new Error('Archive source size changed');
+      done += bytes;
       tasks.get(taskId).progress = { loaded: done, total };
     }
     await buildZip(tmpFiles, zipAbs);
@@ -1137,10 +1125,10 @@ async function runExtractArchiveTask(st, taskId) {
       }
       const data = readZipEntry(buf, entry, st.password);
       // 目标 URI：dst 已带尾斜杠（主站归一化过）
-      const uri = `${st.dst}${segs.join('/')}`;
+      const uri = `${st.dst}${segs.map(encodeURIComponent).join('/')}`;
       const tmpAbs = tmpPathFor(`archive_entry_${taskId}_${extracted}`);
-      await fsp.writeFile(tmpAbs, data);
       try {
+        await fsp.writeFile(tmpAbs, data);
         await uploadToMaster(st, uri, tmpAbs, data.length);
       } finally {
         await fsp.rm(tmpAbs, { force: true }).catch(() => {});
