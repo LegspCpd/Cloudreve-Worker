@@ -216,7 +216,8 @@ node agent/cloudreve-node-agent.mjs --root /data/cloudreve --port 8666 --secret 
 
 - 分派信息写在任务的私有状态里，cron 每分钟拉一次从节点的任务状态写回任务表；前端本来就在轮询任务列表，所以感知延迟最多一分钟。
 - 产物是**节点回头调主站**的 `/api/v4/slave/statelessUpload/*` 落库的（文件行、实体、容量记账都在主站做），所以网盘里能正常看到、也能正常下载。
-- 「打包」「解压」两个能力位同样认（任务类型名对齐官方命名空间 `slave_create_archive` / `slave_extract_archive`）。自带的 agent 已实现这两个任务：节点侧 zip 打包 / 解压（store + deflate + 传统 ZipCrypto 密码），并解除主站边缘的 200MB 请求内闸门。注意：**官方 Cloudreve 从机暂不兼容**这两个任务 —— 官方从机要求上游完整的 `SlaveTaskProps`（节点按属主身份回源遍历文件树），这里下发的是简化 state（签名直链清单），官方从机会报 type 不认识；离线下载与转码同理只支持自带 agent。
+- **先升级配套的 `agent/cloudreve-node-agent.mjs`，再启用打包和解压。** 旧版 agent 无法处理空目录、直传凭据和用户组的解压大小限制。升级后可用含空目录、空文件和普通文件的小 ZIP 核对打包、解压以及目标存储桶中的内容。
+- 自带 agent 支持 UTF-8 文件名的常规 ZIP（store、deflate 和传统 ZipCrypto 密码）。其他格式、指定其他编码或启用站点加密的文件走主站处理。打包仍在分派前检查预估大小，解压同时受节点上限和用户组配置的展开大小限制。官方 Cloudreve 从机使用不同的任务参数，暂不兼容这里的打包、解压、离线下载和转码任务。
 - 一台节点都没有时，一切照旧走请求内执行，行为与之前完全一致。
 
 ### 邮件

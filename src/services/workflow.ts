@@ -278,28 +278,30 @@ export class WorkflowService {
 
       // 打包下派（审计 v5 #3）：有 CreateArchive 能力位的节点时交给节点跑，
       // 解掉 200MB 请求内闸门；没有节点则回落到下面的请求内同步执行。
-      const download = new DownloadService(this.ctx, this.fs);
-      const sources: Array<{ name: string; url: string; size: number }> = [];
-      for (const item of items) {
-        if (item.isDir) continue;
-        sources.push({
-          name: item.name,
-          url: await download.mintContentUrl(item.file),
-          size: Number(item.file.size),
+      const output = URI.parse(args.dst);
+      if (output.fsType === FileSystemType.My && items.every(item => !item.file.encrypted)) {
+        const dispatched = await dispatchArchiveTask(this.ctx.env, {
+          taskId: task.id,
+          userId: user.id,
+          policy: await this.ctx.preferredPolicy(),
+          allowedNodeIds: this.ctx.groupSettingIdList('allowed_nodes'),
+          kind: 'create',
+          sources: async () => {
+            const download = new DownloadService(this.ctx, this.fs);
+            const sources = [];
+            for (const item of items) {
+              const size = item.isDir ? 0 : Number(item.file.size);
+              const url = size ? await download.mintContentUrl(item.file) : '';
+              sources.push({ name: item.name, url, size });
+            }
+            return sources;
+          },
+          dst: output.withoutCredentials(),
         });
-      }
-      const dispatched = await dispatchArchiveTask(this.ctx.env, {
-        taskId: task.id,
-        userId: user.id,
-        policy: await this.ctx.preferredPolicy(),
-        allowedNodeIds: this.ctx.groupSettingIdList('allowed_nodes'),
-        kind: 'create',
-        sources,
-        dst: args.dst,
-      });
-      if (dispatched) {
-        await markDispatched(this.ctx, task.id, dispatched);
-        return (await this.ctx.tasks.byId(task.id))!;
+        if (dispatched) {
+          await markDispatched(this.ctx, task.id, dispatched);
+          return (await this.ctx.tasks.byId(task.id))!;
+        }
       }
 
       const entries: ZipEntry[] = items.map((item) => ({
@@ -677,23 +679,26 @@ export class WorkflowService {
 
       // 解压下派（审计 v5 #3）：有 ExtractArchive 能力位的节点时交给节点跑，
       // 解掉边缘请求内的压缩包大小闸门；没有节点则回落到请求内同步执行。
-      // ZIP/7z 的 zip 部分与 ZipCrypto 密码 agent 侧都支持；加密实体
-      // （站点侧加密）不能给节点直链 —— 那种回落到请求内执行。
-      if (!entity.enc_meta) {
+      // The agent reads UTF-8 ZIP entries only. Other formats and encodings
+      // use the same in-request readers as installations without a node.
+      const dstUri = URI.parse(args.dst);
+      if (fmt === 'zip' && !entity.enc_meta && dstUri.fsType === FileSystemType.My &&
+          (!args.encoding || /^utf-?8$/i.test(args.encoding))) {
         const dispatched = await dispatchArchiveTask(this.ctx.env, {
           taskId: task.id,
           userId: user.id,
           policy: await this.ctx.preferredPolicy(),
           allowedNodeIds: this.ctx.groupSettingIdList('allowed_nodes'),
           kind: 'extract',
-          sources: [
+          maxExpandedBytes: user.group?.settings?.decompress_size,
+          sources: async () => [
             {
               name: file.name,
               url: await new DownloadService(this.ctx, this.fs).mintContentUrl(file),
               size: Number(entity.size),
             },
           ],
-          dst: args.dst.endsWith('/') ? args.dst : `${args.dst}/`,
+          dst: dstUri.withoutCredentials().replace(/\/?$/, '/'),
           ...(args.password ? { password: args.password } : {}),
         });
         if (dispatched) {
@@ -757,7 +762,6 @@ export class WorkflowService {
         },
       };
 
-      const dstUri = URI.parse(args.dst);
       const madeDirs = new Set<string>();
       const ensureDir = async (segs: string[]): Promise<void> => {
         for (let i = 1; i <= segs.length; i += 1) {

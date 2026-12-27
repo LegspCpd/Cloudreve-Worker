@@ -866,15 +866,14 @@ function crc32(buf) {
 
 /**
  * 把文件列表打成 zip（store / deflate，UTF-8 文件名）。
- * entries: [{ name: 'zip 内路径', abs: '磁盘路径' }]，目录以 '/' 结尾跳过。
+ * entries: [{ name: 'zip 内路径', abs: '磁盘路径' }]，空文件和目录没有 abs。
  */
 async function buildZip(entries, outAbs, { deflate = true, onProgress } = {}) {
   const parts = [];
   const central = [];
   let offset = 0;
   for (const entry of entries) {
-    if (entry.name.endsWith('/')) continue;
-    const data = await fsp.readFile(entry.abs);
+    const data = entry.abs ? await fsp.readFile(entry.abs) : Buffer.alloc(0);
     const nameBytes = Buffer.from(entry.name, 'utf8');
     const crc = crc32(data);
     let method = 0;
@@ -1015,7 +1014,7 @@ function readZipEntry(buf, entry, password) {
   }
   if (entry.method === 0) return data.length >= entry.size ? data.subarray(0, entry.size) : data;
   if (entry.method === 8) {
-    const out = zlib.inflateRawSync(data, { maxOutputLength: entry.size });
+    const out = zlib.inflateRawSync(data, { maxOutputLength: Math.max(1, entry.size) });
     if (out.length !== entry.size) throw new Error(`Inflated size mismatch for "${entry.name}"`);
     return out;
   }
@@ -1073,10 +1072,14 @@ async function runCreateArchiveTask(st, taskId) {
     let idx = 0;
     for (const src of st.sources) {
       idx += 1;
-      const abs = tmpPathFor(`archive_src_${taskId}_${idx}`);
-      tmpFiles.push({ name: src.name, abs });
       const size = Number(src.size);
       if (!Number.isSafeInteger(size) || size < 0) throw new Error('Invalid archive source size');
+      if (size === 0 && !src.url) {
+        tmpFiles.push({ name: src.name });
+        continue;
+      }
+      const abs = tmpPathFor(`archive_src_${taskId}_${idx}`);
+      tmpFiles.push({ name: src.name, abs });
       const bytes = await downloadToFile(src.url, abs, Math.min(size, MAX_CREATE_TOTAL - done), (n) => {
         tasks.get(taskId).progress = { loaded: done + n, total };
       });
@@ -1090,7 +1093,7 @@ async function runCreateArchiveTask(st, taskId) {
     await uploadToMaster(st, st.dst, zipAbs, size);
     console.log(`[node-agent] 打包任务 #${taskId} 完成：${tmpFiles.length} 项 → ${st.dst}（${size} B）`);
   } finally {
-    for (const f of tmpFiles) await fsp.rm(f.abs, { force: true }).catch(() => {});
+    for (const f of tmpFiles) if (f.abs) await fsp.rm(f.abs, { force: true }).catch(() => {});
     await fsp.rm(zipAbs, { force: true }).catch(() => {});
   }
 }
@@ -1103,29 +1106,56 @@ async function runExtractArchiveTask(st, taskId) {
   }
   const archiveAbs = tmpPathFor(`archive_in_${taskId}_${Date.now()}`);
   try {
-    await downloadToFile(src.url, archiveAbs, MAX_EXTRACT_ARCHIVE, (n) => {
+    const received = await downloadToFile(src.url, archiveAbs, MAX_EXTRACT_ARCHIVE, (n) => {
       tasks.get(taskId).progress = { loaded: n, total: Number(src.size || 0), phase: 'download' };
     });
+    if (src.size != null && received !== Number(src.size)) throw new Error('Archive source size changed');
     const buf = await fsp.readFile(archiveAbs);
     const entries = readZipCentral(buf);
     if (entries.length > MAX_ZIP_ENTRIES) {
       throw new Error(`Archive has ${entries.length} entries, exceeding the ${MAX_ZIP_ENTRIES} limit`);
     }
     const totalBytes = entries.reduce((a, e) => a + (e.size || 0), 0);
-    if (totalBytes > MAX_EXTRACT_TOTAL) {
-      throw new Error(`Archive expands to ${totalBytes} bytes, exceeding the ${MAX_EXTRACT_TOTAL} byte limit`);
+    const limit = st.max_expanded_bytes > 0 ? Math.min(st.max_expanded_bytes, MAX_EXTRACT_TOTAL) : MAX_EXTRACT_TOTAL;
+    if (totalBytes > limit) {
+      throw new Error(`Archive expands to ${totalBytes} bytes, exceeding the ${limit} byte limit`);
     }
+    const created = new Set();
+    const create = async (uri, type) => {
+      await masterRpc(st.master_site_url, 'POST', 'statelessUpload/create', {
+        path: uri, type, user_id: st.user_id,
+      }, st.node_id);
+    };
     let extracted = 0;
     for (const entry of entries) {
-      if (entry.name.endsWith('/')) continue;
+      const directory = entry.name.endsWith('/');
       const segs = safeEntryPath(entry.name);
       if (!segs) {
         console.warn(`[node-agent] 跳过非法路径条目：${entry.name}`);
         continue;
       }
+      const encoded = segs.map(encodeURIComponent);
+      const uri = st.dst + encoded.join('/');
+      if (directory || entry.size === 0) {
+        // Normal prepare requests create their own parents. Empty entries do
+        // not have an upload session, so create missing ancestors in order.
+        const parents = directory ? encoded : encoded.slice(0, -1);
+        for (let n = 1; n <= parents.length; n++) {
+          const path = st.dst + parents.slice(0, n).join('/');
+          if (!created.has(path)) await create(path, 1);
+          created.add(path);
+        }
+        if (directory) continue;
+      }
       const data = readZipEntry(buf, entry, st.password);
-      // 目标 URI：dst 已带尾斜杠（主站归一化过）
-      const uri = `${st.dst}${segs.map(encodeURIComponent).join('/')}`;
+      if (data.length !== entry.size || crc32(data) !== entry.crc) {
+        throw new Error('Archive entry size or checksum mismatch');
+      }
+      if (!data.length) {
+        await create(uri, 0);
+        extracted += 1;
+        continue;
+      }
       const tmpAbs = tmpPathFor(`archive_entry_${taskId}_${extracted}`);
       try {
         await fsp.writeFile(tmpAbs, data);

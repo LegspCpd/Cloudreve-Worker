@@ -166,8 +166,9 @@ export async function dispatchArchiveTask(
     kind: 'create' | 'extract';
     policy: StoragePolicyRow;
     allowedNodeIds?: number[];
-    /** 打包：全部条目（按 zip 内路径命名）；解压：只有一个压缩包本体 */
-    sources: Array<{ name: string; url: string; size: number }>;
+    /** Only mint download URLs after an eligible node is selected. */
+    sources: () => Promise<Array<{ name: string; url: string; size: number }>>;
+    maxExpandedBytes?: number;
     /** 产物落点 URI（打包）/ 解压目标目录 URI（须带尾斜杠） */
     dst: string;
     password?: string;
@@ -188,7 +189,9 @@ export async function dispatchArchiveTask(
     node_id: node.id,
     user_id: args.userId,
     kind: args.kind,
-    sources: args.sources,
+    sources: await args.sources(),
+    ...(args.maxExpandedBytes && args.maxExpandedBytes > 0
+      ? { max_expanded_bytes: args.maxExpandedBytes } : {}),
     dst: args.dst,
     ...(args.password ? { password: args.password } : {}),
     master_site_url: meta.siteUrl,

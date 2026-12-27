@@ -11,12 +11,16 @@ await build({
     b.onLoad({ filter: /services[\\/]download\.ts$/ }, () => ({
       contents: `export const EMPTY_CONTENT_URL = 'empty';
         export class DownloadService {
+          async mintContentUrl(file) { return 'https://example.invalid/' + file.name; }
           async getUrls() { return { urls: [{ url: 'https://example.invalid/video' }] }; }
         }`,
     }));
     b.onLoad({ filter: /services[\\/]nodeTasks\.ts$/ }, () => ({
       contents: `export async function dispatchRemoteDownload() { return { nodeId: 1, nodeTaskId: 3 }; }
-        export async function dispatchArchiveTask() { throw Error('unexpected archive'); }
+        export async function dispatchArchiveTask(env, args) {
+          env.archive = { ...args, sources: await args.sources() };
+          return { nodeId: 1, nodeTaskId: 4 };
+        }
         export async function dispatchTranscode(env, args) { env.sent = args; return { nodeId: 1, nodeTaskId: 2 }; }
         export async function markDispatched(ctx) { if (ctx.fail) throw Error('write failed'); }`,
     }));
@@ -52,3 +56,35 @@ await assert.rejects(service.createRemoteDownload({
 }), /write failed/);
 assert.equal(ctx.status, 'error');
 console.log('Transcode output paths, presets and failed dispatch recording passed');
+
+ctx.fail = false;
+ctx.requireUser = () => ({ id: 7, group: { settings: { decompress_size: 40 } } });
+ctx.entities = { byId: async () => ({ storage_policy_entities: 2, size: 20 }) };
+ctx.policies = { byId: async () => ({ id: 2 }) };
+ctx.driverFor = () => { throw Error('inline extraction'); };
+const archives = new WorkflowService(ctx, {
+  async mustResolve(uri) { return { type: 0, primary_entity: 4, name: uri.name, size: 20 }; },
+});
+const extract = (name, encoding) => archives.extractArchive({
+  src: ['cloudreve://my/' + name], dst: 'cloudreve://my/out?view=grid', encoding,
+});
+await assert.rejects(extract('data.tar'), /inline extraction/);
+await assert.rejects(extract('data.zip', 'gbk'), /inline extraction/);
+assert.equal(ctx.env.archive, undefined);
+await extract('data.zip', 'utf-8');
+assert.equal(ctx.env.archive.kind, 'extract');
+assert.equal(ctx.env.archive.dst, 'cloudreve://my/out/');
+assert.equal(ctx.env.archive.maxExpandedBytes, 40);
+assert.deepEqual(ctx.env.archive.allowedNodeIds, [1, 3]);
+archives.collect = async () => [
+  { name: 'dir/', file: { size: 0 }, isDir: true },
+  { name: 'empty.txt', file: { size: 0 }, isDir: false },
+  { name: 'data.txt', file: { name: 'data.txt', size: 3 }, isDir: false },
+];
+await archives.createArchive({ src: ['cloudreve://my/dir'], dst: 'cloudreve://my/bundle.zip' });
+assert.deepEqual(ctx.env.archive.sources, [
+  { name: 'dir/', url: '', size: 0 },
+  { name: 'empty.txt', url: '', size: 0 },
+  { name: 'data.txt', url: 'https://example.invalid/data.txt', size: 3 },
+]);
+console.log('Archive dispatch format, encoding, directory and expansion limits passed');

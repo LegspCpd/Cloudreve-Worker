@@ -124,6 +124,33 @@ try {
   await assert.rejects(runCreateArchiveTask({ ...state, sources: [{ ...state.sources[0], size: 6 }] }, 2), /size|exceed/i);
   assert.ok(!calls.some(c => c.url.endsWith('/prepare')));
   assert.deepEqual(await fs.readdir(root), []);
+  mode = 's3';
+  calls.length = 0;
+  await assert.rejects(runExtractArchiveTask({ ...extract, max_expanded_bytes: 6 }, 2), /limit/i);
+  assert.ok(!calls.some(c => c.url.endsWith('/prepare')));
+  assert.deepEqual(await fs.readdir(root), []);
+  const dataOffset = zip.indexOf('abcdefg');
+  assert.ok(dataOffset > 0);
+  zip[dataOffset] ^= 1;
+  await assert.rejects(runExtractArchiveTask(extract, 2), /checksum/i);
+  assert.ok(!calls.some(c => c.url.endsWith('/prepare')));
+  assert.deepEqual(await fs.readdir(root), []);
+
+  calls.length = 0;
+  await runCreateArchiveTask({ ...state, sources: [
+    { name: 'empty/', size: 0, url: '' },
+    { name: 'nest/file #.txt', size: 0, url: '' },
+  ] }, 2);
+  zip = uploaded();
+  calls.length = 0;
+  await runExtractArchiveTask({ ...extract, sources: [{ ...extract.sources[0], size: zip.length }] }, 2);
+  const creations = calls.filter(c => c.url.endsWith('/create')).map(c => JSON.parse(c.data));
+  assert.deepEqual(creations.map(c => [c.path, c.type, c.user_id]), [
+    ['cloudreve://my/result/empty', 1, 2],
+    ['cloudreve://my/result/nest', 1, 2],
+    ['cloudreve://my/result/nest/file%20%23.txt', 0, 2],
+  ]);
+  assert.deepEqual(await fs.readdir(root), []);
 } finally {
   server.close();
   await fs.rm(dir, { recursive: true, force: true });
