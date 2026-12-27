@@ -42,6 +42,10 @@ const driver = map => ({
 });
 const ctx = {
   files, entities, requireUser: () => ({ id: 1 }), policies: { byId: async id => policy(id) },
+  groupSettingBool: (key, fallback) => {
+    assert.equal(key, 'migrate_policy');
+    return fallback;
+  },
   get maxStorage() { return maxStorage; }, throwCapacity() { throw Error('insufficient capacity'); },
   settings: { get: () => '{"file_transfer":false}' }, assertPolicyAllowed: async id => policy(id),
   driverFor: p => driver(p.id === 1 ? source : dest),
@@ -73,6 +77,12 @@ async function unchanged() {
   assert.equal((await sql`SELECT id FROM entities`).length, 1);
   assert.equal(await usage(), 4);
 }
+test('a group with migration disabled cannot write to the destination', async t => {
+  t.mock.method(ctx, 'groupSettingBool', () => false);
+  await assert.rejects(transfer(), /not allowed for your group/);
+  assert.equal(dest.size, 0);
+  await unchanged();
+});
 test('moving a copy leaves the other file readable from the original bucket', async () => {
   await transfer();
   const moved = await files.byId(1);

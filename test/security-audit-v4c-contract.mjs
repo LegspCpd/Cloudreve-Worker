@@ -21,6 +21,9 @@ function check(name, ok, detail = '') {
 const uploadSrc = read('src/services/upload.ts');
 const userSrc = read('src/services/user.ts');
 const repoSrc = read('src/db/repo.ts');
+const fsSrc = read('src/services/fs.ts');
+const shareSrc = read('src/services/share.ts');
+const repoMethod = name => repoSrc.split('  async ' + name + '(')[1]?.split('\n  async ')[0] ?? '';
 const davSrc = read('src/routes/dav.ts');
 const locksSrc = read('src/lib/davLocks.ts');
 const mig26 = read('migrations/0026_audit_v4b.sql');
@@ -52,7 +55,8 @@ check('S11 OneDrive 密文总长按 AEAD 公式（range total）',
 check('S14 分片到达状态用 DB 主键 upsert（不再 KV 整会话回写）',
   uploadSrc.includes('INSERT INTO upload_session_chunks (session_id, chunk_index, part)') &&
   uploadSrc.includes('ON CONFLICT (session_id, chunk_index) DO UPDATE') &&
-  !/await this\.saveSession\(session\);\s*\n\s*\}/.test(uploadSrc.replace(/\r/g, '')) &&
+  (uploadSrc.match(/this\.saveSession\(/g) ?? []).length === 1 &&
+  uploadSrc.split('async uploadChunk(')[0].includes('await this.saveSession(session)') &&
   /loadSessionChunkIndexes|loadSessionParts/.test(uploadSrc));
 check('S14 会话删除顺带清分片行；迁移建表并有 cron 清理',
   uploadSrc.includes('DELETE FROM upload_session_chunks WHERE session_id') &&
@@ -69,22 +73,39 @@ check('S27 已用 jti 用 DB ON CONFLICT 原子判定（KV 只留滚动兼容）
 check('S4 file_entities 记录 quota_owner/quota_amount（迁移+回填）',
   mig26.includes('ADD COLUMN IF NOT EXISTS quota_owner') &&
   mig26.includes('quota_amount = e.size'));
-check('S4 purgeBatch 按关联退款；版本删除/裁剪用 unlinkFile 返回的归属',
-  repoSrc.includes('linkQuotasByFiles') &&
-  /linkQuotasByFiles\(ids\)[\s\S]{0,900}refundByUser/.test(read('src/services/fs.ts')) &&
-  /const quota = await this\.ctx\.entities\.unlinkFile\(file\.id, target\.id\)/.test(read('src/services/fs.ts')) &&
-  /const quota = await this\.ctx\.entities\.unlinkFile\(fileId, e\.id\)/.test(uploadSrc));
+const purge = repoMethod('purgeFiles');
+const detach = repoMethod('detachVersion');
+const save = repoMethod('saveSharedFile');
+const commit = repoMethod('commitUpload');
+const chargeLink = 'INSERT INTO file_entities (file_id, entity_id, quota_owner, quota_amount)';
+check('S4 永久删除、版本删除和裁剪均按实际移除的关联在同一语句中退款',
+  fsSrc.includes('entities.purgeFiles(ids, unlinkOnly)') &&
+  purge.includes('fe.quota_owner AS uid, fe.quota_amount AS size') &&
+  purge.includes('FROM removed r JOIN file_entities fe ON fe.file_id = r.id') &&
+  purge.includes('sum(size)::bigint AS bytes FROM credits GROUP BY uid') &&
+  purge.includes('u.storage - c.bytes') &&
+  fsSrc.includes('entities.detachVersion(file.id, target.id)') &&
+  uploadSrc.includes('entities.detachVersion(fileId, e.id)') &&
+  detach.includes('RETURNING entity_id, quota_owner, quota_amount') &&
+  detach.includes('u.storage - r.quota_amount') && detach.includes('u.id = r.quota_owner'));
 check('S4 转存只为主实体关联记账（B 不为历史版本多退）',
-  /e\.id === file!\.primary_entity\s*\n?\s*\? \{ ownerId: user\.id, amount: Number\(file!\.size\) \}/.test(read('src/services/share.ts')));
+  shareSrc.includes('files.saveSharedFile(file, user.id, dstFolder.id)') &&
+  save.includes('fe.entity_id = s.primary_entity') && save.includes(chargeLink) &&
+  save.includes('SELECT id, primary_entity, owner_id, size FROM saved WHERE primary_entity IS NOT NULL'));
 check('S4 上传收尾在同一事务里写入关联记账',
-  uploadSrc.includes('INSERT INTO file_entities (file_id, entity_id, quota_owner, quota_amount)') &&
-  uploadSrc.includes('setLinkQuota(file.id, entity.id, actorId, length)'));
+  (uploadSrc.match(/entities\.commitUpload\(/g) ?? []).length === 2 &&
+  commit.includes('UPDATE users SET storage = storage + ${args.size}') &&
+  commit.includes('EXISTS (SELECT 1 FROM charged)') && commit.includes(chargeLink) &&
+  commit.includes('SELECT ${args.fileId}, id, ${args.uid}, size FROM claimed') &&
+  commit.includes('FROM claimed e JOIN linked l ON l.entity_id = e.id'));
 
-// --- S7 infoBundle 缓存键带分享 epoch ---
-check('S7 infoBundle 缓存键含分享 epoch（跨 colo 撤销即时生效）',
-  repoSrc.includes('sharebundle:${id}:${shareEpoch}') &&
-  read('src/services/fs.ts').includes('infoBundle(shareId, await getShareEpoch(this.ctx.env))') &&
-  read('src/services/share.ts').includes('infoBundle(shareId, await getShareEpoch(this.ctx.env))'));
+// --- S7 授权读取直接查库，禁止复用已撤销的分享 ---
+const bundle = repoMethod('infoBundle');
+check('S7 文件与分享授权均读取当前未删除的分享，不缓存鉴权结果',
+  !repoSrc.includes('sharebundle:') && !/\b(?:cache\w*|kv)\s*[.(]/i.test(bundle) &&
+  bundle.includes('await this.sql`') && bundle.includes('WHERE s.id = ${id} AND s.deleted_at IS NULL') &&
+  fsSrc.includes('await this.ctx.shares.infoBundle(shareId)') &&
+  shareSrc.includes('await this.ctx.shares.infoBundle(shareId)'));
 
 // --- S28 存量自动注册客户端剥 Admin scope ---
 check('S28 provision 数据补丁剥存量 Admin scope',

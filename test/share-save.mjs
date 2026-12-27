@@ -120,6 +120,20 @@ test('pruning a saved version returns its charge without removing the new versio
   assert.equal(await usage(), 2);
   assert.equal((await files.byId(saved.id)).primary_entity, 4);
 });
+test('version removal and purge refund only the recorded payer and amount, once', async () => {
+  await db.exec(`
+    UPDATE users SET storage=20;
+    UPDATE file_entities SET quota_owner=2, quota_amount=2 WHERE entity_id IN (1,2);
+    UPDATE file_entities SET quota_owner=NULL, quota_amount=0 WHERE entity_id=3;
+  `);
+  assert.equal(await entities.detachVersion(30, 1), true);
+  assert.equal(await entities.detachVersion(30, 1), false);
+  assert.equal(await usage(), 18);
+  assert.deepEqual((await entities.purgeFiles([30])).refunded, [2]);
+  assert.deepEqual((await entities.purgeFiles([30])).refunded, []);
+  assert.equal(await usage(), 16);
+  assert.equal(Number((await sql`SELECT storage FROM users WHERE id=1`)[0].storage), 20);
+});
 test('a version change while reserving storage cancels the copy and returns the quota', async () => {
   const reserve = ctx.users.reserveStorage.bind(ctx.users);
   ctx.users.reserveStorage = async (...args) => {
@@ -137,6 +151,8 @@ test('changes to write permissions take effect without waiting for a cache TTL',
   assert.equal((await shares.infoBundle(1)).share.props.writable, true);
   await db.exec(`UPDATE shares SET props='{"writable":false}' WHERE id=1`);
   assert.equal((await shares.infoBundle(1)).share.props.writable, false);
+  await db.exec('UPDATE shares SET deleted_at=now() WHERE id=1');
+  assert.equal(await shares.infoBundle(1), null);
 });
 test('revoked and expired shares cannot reserve another download', async () => {
   await db.exec("UPDATE shares SET expires=now()-interval '1 minute'");
