@@ -58,8 +58,8 @@ import { JWTService } from '../lib/jwt';
 import { AppContext } from '../services/context';
 import { FileSystemService } from '../services/fs';
 import { UploadService } from '../services/upload';
-import { URI } from '../services/uri';
-import { nodeAllowsUser } from '../services/nodePool';
+import { FileSystemType, URI } from '../services/uri';
+import { nodeAllowsAccount, nodeAllowsUser } from '../services/nodePool';
 
 export const slaveRoutes = new Hono<AppBindings>();
 
@@ -142,16 +142,9 @@ async function ctxForNode(c: Context<AppBindings>, userId: number): Promise<AppC
   );
   const user = await base.users.byIdWithGroup(userId);
   if (!user) throw Err.param(`User ${userId} not found`);
-  return new AppContext(
-    c.env,
-    settings,
-    base.codec,
-    base.jwt,
-    user,
-    undefined,
-    base.db,
-    base.kv,
-  );
+  const ctx = base.withUser(user);
+  if (!nodeAllowsAccount(c.get('slaveNode'), ctx)) throw Err.noPermission();
+  return ctx;
 }
 
 /** 从请求体里取用户 id；缺省按参数错误处理。 */
@@ -344,7 +337,9 @@ slaveRoutes.post('/statelessUpload/create', async (c) => {
 
     const ctx = await ctxForNode(c, userId);
     const fs = new FileSystemService(ctx);
-    await fs.create(URI.parse(path), body.type === 1 ? 'folder' : 'file');
+    const uri = URI.parse(path);
+    if (uri.fsType !== FileSystemType.My) throw Err.noPermission();
+    await fs.create(uri, body.type === 1 ? 'folder' : 'file');
     logAudit(ctx, 'slave_file_create', userId, {
       node_id: c.get('slaveNode')?.id ?? 0, path, type: body.type === 1 ? 'folder' : 'file',
     });

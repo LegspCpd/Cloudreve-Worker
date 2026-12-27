@@ -12,6 +12,7 @@
  * 最后一片到齐时**自动**完成上传（原版没有独立的 complete 端点）。
  */
 import { AppContext } from './context';
+import { nodeAllowsAccount } from './nodePool';
 import { logAudit } from './audit';
 import { FileSystemService } from './fs';
 import { generateSavePath, safeDecodePath } from './savepath';
@@ -740,10 +741,15 @@ export class UploadService {
     // 配额上限按**文件归属人**算。普通上传时就是当前用户（零额外查询）；
     // 分享上传时属主 != 上传者，甚至可能没有登录态（直传回调），必须回查属主。
     const storageOwner =
-      session.uid === this.ctx.user?.id
+      !session.nodeId && session.uid === this.ctx.user?.id
         ? this.ctx.user
         : await this.ctx.users.byIdWithGroup(session.uid);
     if (!storageOwner) throw Err.noPermission();
+    // Direct storage callbacks authenticate the session secret and do not pass
+    // through the slave route. Recheck the node and user before publishing.
+    if (session.nodeId && !nodeAllowsAccount(
+      await this.ctx.nodes.byId(session.nodeId), this.ctx.withUser(storageOwner),
+    )) throw Err.noPermission();
     const maxStorage = this.ctx.maxStorageFor(storageOwner);
 
     const result = await this.ctx.entities.commitUpload(session, maxStorage);

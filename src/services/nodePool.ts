@@ -16,6 +16,7 @@ import { listActiveNodes } from '../db/nodes';
 import { BooleanSet } from '../lib/boolset';
 import type { NodeRow, StoragePolicyRow } from '../db/types';
 import { canWriteTaskOutput } from '../storage/types';
+import type { AppContext } from './context';
 
 /** 能力位取值（`inventory/types.NodeCapability`）。 */
 export const NodeCapability = {
@@ -50,6 +51,14 @@ export function nodeAllowsUser(node: NodeRow, userId: number): boolean {
   return Array.isArray(allowed) && allowed.some(
     (id) => id === '*' || id === userId || id === String(userId),
   );
+}
+
+/** A signed request or an issued upload URL can outlive a group change.
+ * Existing callbacks may still use legacy JSON scopes without capability bits. */
+export function nodeAllowsAccount(node: NodeRow | null | undefined, ctx: AppContext): boolean {
+  if (!node || node.type !== 'slave' || node.status !== 'active' || ctx.user?.status !== 'active') return false;
+  const allowed = ctx.groupSettingIdList('allowed_nodes');
+  return (!allowed.length || allowed.includes(node.id)) && nodeAllowsUser(node, ctx.user.id);
 }
 
 /** 池内每一项的轮转状态（isolate 内存，跨 isolate 不共享 —— 够用）。 */

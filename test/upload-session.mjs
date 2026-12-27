@@ -10,7 +10,7 @@ await build({ entryPoints: ['src/services/upload.ts'], bundle: true, platform: '
 const { UploadService } = await import(pathToFileURL(outfile));
 
 function fixture() {
-  const owner = { id: 11 };
+  const owner = { id: 11, status: 'active' };
   const policy = { id: 4, type: 's3', access_key: 'fixture' };
   const session = {
     uid: 11, id: 'session', expireAt: Date.now() + 60000, size: 4, chunkSize: 2,
@@ -105,4 +105,30 @@ test('owner lookup failure stops a callback before accounting', async () => {
   ctx.users.byIdWithGroup = async () => { throw Error('database offline'); };
   await assert.rejects(service.completeByCallback(session.id, 'key'), /database offline/);
   assert.deepEqual(writes, []);
+});
+test('node direct uploads recheck active accounts and current scope before accounting', async () => {
+  for (const change of ['removed', 'suspended', 'revoked', 'group', 'disabled', 'allowed', 'legacy']) {
+    const { ctx, session, service, writes } = fixture();
+    session.nodeId = 3;
+    const user = { id: session.uid, status: change === 'disabled' ? 'banned' : 'active' };
+    const node = {
+      id: 3, type: 'slave', status: change === 'suspended' ? 'suspended' : 'active',
+      settings: change === 'legacy' ? null : { allowed_users: change === 'revoked' ? [] : [11] },
+      capabilities: change === 'legacy' ? '{"allowed_users":[11]}' : 'CA==',
+    };
+    ctx.user = null;
+    ctx.users.byIdWithGroup = async () => user;
+    ctx.nodes = { byId: async id => {
+      assert.equal(id, 3);
+      return change === 'removed' ? null : node;
+    } };
+    ctx.withUser = user => ({ user, groupSettingIdList: () => change === 'group' ? [5] : [3] });
+    if (change === 'allowed' || change === 'legacy') {
+      await service.completeByCallback(session.id, 'key');
+      assert.equal(writes.filter(w => w === 'claim').length, 1);
+    } else {
+      await assert.rejects(service.completeByCallback(session.id, 'key'), /Unauthorized action/);
+      assert.deepEqual(writes, []);
+    }
+  }
 });
