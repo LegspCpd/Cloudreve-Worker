@@ -269,8 +269,8 @@ async function main() {
           node_id: 1, user_id: 7,
           kind: 'create',
           sources: [
-            { name: 'a.txt', url: `http://127.0.0.1:${masterPort}/src/a.txt`, size: 13 },
-            { name: 'b.bin', url: `http://127.0.0.1:${masterPort}/src/b.bin`, size: 5000 },
+            { name: 'a.txt', url: `http://127.0.0.1:${masterPort}/src/a.txt`, size: files.get('/src/a.txt').length },
+            { name: 'b.bin', url: `http://127.0.0.1:${masterPort}/src/b.bin`, size: files.get('/src/b.bin').length },
           ],
           dst: 'cloudreve://my/out.zip',
           master_site_url: meta.siteUrl, master_site_id: meta.siteId, master_site_version: 'test',
@@ -311,8 +311,12 @@ async function main() {
       const uris = [...sessions.values()].filter((s) => s.completed).map((s) => s.uri);
       check('解压 URI 带目标目录前缀',
         uris.includes('cloudreve://my/out/doc/readme.md') &&
-        uris.includes('cloudreve://my/out/doc/deep/秘密 文件.txt'),
+        uris.includes('cloudreve://my/out/doc/deep/' + encodeURIComponent('秘密 文件.txt')),
         JSON.stringify(uris));
+      const nested = [...sessions.values()].find((s) => s.completed &&
+        decodeURIComponent(s.uri) === 'cloudreve://my/out/doc/deep/秘密 文件.txt');
+      check('带空格的中文名和内容一致', Boolean(nested) &&
+        (await fsp.readFile(savePathAbs(nested.savePath))).equals(Buffer.from('secret content 中文')));
       const readme = [...sessions.values()].find((s) => s.uri === 'cloudreve://my/out/doc/readme.md');
       if (readme) {
         const content = await fsp.readFile(savePathAbs(readme.savePath));
