@@ -174,6 +174,16 @@ node agent/cloudreve-node-agent.mjs --root /data/cloudreve --port 8666 --secret 
 - 别把 `--secret` 写进 systemd 单元文件明文（用 `EnvironmentFile` + `chmod 600`），也别让它出现在 shell history 里。
 - 审计页搜 `slave_upload_*` / `slave_scope_denied`，异常时段有记录就说明密钥可能外泄了。
 
+**旧节点升级前的迁移步骤**
+
+如果 `capabilities` 里存的是 `{"allowed_users":[7,8]}` 这类 JSON，旧任务的回调仍可按其中的名单鉴权，但调度器无法从 JSON 读取能力位，会跳过该节点。只复制用户列表或只通过 ping 测试都不足以恢复分派。
+
+1. 暂停提交新任务，等在途任务完成。用有写权限的管理员账号通过 `GET /api/v4/admin/node/:id` 读取并安全备份原节点配置。不要记录或分享返回的密钥。
+2. 把原有名单放进 `settings.allowed_users`，保留其他设置。若这个字段已存在，以它为准，包括表示拒绝所有用户的空数组。不要自动扩大范围。
+3. 将 `capabilities` 改为节点实际支持且获准执行的 Base64 能力位。创建压缩包、解压、离线下载、转码分别占第 1、2、3、4 位（从 0 起算）。例如仅启用离线下载是 `CA==`，离线下载加转码是 `GA==`。不要把旧 JSON 直接转成 Base64。
+4. 通过 `PUT /api/v4/admin/node/:id` 一次写回完整的 `node` 对象，包括原 ID、名称、地址、密钥、状态、权重、类型和上面两项修改。此接口会替换设置，不能只发两个字段。
+5. 重新读取并核对配置。恢复分派前，用名单内用户提交一个小任务，确认由目标节点接收且回调成功。若仍跳过，核对节点状态、用户组的 `allowed_nodes` 和目标存储策略。迁移失败时暂停分派并还原备份，旧 JSON 本身仍只支持回调鉴权。
+
 #### 3. 建策略、绑组
 
 存储策略 → 添加 → 类型选 **`remote`** → 「节点」下拉里选刚才那台 → 保存 → 用户组里绑上。
@@ -417,7 +427,7 @@ Workers Builds 会在仓库有新提交时自动重新部署。你是 fork 的�
 | 报 `Invalid siteURL` | 站点地址每段都要带 `https://` |
 | Windows 挂载 WebDAV 说「位置不可用」 | `wrangler.toml` 的 `run_worker_first` 里**必须有 `/dav/*`**，不然静态层对 PROPFIND / PUT 直接回 405 |
 | 定时任务没跑 | Cloudflare → Worker → 触发器，看 Cron 在不在，或者手动触发一次。EdgeOne 这类 HTTP 调度走 `/api/v4/site/cron/tick`，**没配 `CRON_SECRET` 时该端点直接 403**，调度 URL 上要带 `?token=<secret>` |
-| 从节点上传提示 `allowed_users` | 检查节点的 `settings.allowed_users` 是否包含任务所属用户的数字 ID，并确认 `capabilities` 启用了对应的任务能力 |
+| 从节点上传提示 `allowed_users`，或 ping 成功却接不到任务 | 按「旧节点升级前的迁移步骤」核对 `settings.allowed_users` 和 `capabilities`。旧 JSON 能通过回调鉴权，但无法用于分派 |
 | 想清空重来 | 删掉 Neon 项目重建再改 `DATABASE_URL`，或者跑 `npm run kv:purge` 清缓存 |
 | 构建从一两分钟变八九分钟 | 前端没走预构建包、退回源码现构建了。先确认构建命令是 `npm install` 不是 `npm run build`，再看构建日志有没有「✅ 前端就绪（Release 预构建包）」这行 |
 

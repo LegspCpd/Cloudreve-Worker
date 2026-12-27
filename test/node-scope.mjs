@@ -39,4 +39,15 @@ assert.equal(nodeAllowsUser({ ...node, settings: { allowed_users: ['*'] } }, 8),
 const legacy = { ...node, capabilities: '{"allowed_users":[9]}', settings: null };
 assert.equal(nodeAllowsUser(legacy, 9), true);
 assert.equal(nodeAllowsUser({ ...legacy, settings: { allowed_users: [] } }, 9), false);
+const { RemoteDownload, Transcode } = NodeCapability;
+assert.equal(await pickNode({ nodes: [legacy] }, RemoteDownload, 9, direct), null);
+const scoped = { ...legacy, settings: { allowed_users: [9] } };
+assert.equal(await pickNode({ nodes: [scoped] }, RemoteDownload, 9, direct), null);
+const migrated = { ...scoped, capabilities: 'CA==' };
+const upgraded = { nodes: [migrated] };
+assert.equal(nodeAllowsUser(migrated, 9), true);
+assert.equal(await pickNode(upgraded, RemoteDownload, 9, direct), migrated);
+assert.equal(await pickNode(upgraded, RemoteDownload, 7, direct), null);
+assert.equal(await pickNode(upgraded, Transcode, 9, direct), null);
+assert.equal(await pickNode(upgraded, RemoteDownload, 9, direct, migrated.id, [2]), null);
 console.log('Node dispatch and callback scopes passed');
