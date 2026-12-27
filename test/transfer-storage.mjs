@@ -17,7 +17,8 @@ const db = new PGlite();
 after(() => db.close());
 const sql = async (strings, ...values) => (await db.query(
   strings.reduce((s, part, i) => s + (i ? '$' + i : '') + part, ''), values)).rows;
-for (const file of ['0001_init', '0017_entity_encryption']) {
+const migrations = ['0001_init', '0003_dav_passkey', '0017_entity_encryption', '0026_audit_v4b'];
+for (const file of migrations) {
   await db.exec(await readFile('migrations/' + file + '.sql', 'utf8'));
 }
 await db.exec(`
@@ -67,7 +68,7 @@ beforeEach(async () => {
       VALUES (0,'old/data',4,2,1,1);
     INSERT INTO files(type,name,owner_id,size,primary_entity,file_children,storage_policy_files)
       VALUES (0,'a',1,4,1,99,1),(0,'b',1,4,1,99,1);
-    INSERT INTO file_entities VALUES (1,1),(2,1);
+    INSERT INTO file_entities VALUES (1,1,1,4),(2,1,NULL,0);
   `);
 });
 async function unchanged() {
@@ -93,6 +94,48 @@ test('moving a copy leaves the other file readable from the original bucket', as
   assert.equal(dest.get((await entities.byId(moved.primary_entity)).source), 'abcd');
   assert.deepEqual((await entities.listByFile(1)).map(e => e.id), [moved.primary_entity]);
   assert.equal(await usage(), 8);
+});
+for (const chargedFile of [1, 2]) {
+  test(`a split records both refunds when file ${chargedFile} paid for the original`, async () => {
+    if (chargedFile === 2) {
+      await db.exec('UPDATE file_entities SET quota_owner=NULL, quota_amount=0 WHERE file_id=1; UPDATE file_entities SET quota_owner=1, quota_amount=4 WHERE file_id=2');
+    }
+    await transfer();
+    assert.equal(await usage(), 8);
+    assert.deepEqual(await sql`SELECT file_id, quota_owner, quota_amount::int FROM file_entities ORDER BY file_id`, [
+      { file_id: 1, quota_owner: 1, quota_amount: 4 },
+      { file_id: 2, quota_owner: 1, quota_amount: 4 },
+    ]);
+    await entities.purgeFiles([chargedFile]);
+    assert.equal(await usage(), 4);
+    await entities.purgeFiles([3 - chargedFile]);
+    assert.equal(await usage(), 0);
+  });
+}
+test('two already billed links can split at the quota limit without a second debit', async () => {
+  await db.exec('UPDATE file_entities SET quota_owner=1, quota_amount=4; UPDATE users SET storage=8');
+  await transfer();
+  assert.equal(await usage(), 8);
+  await entities.purgeFiles([1, 2]);
+  assert.equal(await usage(), 0);
+});
+test('the uploader is not charged again when the other link belongs to a paying recipient', async () => {
+  await db.exec(`
+    INSERT INTO users(id,email,nick,group_users,storage) VALUES (2,'recipient@example.invalid','r',1,4);
+    UPDATE files SET owner_id=2 WHERE id=2;
+    UPDATE file_entities SET quota_owner=2, quota_amount=4 WHERE file_id=2;
+  `);
+  try {
+    maxStorage = 4;
+    await transfer();
+    assert.equal(await usage(), 4);
+    assert.deepEqual((await entities.purgeFiles([1])).refunded, [1]);
+    assert.equal(await usage(), 0);
+    assert.equal(Number((await sql`SELECT storage FROM users WHERE id=2`)[0].storage), 4);
+    assert.deepEqual((await entities.purgeFiles([2])).refunded, [2]);
+  } finally {
+    await db.exec('DELETE FROM files WHERE id=2; DELETE FROM users WHERE id=2');
+  }
 });
 test('a failed storage write never splits the source or changes accounting', async () => {
   afterWrite = async () => { throw Error('write interrupted'); };
@@ -160,3 +203,38 @@ test('a rejected link update rolls back both the split and its storage charge', 
     await db.exec('ALTER TABLE file_entities DROP CONSTRAINT keep_old');
   }
 });
+
+if (process.env.INCLUDE_PG === '1') {
+  test('concurrent moves of two local copies charge one split and preserve both refunds', async () => {
+    const { withLocalDatabase } = await import('../scripts/fixtures/local-postgres.mjs');
+    await withLocalDatabase(async pg => {
+      for (const file of migrations) {
+        await pg.unsafe(await readFile('migrations/' + file + '.sql', 'utf8')).simple();
+      }
+      await pg.unsafe(`
+        INSERT INTO groups(id,name) VALUES (1,'test');
+        INSERT INTO storage_policies(id,name,type) VALUES (1,'old','s3'),(2,'new','s3');
+        INSERT INTO users(id,email,nick,group_users,storage) VALUES (1,'u@example.invalid','u',1,4);
+        INSERT INTO entities(type,source,size,reference_count,storage_policy_entities,created_by)
+          VALUES (0,'old/data',4,2,1,1);
+        INSERT INTO files(type,name,owner_id,size,primary_entity,storage_policy_files)
+          VALUES (0,'a',1,4,1,1),(0,'b',1,4,1,1);
+        INSERT INTO file_entities VALUES (1,1,1,4),(2,1,NULL,0);
+      `).simple();
+      const repo = new EntityRepo(pg);
+      const fileRepo = new FileRepo(pg);
+      const [a, b, original] = await Promise.all([fileRepo.byId(1), fileRepo.byId(2), repo.byId(1)]);
+      const move = file => repo.commitTransfer(file, original, {
+        policyId: 2, path: 'new/' + file.name, encMeta: null, maxStorage: 8,
+      });
+      const balance = async () => Number((await pg`SELECT storage FROM users WHERE id=1`)[0].storage);
+      assert.deepEqual((await Promise.all([move(a), move(b)])).sort(), ['moved', 'split']);
+      assert.equal(await balance(), 8);
+      assert.notEqual((await fileRepo.byId(1)).primary_entity, (await fileRepo.byId(2)).primary_entity);
+      await repo.purgeFiles([1]);
+      assert.equal(await balance(), 4);
+      await repo.purgeFiles([2]);
+      assert.equal(await balance(), 0);
+    });
+  });
+}

@@ -2444,38 +2444,59 @@ export class EntityRepo {
       WITH target AS (
         SELECT id FROM files WHERE id = ${file.id} AND owner_id = ${file.owner_id}
           AND primary_entity = ${source.id} AND type = 0 FOR UPDATE
-      ), original AS (
-        SELECT e.* FROM entities e JOIN file_entities fe ON fe.entity_id = e.id
-        JOIN target t ON t.id = fe.file_id
+      ), locked AS (
+        SELECT e.* FROM entities e CROSS JOIN target
         WHERE e.id = ${source.id} AND e.source = ${source.source}
           AND e.storage_policy_entities = ${source.storage_policy_entities}
           AND e.enc_meta IS NOT DISTINCT FROM ${source.enc_meta ?? null}::text
           AND e.deleted_at IS NULL AND e.upload_session_id IS NULL AND e.reference_count > 0
-        FOR UPDATE OF e, fe
+        FOR UPDATE OF e
+      ), links AS (
+        SELECT fe.file_id, fe.quota_owner
+        FROM locked e JOIN file_entities fe ON fe.entity_id = e.id
+        JOIN files f ON f.id = fe.file_id WHERE f.owner_id = ${file.owner_id}
+        ORDER BY fe.file_id FOR UPDATE OF fe
+      ), original AS (
+        SELECT e.* FROM locked e WHERE EXISTS (SELECT 1 FROM links WHERE file_id = ${file.id})
+      ), billable AS (
+        -- Moving a free copy needs a charge on that copy. If the paid link
+        -- moves, charge one remaining local copy only when none already pays.
+        -- Other owners' saved shares keep their own independent receipts.
+        SELECT file_id FROM links WHERE file_id = ${file.id} AND quota_owner IS NULL
+        UNION ALL
+        SELECT min(file_id) FROM links WHERE file_id <> ${file.id}
+        HAVING count(*) > 0 AND count(quota_owner) = 0 AND EXISTS (
+          SELECT 1 FROM links WHERE file_id = ${file.id} AND quota_owner IS NOT NULL
+        )
       ), moved AS (
         UPDATE entities e SET source = ${dest.path}, storage_policy_entities = ${dest.policyId},
           enc_meta = ${dest.encMeta}, updated_at = now()
         FROM original o WHERE e.id = o.id AND o.reference_count = 1
         RETURNING e.id
       ), charged AS (
-        -- Saving another user's share already charged the recipient. A local
-        -- copy, in contrast, was free until it acquired its own object.
         UPDATE users u SET storage = u.storage + o.size, updated_at = now()
-        FROM original o WHERE o.reference_count > 1 AND o.created_by = u.id
+        FROM original o CROSS JOIN billable b WHERE o.reference_count > 1
           AND u.id = ${file.owner_id} AND u.deleted_at IS NULL
           AND (${limit}::bigint IS NULL OR u.storage <= ${limit}::bigint - o.size)
-        RETURNING u.id
+        RETURNING b.file_id, u.id AS payer, o.size
       ), split AS (
         INSERT INTO entities (type, source, size, reference_count, storage_policy_entities,
                               created_by, enc_meta, recycle_options)
         SELECT type, ${dest.path}, size, 1, ${dest.policyId}, ${file.owner_id}, ${dest.encMeta}, '{}'::jsonb
         FROM original WHERE reference_count > 1
-          AND (created_by IS DISTINCT FROM ${file.owner_id}::int OR EXISTS (SELECT 1 FROM charged))
+          AND (NOT EXISTS (SELECT 1 FROM billable) OR EXISTS (SELECT 1 FROM charged))
         RETURNING id
       ), relinked AS (
-        UPDATE file_entities SET entity_id = split.id FROM split
-        WHERE file_id = ${file.id} AND entity_id = ${source.id}
-        RETURNING entity_id
+        UPDATE file_entities fe SET entity_id = split.id,
+          quota_owner = COALESCE(c.payer, fe.quota_owner),
+          quota_amount = COALESCE(c.size, fe.quota_amount)
+        FROM split LEFT JOIN charged c ON c.file_id = ${file.id}
+        WHERE fe.file_id = ${file.id} AND fe.entity_id = ${source.id}
+        RETURNING fe.entity_id
+      ), billed_copy AS (
+        UPDATE file_entities fe SET quota_owner = c.payer, quota_amount = c.size
+        FROM charged c WHERE c.file_id <> ${file.id} AND fe.file_id = c.file_id
+          AND fe.entity_id = ${source.id}
       ), released AS (
         UPDATE entities SET reference_count = reference_count - 1, updated_at = now()
         WHERE id = ${source.id} AND EXISTS (SELECT 1 FROM relinked)
