@@ -29,6 +29,16 @@ const jobNames = () => [...checks.matchAll(/^  ([a-z0-9-]+):\n    name:/gm)].map
 
 console.log('CI scan matrix:');
 
+check('PR guard authenticates API requests with the read-only job token', () => {
+  const guard = live.split('\n  guard:\n')[1]?.split(/\n  [a-z0-9-]+:/)[0] ?? '';
+  assert.match(guard, /permissions:\n      contents: read\n      pull-requests: read/);
+  assert.doesNotMatch(guard, /: write\b/);
+  assert.match(guard, /ref: main\s+persist-credentials: false/);
+  const step = guard.split('      - name: Evaluate rules\n')[1]?.split('\n      - ')[0] ?? '';
+  assert.match(step, /run: node scripts\/ci\/pr-guard\.mjs --emit pr-guard-verdict/);
+  assert.ok(step.includes('GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}'));
+});
+
 check('all scanning jobs are wired into checks.yml', () => {
   const jobs = new Set(jobNames());
   for (const j of [

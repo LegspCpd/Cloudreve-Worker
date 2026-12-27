@@ -322,6 +322,7 @@ jobs:
       - name: Evaluate rules
         run: node scripts/ci/pr-guard.mjs --emit pr-guard-verdict
         env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           AI_API_KEY: ${{ secrets.AI_API_KEY || secrets.OPENAI_API_KEY }}
