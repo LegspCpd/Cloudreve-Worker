@@ -171,6 +171,26 @@ await check('B11 failure digest explains why a job failed', () => {
   assert.ok(renderFailureDigest([{ name: 'Build', lines: [] }]).includes('No error lines could be extracted'));
 });
 
+await check('B13 the digest skips runner command listings and keeps actual errors', () => {
+  const log = [
+    '2026-12-28T10:21:46.1536368Z ##[group]Run echo "::error::example only"',
+    '2026-12-28T10:21:46.1539338Z \x1b[36;1m    echo "::error::credential missing"\x1b[0m',
+    '+ echo ::error::another example',
+    '##[endgroup]',
+    '\x1b[31mFAILED: monthly build quota exhausted\x1b[0m',
+    'FAILED: monthly build quota exhausted',
+    'FAILED: permission denied',
+    '##[error]deployment failed',
+    '::error::run failed',
+  ].join('\r\n');
+  assert.deepEqual(extractFailureLines(log, { limit: 4 }), [
+    'FAILED: monthly build quota exhausted',
+    'FAILED: permission denied',
+    '##[error]deployment failed',
+    '::error::run failed',
+  ]);
+});
+
 await check('B8 frontend publish validates bundles and cleans up partial releases', () => {
   const publish = jobBlock(fe, 'publish');
   assert.ok(publish.includes('Validate all three bundles before publishing'));

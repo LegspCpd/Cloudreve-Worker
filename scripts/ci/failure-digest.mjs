@@ -7,9 +7,12 @@
 // [STRICT] ..., [error] ..., ##[error]...) and keeps them next to the job and
 // step name, so the failure issue answers "what broke and where".
 
+import { stripVTControlCharacters } from 'node:util';
+
 const ERROR_HINTS = [
-  /##\[error\]/,
-  /::error::/,
+  // Match annotations at the start of output, never inside listed shell commands.
+  /^##\[error\]/,
+  /^::error(?: |::)/,
   /^FAIL\b/,
   /^\[STRICT\]/,
   /^FAILED:/,
@@ -41,7 +44,7 @@ export function extractFailureLines(logText, { limit = 20 } = {}) {
   const out = [];
   const seen = new Set();
   for (const raw of String(logText || '').split(/\r?\n/)) {
-    const line = stripLogTimestamp(raw).trim();
+    const line = stripLogTimestamp(stripVTControlCharacters(raw)).trim();
     if (!line) continue;
     if (NOISE.some((re) => re.test(line))) continue;
     if (!ERROR_HINTS.some((re) => re.test(line))) continue;
