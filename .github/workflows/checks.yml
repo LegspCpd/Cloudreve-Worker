@@ -444,7 +444,7 @@ jobs:
           zizmor --format sarif .github/workflows > zizmor.sarif || true
           test -s zizmor.sarif
 
-      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         continue-on-error: true
         with:
           sarif_file: zizmor.sarif
@@ -503,7 +503,7 @@ jobs:
             --sarif --output semgrep.sarif --quiet || true
           test -s semgrep.sarif
 
-      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         continue-on-error: true
         with:
           sarif_file: semgrep.sarif
@@ -535,7 +535,7 @@ jobs:
           #   DS440011  protocol string -- matched inside TLS config names
           exclude-rules: DS126858,DS162092,DS137138,DS440011,DS173239
 
-      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         continue-on-error: true
         with:
           sarif_file: devskim.sarif
@@ -592,14 +592,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         if: steps.when.outputs.run != 'false'
         with:
           languages: ${{ matrix.language }}
           build-mode: none
           config-file: ${{ matrix.config-file }}
 
-      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         if: steps.when.outputs.run != 'false'
         with:
           category: /language:${{ matrix.language }}
@@ -635,7 +635,7 @@ jobs:
           bandit -r scripts -ll -ii -f sarif -o bandit.sarif || true
           test -s bandit.sarif
 
-      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         continue-on-error: true
         with:
           sarif_file: bandit.sarif
@@ -678,7 +678,7 @@ jobs:
           sudo apt-get install -y -qq trivy
           trivy --version
 
-      - uses: aquasecurity/trivy-action@dc5a429b52fcf669ce959baa2c2dd26090d2a6c4 # v0.32.0
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: fs
           scan-ref: .
@@ -692,7 +692,7 @@ jobs:
           hide-progress: true
           skip-setup-trivy: true
 
-      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         continue-on-error: true
         with:
           sarif_file: trivy.sarif
@@ -769,7 +769,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
+      - uses: google/osv-scanner-action/osv-scanner-action@a2b667c3c1f146327c5e3ec33cc24173895ae77e # v2.8.0
         # Exit 1 means vulnerabilities were found; the report is what matters.
         continue-on-error: true
         with:
@@ -779,7 +779,7 @@ jobs:
             --recursive
             ./
 
-      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         continue-on-error: true
         with:
           sarif_file: osv.sarif
@@ -833,7 +833,7 @@ jobs:
           # SARIF below already puts the score in code scanning.
           publish_results: false
 
-      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         if: steps.when.outputs.run != 'false'
         continue-on-error: true
         with:
@@ -927,7 +927,7 @@ jobs:
           set -euo pipefail
           node scripts/ci/static-audit.mjs --sarif static-audit.sarif 2>&1 | tee static-audit.log
 
-      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         if: always()
         continue-on-error: true
         with:
