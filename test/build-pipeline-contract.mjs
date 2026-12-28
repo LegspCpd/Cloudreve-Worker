@@ -147,6 +147,39 @@ await check('B7 aftermath job records failures and closes recovered issues', () 
   assert.ok(gate.includes('node scripts/ci/checks-report.mjs "$run_id"'), 'gate does not report why Checks failed');
 });
 
+await check('B14 failure and recovery only update the workflow bot record', async () => {
+  const title = '[CI] Build & Deploy failed on main';
+  const bot = { login: 'github-actions[bot]' };
+  const issues = [
+    { number: 11, title: 'Investigate a separate failure', user: bot },
+    { number: 12, title, user: { login: 'contributor' } },
+    { number: 13, title, user: bot, pull_request: {} },
+    { number: 14, title, user: bot },
+  ];
+  const writes = [];
+  const saved = { env: process.env, fetch: globalThis.fetch };
+  try {
+    process.env = { GH_TOKEN: 'fixture', REPO: 'example/worker', NEEDS_JSON: '{"build":{"result":"success"}}' };
+    globalThis.fetch = async (url, { method }) => {
+      if (method === 'GET') return Response.json(issues);
+      writes.push([method, new URL(url).pathname]);
+      return Response.json({});
+    };
+    await import('../scripts/ci/build-aftermath.mjs');
+    assert.deepEqual(writes, [
+      ['POST', '/repos/example/worker/issues/14/comments'],
+      ['PATCH', '/repos/example/worker/issues/14'],
+    ]);
+    writes.length = 0;
+    process.env.NEEDS_JSON = '{"build":{"result":"failure"}}';
+    await import('../scripts/ci/build-aftermath.mjs?failure');
+    assert.deepEqual(writes, [['POST', '/repos/example/worker/issues/14/comments']]);
+  } finally {
+    process.env = saved.env;
+    globalThis.fetch = saved.fetch;
+  }
+});
+
 await check('B11 failure digest explains why a job failed', () => {
   assert.equal(stripLogTimestamp('2026-12-23T06:42:59.1871084Z FAIL x'), 'FAIL x');
   const log = [

@@ -11,7 +11,7 @@
 //   HEAD_SHA             commit being built
 //   GITHUB_STEP_SUMMARY  optional path to append a summary table
 //
-// The open failure issue is deduplicated by title and label `ci-failure`, so
+// The workflow's own failure issue is deduplicated by title and label `ci-failure`, so
 // repeated failures append a comment instead of creating a new issue.
 import { appendFileSync } from 'node:fs';
 import { extractFailureLines, renderFailureDigest } from './failure-digest.mjs';
@@ -114,7 +114,10 @@ async function ensureLabel() {
 
 async function openFailureIssues() {
   const issues = await api('GET', `/issues?state=open&labels=${encodeURIComponent(LABEL)}&per_page=50`);
-  return (Array.isArray(issues) ? issues : []).filter((i) => !i.pull_request);
+  // The label alone does not give the workflow ownership of an issue.
+  return (Array.isArray(issues) ? issues : []).filter(
+    (i) => !i.pull_request && i.title === TITLE && i.user?.login === 'github-actions[bot]',
+  );
 }
 
 /**
@@ -208,8 +211,7 @@ async function main() {
     'Fix the reported cause and push to `main`; this issue is closed automatically by the next successful run.',
   ].join('\n');
 
-  const open = await openFailureIssues();
-  const existing = open.find((i) => i.title === TITLE);
+  const [existing] = await openFailureIssues();
   if (existing) {
     await api('POST', `/issues/${existing.number}/comments`, { body });
     summary(`## Build aftermath\n\nFailure recorded on existing issue #${existing.number}.\n\n${body}`);
@@ -221,4 +223,4 @@ async function main() {
   summary(`\n${runLine}`);
 }
 
-main().catch((e) => fail(`build-aftermath failed: ${e?.message || e}`));
+await main().catch((e) => fail(`build-aftermath failed: ${e?.message || e}`));
