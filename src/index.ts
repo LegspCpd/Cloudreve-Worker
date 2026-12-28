@@ -25,7 +25,7 @@ import { appContext, ctxOf, securityHeaders, type AppBindings, type AppRequest }
 import { cachePublicAnon, cachePublicAnonStore } from './middleware/cachePublic';
 import { cacheAuthed } from './middleware/cacheAuthed';
 import { applySiteIcons } from './lib/siteIcons';
-import { fail, ok } from './lib/response';
+import { fail } from './lib/response';
 import { safeRedirectUrl } from './lib/redirect';
 import { AppError, CodeNotFound, describeError } from './lib/errors';
 import { ensureSettings, loadSettings, prefetchSettings } from './settings/provider';
