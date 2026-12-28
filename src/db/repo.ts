@@ -2373,13 +2373,17 @@ export class EntityRepo {
    */
   async commitUpload(args: {
     fileId: number; entityId: number; uid: number; id: string; size: number;
-  }, maxStorage: number | null, previous?: number | null): Promise<'ok' | 'duplicate' | 'stale' | 'quota'> {
+  }, maxStorage: number | null, previous?: number | null,
+    location?: { parentId: number; name: string },
+  ): Promise<'ok' | 'duplicate' | 'stale' | 'quota'> {
     const limit = maxStorage && maxStorage > 0 ? maxStorage : null;
     const rows = (await this.sql`
       WITH target AS (
         SELECT id FROM files
         WHERE id = ${args.fileId} AND owner_id = ${args.uid} AND type = 0
           AND (${previous === undefined}::boolean OR primary_entity IS NOT DISTINCT FROM ${previous ?? null}::int)
+          AND (${location === undefined}::boolean OR
+            (file_children = ${location?.parentId ?? null}::int AND name = ${location?.name ?? null}::text))
         FOR UPDATE
       ), pending AS (
         SELECT id FROM entities

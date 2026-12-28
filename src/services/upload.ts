@@ -37,12 +37,15 @@ import {
   CodeInvalidChunkIndex,
   CodeInvalidContentLength,
   CodeMetaMismatch,
+  CodeIncorrectPassword,
   CodeNoPermissionErr,
   CodeObjectExist,
   CodeOwnerOnly,
   CodeParamErr,
   CodePolicyNotAllowed,
+  CodePurchaseRequired,
   CodeRootProtected,
+  CodeShareLinkNotFound,
   CodeStaleVersion,
   CodeUploadSessionExpired,
   Err,
@@ -494,6 +497,16 @@ export class UploadService {
   // 分片上传
   // -------------------------------------------------------------------------
 
+  /** A storage callback has no login middleware. Authorize the visitor recorded
+   * when the share session was created, never the anonymous callback context. */
+  private async shareSessionFileSystem(session: UploadSession, refresh: boolean): Promise<FileSystemService> {
+    if (!session.visitorId) throw Err.noPermission();
+    if (!refresh && this.ctx.user?.id === session.visitorId) return this.fs;
+    const visitor = await this.ctx.users.byIdWithGroup(session.visitorId);
+    if (!visitor || visitor.status !== 'active') throw Err.noPermission();
+    return new FileSystemService(this.ctx.withUser(visitor));
+  }
+
   /**
    * 分享上传会话的状态复验（S15）。
    *
@@ -502,7 +515,7 @@ export class UploadService {
    * 重新走一遍 `resolveShare`（存在性 / 属主组权限位 / 白名单 / 密码）再查
    * writable 位，任何一项不满足就拒绝继续写。
    */
-  private async assertShareSessionWritable(session: UploadSession): Promise<void> {
+  private async assertShareSessionWritable(session: UploadSession, refresh = false) {
     if (!session.shareUri) {
       throw new AppError(CodeUploadSessionExpired, 'Upload session does not carry a share reference');
     }
@@ -512,10 +525,30 @@ export class UploadService {
     } catch {
       throw new AppError(CodeUploadSessionExpired, 'Upload session reference is invalid');
     }
-    await this.fs.resolve(shareUri.parent());
-    const ownerId = await this.fs.shareWriteOwner(shareUri, true);
-    if (ownerId === null || ownerId !== session.uid) {
+    const fs = await this.shareSessionFileSystem(session, refresh);
+    const target = await fs.resolve(shareUri);
+    const ownerId = await fs.shareWriteOwner(shareUri, true);
+    if (
+      ownerId !== session.uid || !target || target.id !== session.fileId ||
+      target.type !== FileType.File || target.owner_id !== ownerId || target.file_children === null
+    ) {
       throw new AppError(CodeNoPermissionErr, 'This share is no longer writable');
+    }
+    return { parentId: target.file_children, name: target.name };
+  }
+
+  /** Once storage has finished, retire a rejected object only on definite
+   * loss of access. Failed lookups and rate limits must remain retryable. */
+  private async storedShareLocation(session: UploadSession, driver: StorageDriver) {
+    try {
+      return await this.assertShareSessionWritable(session, true);
+    } catch (error) {
+      if (error instanceof AppError && [
+        CodeNoPermissionErr, CodeShareLinkNotFound, CodeIncorrectPassword, CodePurchaseRequired,
+      ].includes(error.code)) {
+        await this.discardUploadedSession(session, driver);
+      }
+      throw error;
     }
   }
 
@@ -767,9 +800,15 @@ export class UploadService {
     if (!storageOwner) throw Err.noPermission();
     const maxStorage = this.ctx.maxStorageFor(storageOwner);
 
-    const result = await this.ctx.entities.commitUpload(session, maxStorage);
+    // A share can change during the final chunk or the storage round trip.
+    // Bind the last path check to the same row lock that publishes the file.
+    const location = session.viaShare ? await this.storedShareLocation(session, driver) : undefined;
+    const result = await this.ctx.entities.commitUpload(session, maxStorage, undefined, location);
     if (result === 'duplicate') return;
-    if (result === 'stale') throw new AppError(CodeUploadSessionExpired, 'Upload session is stale');
+    if (result === 'stale') {
+      if (session.viaShare) await this.discardUploadedSession(session, driver);
+      throw new AppError(CodeUploadSessionExpired, 'Upload session is stale');
+    }
     if (result === 'quota') {
       await this.discardUploadedSession(session, driver);
       this.ctx.throwCapacity();

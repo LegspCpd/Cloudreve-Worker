@@ -14,7 +14,7 @@ await build({
   platform: 'node', format: 'esm', bundle: true, packages: 'external', outfile,
   alias: { 'cloudflare:sockets': './src/esa/socket-stub.ts' },
 });
-const { EntityRepo, FileRepo, UserRepo, UploadService, FileSystemService, OneDriveDriver } = await import(pathToFileURL(outfile));
+const { EntityRepo, FileRepo, UserRepo, ShareRepo, UploadService, FileSystemService, OneDriveDriver } = await import(pathToFileURL(outfile));
 const db = new PGlite();
 const sql = (strings, ...values) => {
   const text = strings.reduce((s, part, i) => s + (i ? '$' + i : '') + part, '');
@@ -202,6 +202,38 @@ try {
   assert.equal(canceled, 0, 'a completed object must be deleted instead of aborting an upload token');
   console.log('OneDrive quota cleanup, simple PUT, completed sessions and retry passed');
   console.log('Upload replay, cancellation, rollback, retention, quota and version restoration passed');
+
+  // Create as a signed-in visitor, then complete through a fresh callback
+  // context with no login. Resolve the ACL, user, path and charge through SQL.
+  await db.exec(`
+    UPDATE groups SET permissions = decode('84', 'hex') WHERE id = 1;
+    INSERT INTO users (id,email,nick,group_users) VALUES (2,'visitor@example.invalid','v',1);
+    INSERT INTO files (id,name,type,owner_id,file_children) VALUES (13,'shared',1,1,12);
+    INSERT INTO shares (id,user_shares,file_shares,props)
+      VALUES (1,1,13,'{"writable":true,"acl":{"users":[2]}}');
+  `);
+  const kv = new Map();
+  const shared = {
+    ...ctx, shares: new ShareRepo(sql), user: await ctx.users.byIdWithGroup(2),
+    env: { KV: { get: async k => kv.get(k), put: async (k,v) => kv.set(k,v), delete: async k => kv.delete(k) } },
+    codec: { decodeShareID: () => 1, encodePolicyID: () => 'test' },
+    withUser(user) { return { ...this, user }; },
+    requireUser() { return this.user; },
+    viewerPermissions: async () => ({ enabled: () => true }),
+    maxStorageFor: () => 100,
+    driverFor: () => ({ ...driver, token: async () => ({ chunk_size: 0 }), meta: async () => ({ size: 7 }) }),
+  };
+  const visitorUpload = new UploadService(shared, new FileSystemService(shared));
+  const ticket = await visitorUpload.createSession({ uri: 'cloudreve://link@share/test%23file', size: 7 });
+  const callback = { ...shared, user: undefined };
+  await new UploadService(callback, new FileSystemService(callback))
+    .completeByCallback(ticket.session_id, ticket.callback_secret);
+  const saved = await ctx.files.childByName(13, 'test#file');
+  assert.ok(saved.primary_entity);
+  assert.deepEqual(await sql`SELECT quota_owner, quota_amount::int FROM file_entities WHERE file_id = ${saved.id}`,
+    [{ quota_owner: 1, quota_amount: 7 }]);
+  assert.deepEqual(await sql`SELECT storage::int FROM users ORDER BY id`, [{ storage: 23 }, { storage: 0 }]);
+  console.log('A signed-out share callback publishes the visitor upload and debits only the owner');
 } finally {
   await db.close();
 }
@@ -226,22 +258,25 @@ if (process.env.INCLUDE_PG === '1') {
       const entity = await repo.create({ type: 0, size: 7, source: id, policyId: 1, createdBy: 1, uploadSessionId: id });
       return { id, uid: 1, fileId, entityId: entity.id, size: 7 };
     }
+    async function waitForWriters(tx, count) {
+      for (let i = 0; i < 200; i++) {
+        await tx`SELECT pg_stat_clear_snapshot()`;
+        const [row] = await tx`
+          SELECT count(*)::int AS n FROM pg_stat_activity
+          WHERE datname = current_database() AND wait_event_type = 'Lock' AND state = 'active'
+        `;
+        if (row.n === count) return;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      throw Error('upload writers did not overlap');
+    }
     async function race(sessions, limit) {
       let results;
       await pg.begin(async tx => {
         await tx`SELECT id FROM users WHERE id = 1 FOR UPDATE`;
         results = Promise.all(sessions.map(s => repo.commitUpload(s, limit)));
         // Hold the quota row until all clients are in their first statement.
-        for (let i = 0; i < 200; i++) {
-          await tx`SELECT pg_stat_clear_snapshot()`;
-          const [row] = await tx`
-            SELECT count(*)::int AS n FROM pg_stat_activity
-            WHERE datname = current_database() AND wait_event_type = 'Lock' AND state = 'active'
-          `;
-          if (row.n === sessions.length) return;
-          await new Promise(resolve => setTimeout(resolve, 10));
-        }
-        throw Error('upload writers did not overlap');
+        await waitForWriters(tx, sessions.length);
       });
       return results;
     }
@@ -253,5 +288,25 @@ if (process.env.INCLUDE_PG === '1') {
     assert.equal(Number((await pg`SELECT storage FROM users`)[0].storage), 14);
     assert.equal((await pg`SELECT * FROM file_entities`).length, 2);
     console.log('PostgreSQL: one debit across six finalizers and one winner for the remaining quota');
+
+    await pg`INSERT INTO files(id,name,type,owner_id,file_children)
+      VALUES (4,'shared',1,1,NULL),(5,'other',1,1,NULL),(6,'draft',0,1,4)`;
+    const moved = await pending(6);
+    const location = { parentId: 4, name: 'draft' };
+    let publishing;
+    await pg.begin(async tx => {
+      await tx`UPDATE files SET file_children = 5 WHERE id = 6`;
+      publishing = repo.commitUpload(moved, 100, undefined, location);
+      await waitForWriters(tx, 1);
+    });
+    assert.equal(await publishing, 'stale', 'a move won the file lock before the share callback');
+    await pg`UPDATE files SET file_children = 4, name = 'renamed' WHERE id = 6`;
+    assert.equal(await repo.commitUpload(moved, 100, undefined, location), 'stale');
+    assert.equal(Number((await pg`SELECT storage FROM users`)[0].storage), 14);
+    assert.equal((await pg`SELECT * FROM file_entities WHERE file_id = 6`).length, 0);
+    await pg`UPDATE files SET name = 'draft' WHERE id = 6`;
+    assert.equal(await repo.commitUpload(moved, 100, undefined, location), 'ok');
+    assert.equal(Number((await pg`SELECT storage FROM users`)[0].storage), 21);
+    console.log('PostgreSQL: share publication rechecks the name and parent after waiting for a move');
   });
 }
