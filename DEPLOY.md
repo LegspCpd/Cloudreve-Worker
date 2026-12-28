@@ -169,10 +169,20 @@ node agent/cloudreve-node-agent.mjs --root /data/cloudreve --port 8666 --secret 
 
 **节点密钥要当管理员口令对待。** 拿到它就能在允许范围内替用户收发文件，所以：
 
-- **必配 `capabilities.allowed_users`**（节点编辑页的能力 JSON 里）。**不配就是拒绝**：节点密钥将无法代表任何用户（以前是「不配 = 全站有效」，密钥一泄漏就是任意用户可写）。写成用户 id 数组后只能操作列表里的用户，越界会拒绝并写 `slave_scope_denied` 审计；要保留旧的全局范围必须在数组里显式写 `"*"`。
+- **分派任务前配置 `settings.allowed_users`**。在节点的 `settings` 对象中加入 `"allowed_users": [7, 8]`，把示例值换成获准使用节点的用户数字 ID。`capabilities` 保留原有的 Base64 能力位。分派任务和处理回调都会核对用户范围，未配置时默认拒绝。只有明确允许节点代表全站用户时才使用 `["*"]`。旧版 JSON 格式的 `capabilities.allowed_users` 仍可用于回调，显式设置的新字段优先。
 - 轮换：从机换 `--secret` → 后台节点页把密钥改成新的 → 点测试。旧密钥立刻失效，不需要重启 Worker。
 - 别把 `--secret` 写进 systemd 单元文件明文（用 `EnvironmentFile` + `chmod 600`），也别让它出现在 shell history 里。
 - 审计页搜 `slave_upload_*` / `slave_scope_denied`，异常时段有记录就说明密钥可能外泄了。
+
+**旧节点升级前的迁移步骤**
+
+如果 `capabilities` 里存的是 `{"allowed_users":[7,8]}` 这类 JSON，旧任务的回调仍可按其中的名单鉴权，但调度器无法从 JSON 读取能力位，会跳过该节点。只复制用户列表或只通过 ping 测试都不足以恢复分派。
+
+1. 暂停提交新任务，等在途任务完成。用有写权限的管理员账号通过 `GET /api/v4/admin/node/:id` 读取并安全备份原节点配置。不要记录或分享返回的密钥。
+2. 把原有名单放进 `settings.allowed_users`，保留其他设置。若这个字段已存在，以它为准，包括表示拒绝所有用户的空数组。不要自动扩大范围。
+3. 将 `capabilities` 改为节点实际支持且获准执行的 Base64 能力位。创建压缩包、解压、离线下载、转码分别占第 1、2、3、4 位（从 0 起算）。例如仅启用离线下载是 `CA==`，离线下载加转码是 `GA==`。不要把旧 JSON 直接转成 Base64。
+4. 通过 `PUT /api/v4/admin/node/:id` 一次写回完整的 `node` 对象，包括原 ID、名称、地址、密钥、状态、权重、类型和上面两项修改。此接口会替换设置，不能只发两个字段。
+5. 重新读取并核对配置。恢复分派前，用名单内用户提交一个小任务，确认由目标节点接收且回调成功。若仍跳过，核对节点状态、用户组的 `allowed_nodes` 和目标存储策略。迁移失败时暂停分派并还原备份，旧 JSON 本身仍只支持回调鉴权。
 
 #### 3. 建策略、绑组
 
@@ -206,7 +216,8 @@ node agent/cloudreve-node-agent.mjs --root /data/cloudreve --port 8666 --secret 
 
 - 分派信息写在任务的私有状态里，cron 每分钟拉一次从节点的任务状态写回任务表；前端本来就在轮询任务列表，所以感知延迟最多一分钟。
 - 产物是**节点回头调主站**的 `/api/v4/slave/statelessUpload/*` 落库的（文件行、实体、容量记账都在主站做），所以网盘里能正常看到、也能正常下载。
-- 「打包」「解压」两个能力位同样认（任务类型名对齐官方命名空间 `slave_create_archive` / `slave_extract_archive`）。自带的 agent 已实现这两个任务：节点侧 zip 打包 / 解压（store + deflate + 传统 ZipCrypto 密码），并解除主站边缘的 200MB 请求内闸门。注意：**官方 Cloudreve 从机暂不兼容**这两个任务 —— 官方从机要求上游完整的 `SlaveTaskProps`（节点按属主身份回源遍历文件树），这里下发的是简化 state（签名直链清单），官方从机会报 type 不认识；离线下载与转码同理只支持自带 agent。
+- **先升级配套的 `agent/cloudreve-node-agent.mjs`，再启用打包和解压。** 旧版 agent 无法处理空目录、直传凭据和用户组的解压大小限制。升级后可用含空目录、空文件和普通文件的小 ZIP 核对打包、解压以及目标存储桶中的内容。
+- 自带 agent 支持 UTF-8 文件名的常规 ZIP（store、deflate 和传统 ZipCrypto 密码）。其他格式、指定其他编码或启用站点加密的文件走主站处理。打包仍在分派前检查预估大小，解压同时受节点上限和用户组配置的展开大小限制。官方 Cloudreve 从机使用不同的任务参数，暂不兼容这里的打包、解压、离线下载和转码任务。
 - 一台节点都没有时，一切照旧走请求内执行，行为与之前完全一致。
 
 ### 邮件
@@ -417,7 +428,7 @@ Workers Builds 会在仓库有新提交时自动重新部署。你是 fork 的�
 | 报 `Invalid siteURL` | 站点地址每段都要带 `https://` |
 | Windows 挂载 WebDAV 说「位置不可用」 | `wrangler.toml` 的 `run_worker_first` 里**必须有 `/dav/*`**，不然静态层对 PROPFIND / PUT 直接回 405 |
 | 定时任务没跑 | Cloudflare → Worker → 触发器，看 Cron 在不在，或者手动触发一次。EdgeOne 这类 HTTP 调度走 `/api/v4/site/cron/tick`，**没配 `CRON_SECRET` 时该端点直接 403**，调度 URL 上要带 `?token=<secret>` |
-| 从节点上传突然全 403，提示 `allowed_users` | 不是节点坏了：安全修复后「未配置 = 拒绝」。给节点的 `capabilities` 补 `allowed_users: [用户id...]`，或显式写 `["*"]` 恢复旧的全局范围 |
+| 从节点上传提示 `allowed_users`，或 ping 成功却接不到任务 | 按「旧节点升级前的迁移步骤」核对 `settings.allowed_users` 和 `capabilities`。旧 JSON 能通过回调鉴权，但无法用于分派 |
 | 想清空重来 | 删掉 Neon 项目重建再改 `DATABASE_URL`，或者跑 `npm run kv:purge` 清缓存 |
 | 构建从一两分钟变八九分钟 | 前端没走预构建包、退回源码现构建了。先确认构建命令是 `npm install` 不是 `npm run build`，再看构建日志有没有「✅ 前端就绪（Release 预构建包）」这行 |
 

@@ -278,26 +278,30 @@ export class WorkflowService {
 
       // 打包下派（审计 v5 #3）：有 CreateArchive 能力位的节点时交给节点跑，
       // 解掉 200MB 请求内闸门；没有节点则回落到下面的请求内同步执行。
-      const download = new DownloadService(this.ctx, this.fs);
-      const sources: Array<{ name: string; url: string; size: number }> = [];
-      for (const item of items) {
-        if (item.isDir) continue;
-        sources.push({
-          name: item.name,
-          url: await download.mintContentUrl(item.file),
-          size: Number(item.file.size),
+      const output = URI.parse(args.dst);
+      if (output.fsType === FileSystemType.My && items.every(item => !item.file.encrypted)) {
+        const dispatched = await dispatchArchiveTask(this.ctx.env, {
+          taskId: task.id,
+          userId: user.id,
+          policy: await this.ctx.preferredPolicy(),
+          allowedNodeIds: this.ctx.groupSettingIdList('allowed_nodes'),
+          kind: 'create',
+          sources: async () => {
+            const download = new DownloadService(this.ctx, this.fs);
+            const sources = [];
+            for (const item of items) {
+              const size = item.isDir ? 0 : Number(item.file.size);
+              const url = size ? await download.mintContentUrl(item.file) : '';
+              sources.push({ name: item.name, url, size });
+            }
+            return sources;
+          },
+          dst: output.withoutCredentials(),
         });
-      }
-      const dispatched = await dispatchArchiveTask(this.ctx.env, {
-        taskId: task.id,
-        userId: user.id,
-        kind: 'create',
-        sources,
-        dst: args.dst,
-      });
-      if (dispatched) {
-        await markDispatched(this.ctx, task.id, dispatched);
-        return (await this.ctx.tasks.byId(task.id))!;
+        if (dispatched) {
+          await markDispatched(this.ctx, task.id, dispatched);
+          return (await this.ctx.tasks.byId(task.id))!;
+        }
       }
 
       const entries: ZipEntry[] = items.map((item) => ({
@@ -429,43 +433,33 @@ export class WorkflowService {
       dispatchHost.includes(':');
     const canDispatch =
       isIpLiteral || this.ctx.env.REMOTE_DOWNLOAD_ALLOW_SLAVE_DOMAIN === '1';
+    let dispatch: Awaited<ReturnType<typeof dispatchRemoteDownload>> = null;
     try {
-      const dispatch = canDispatch
+      dispatch = canDispatch && URI.tryParse(args.dst)?.fsType === FileSystemType.My
         ? await dispatchRemoteDownload(this.ctx.env, {
             taskId: task.id,
             userId: user.id,
+            policy: await this.ctx.preferredPolicy(),
             url: safeUrl,
             dst: args.dst,
             allowedNodeIds,
             ...(preferredNodeId ? { preferredNodeId } : {}),
           })
         : null;
-      if (dispatch) {
-        try {
-          await markDispatched(this.ctx, task.id, dispatch);
-          return (await this.ctx.tasks.byId(task.id))!;
-        } catch (e) {
-          // 节点已经在跑了，但主站没记下分派信息 → cron 永远不会同步它，
-          // 任务会永远停在 queued。这种情况必须显式置错，让用户能看到原因，
-          // 而不是看着一个永远不结束的任务。
-          const message = e instanceof Error ? e.message : String(e);
-          await this.ctx.tasks.updateStatus(task.id, 'error', {
-            summary: {
-              props: { src: args.url, dst: args.dst },
-              error: `Dispatched to node ${dispatch.nodeId} but failed to record it: ${message}`,
-            },
-          });
-          throw e;
-        }
-      }
     } catch (e) {
-      if (e instanceof AppError) throw e;
+      if (e instanceof AppError) {
+        await this.ctx.tasks.updateStatus(task.id, 'error', { error: e.message });
+        throw e;
+      }
       console.error(
         `remote download dispatch failed, falling back to in-request execution: ${
           e instanceof Error ? e.message : e
         }`,
       );
     }
+
+    // Once accepted, a recording failure must never start a second download.
+    if (dispatch) return this.recordDispatch(task.id, dispatch);
 
     try {
       // 先 HEAD 拿长度；拿不到就按流式未知长度处理（上传会话必须要一个确定长度，
@@ -548,7 +542,7 @@ export class WorkflowService {
    */
   async createTranscode(args: { uri: string; preset?: string; nodeId?: number }): Promise<TaskRow> {
     const user = this.ctx.requireUser();
-    const preset = args.preset && args.preset in WorkflowService.TRANSCODE_PRESETS
+    const preset = args.preset && Object.hasOwn(WorkflowService.TRANSCODE_PRESETS, args.preset)
       ? args.preset
       : '720p';
 
@@ -577,9 +571,10 @@ export class WorkflowService {
     // 产物落点：与源文件同目录，`<名>_<档位>.mp4`。目录名从源 uri 推，
     // 不让调用方自由指定（省掉一整套 dst 越权校验面）。
     const parentUri = uri.parent();
-    const dst = `${parentUri.toString().replace(/\/+$/, '')}/${validateName(
-      `${file.name.slice(0, file.name.length - ext.length - 1)}_${preset}.mp4`,
-    )}`;
+    const name = `${file.name.slice(0, file.name.length - ext.length - 1)}_${preset}.mp4`;
+    const nameError = validateName(name);
+    if (nameError) throw Err.param(nameError);
+    const dst = parentUri.withQuery(new URLSearchParams()).child(name).toString();
 
     const task = await this.ctx.tasks.create({
       type: 'transcode',
@@ -593,6 +588,7 @@ export class WorkflowService {
         taskId: task.id,
         userId: user.id,
         srcUrl,
+        policy: await this.ctx.preferredPolicy(),
         dst,
         preset,
         fileName: file.name,
@@ -609,15 +605,27 @@ export class WorkflowService {
     }
     if (!dispatch) {
       await this.ctx.tasks.updateStatus(task.id, 'error', {
-        error: 'No slave node with the transcode capability is available. Install FFmpeg on a node and enable the "transcode" capability flag.',
+        error: 'No eligible transcode node. Check the capability, allowed_users and destination storage policy.',
       });
       throw new AppError(
         CodeFeatureNotEnabled,
-        'Video transcoding requires a slave node with FFmpeg and the transcode capability',
+        'Video transcoding requires a slave node with FFmpeg, user permission and access to the destination storage policy',
       );
     }
-    await markDispatched(this.ctx, task.id, dispatch);
-    return (await this.ctx.tasks.byId(task.id))!;
+    return this.recordDispatch(task.id, dispatch);
+  }
+
+  private async recordDispatch(taskId: number, dispatch: { nodeId: number; nodeTaskId: number }): Promise<TaskRow> {
+    try {
+      await markDispatched(this.ctx, taskId, dispatch);
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      await this.ctx.tasks.updateStatus(taskId, 'error', {
+        error: `Dispatched to node ${dispatch.nodeId} but failed to record it: ${message}`,
+      });
+      throw e;
+    }
+    return (await this.ctx.tasks.byId(taskId))!;
   }
 
   // -------------------------------------------------------------------------
@@ -671,21 +679,26 @@ export class WorkflowService {
 
       // 解压下派（审计 v5 #3）：有 ExtractArchive 能力位的节点时交给节点跑，
       // 解掉边缘请求内的压缩包大小闸门；没有节点则回落到请求内同步执行。
-      // ZIP/7z 的 zip 部分与 ZipCrypto 密码 agent 侧都支持；加密实体
-      // （站点侧加密）不能给节点直链 —— 那种回落到请求内执行。
-      if (!entity.enc_meta) {
+      // The agent reads UTF-8 ZIP entries only. Other formats and encodings
+      // use the same in-request readers as installations without a node.
+      const dstUri = URI.parse(args.dst);
+      if (fmt === 'zip' && !entity.enc_meta && dstUri.fsType === FileSystemType.My &&
+          (!args.encoding || /^utf-?8$/i.test(args.encoding))) {
         const dispatched = await dispatchArchiveTask(this.ctx.env, {
           taskId: task.id,
           userId: user.id,
+          policy: await this.ctx.preferredPolicy(),
+          allowedNodeIds: this.ctx.groupSettingIdList('allowed_nodes'),
           kind: 'extract',
-          sources: [
+          maxExpandedBytes: user.group?.settings?.decompress_size,
+          sources: async () => [
             {
               name: file.name,
               url: await new DownloadService(this.ctx, this.fs).mintContentUrl(file),
               size: Number(entity.size),
             },
           ],
-          dst: args.dst.endsWith('/') ? args.dst : `${args.dst}/`,
+          dst: dstUri.withoutCredentials().replace(/\/?$/, '/'),
           ...(args.password ? { password: args.password } : {}),
         });
         if (dispatched) {
@@ -749,7 +762,6 @@ export class WorkflowService {
         },
       };
 
-      const dstUri = URI.parse(args.dst);
       const madeDirs = new Set<string>();
       const ensureDir = async (segs: string[]): Promise<void> => {
         for (let i = 1; i <= segs.length; i += 1) {
@@ -1377,7 +1389,7 @@ export class WorkflowService {
       }
     } catch (e) {
       // 失败要把占位实体清掉，否则用户目录里会留下一个 0 字节的幽灵文件
-      await upload.deleteSession(session.session_id, uri).catch(() => undefined);
+      await upload.deleteSession(session.session_id).catch(() => undefined);
       throw e;
     }
   }

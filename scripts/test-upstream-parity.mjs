@@ -94,7 +94,7 @@ try {
   check('FTS 复制后补索引', () => {
     assert.match(
       src('src/services/fs.ts'),
-      /updatePrimaryEntity\(created\.id[\s\S]{0,300}new SearchService\(this\.ctx\)\.copy\(/,
+      /const created = await this\.ctx\.files\.copyEntry\([\s\S]{0,500}new SearchService\(this\.ctx\)\.copy\([\s\S]{0,120}dstFileId: created\.id/,
     );
   });
 

@@ -12,6 +12,7 @@
  * 最后一片到齐时**自动**完成上传（原版没有独立的 complete 端点）。
  */
 import { AppContext } from './context';
+import { nodeAllowsAccount } from './nodePool';
 import { logAudit } from './audit';
 import { FileSystemService } from './fs';
 import { generateSavePath, safeDecodePath } from './savepath';
@@ -53,11 +54,12 @@ import {
 } from '../lib/encCrypto';
 import { AEAD_CHUNK_SIZE, aeadCipherLength, encryptAeadStream } from '../lib/encAead';
 import { extOf } from './savepath';
-import { isRelayEnabled, type UploadedPart, type UploadSession } from '../storage/types';
+import { canWriteTaskOutput, isRelayEnabled, type StorageDriver, type UploadedPart, type UploadSession } from '../storage/types';
 import { publish } from './events';
 import { ensureAuditTables } from '../db/auditTables';
 import { kvFor } from '../lib/kvRouter';
 import { bumpAuthEpoch } from '../lib/edgeCacheAuth';
+import { evictUserCache } from './userCache';
 
 const SESSION_PREFIX = 'upload_session:';
 /** 原版 uploadSentinelCheckMargin = 5 分钟 */
@@ -68,13 +70,8 @@ function nodeOpts(params: CreateUploadSessionParams): { nodeId?: number } {
   return params.nodeId ? { nodeId: params.nodeId } : {};
 }
 
-/** 预占守卫的除零错误（容量不足时由 SQL 主动触发，用来回滚整个事务）。 */
-function isQuotaGuardError(e: unknown): boolean {
-  const msg = e instanceof Error ? e.message : String(e);
-  return /division by zero/i.test(msg);
-}
-
-export interface CreateUploadSessionParams {  uri: string;
+export interface CreateUploadSessionParams {
+  uri: string;
   size: number;
   lastModified?: number;
   mimeType?: string;
@@ -127,9 +124,10 @@ export class UploadService {
 
   async createSession(params: CreateUploadSessionParams): Promise<UploadSessionResponse> {
     if (!params.uri) throw Err.param('uri is required');
-    if (params.size < 0) throw Err.param('Invalid file size');
+    if (!Number.isSafeInteger(params.size) || params.size < 0) throw Err.param('Invalid file size');
 
     const uri = URI.parse(params.uri);
+    if (params.nodeId && uri.fsType !== FileSystemType.My) throw Err.noPermission();
     if (uri.fsType === FileSystemType.Share) return this.createShareSession(uri, params);
     if (uri.fsType !== FileSystemType.My) {
       throw new AppError(CodePolicyNotAllowed, 'Upload is only supported in personal file system');
@@ -225,6 +223,10 @@ export class UploadService {
     } = {},
   ): Promise<UploadSessionResponse> {
 
+    // The preferred policy may have changed while a node was processing.
+    if (opts.nodeId && !canWriteTaskOutput(policy, opts.nodeId)) {
+      throw new AppError(CodePolicyNotAllowed, 'This node cannot write to the selected storage policy');
+    }
     this.assertPolicyConstraints(policy, name, params.size);
     this.ctx.assertCapacity(params.size);
 
@@ -238,6 +240,7 @@ export class UploadService {
       parent = await this.fs.ensureFolderChain(user.id, parentUri.elements);
     }
     if (parent.type !== FileType.Folder) throw new AppError(40016, 'Parent is not a folder');
+    if (parent.is_symbolic || parent.owner_id !== user.id) throw Err.noPermission();
 
     const existing = await this.ctx.files.childByName(parent.id, name);
 
@@ -285,20 +288,15 @@ export class UploadService {
     const willEncrypt = wantAead || wantCtr;
     const useAead = wantAead;
 
+    const driver = this.ctx.driverFor(policy);
     // 目标文件行：已存在则复用（新增版本），否则先建占位
     let fileRow: FileRow;
     let newFileCreated: boolean;
     if (existing) {
       fileRow = existing;
       newFileCreated = false;
-      // 新版本改用（或去掉）加密时，同步文件的加密标志
-      if (Boolean(existing.encrypted) !== willEncrypt) {
-        await this.ctx.files.setEncrypted(existing.id, Boolean(willEncrypt));
-      }
     } else {
-      // 并发安全：同一文件被两个上传会话同时拖入同一目录时，第一个 INSERT
-      // 成功、第二个撞 (file_children, name) 唯一约束；这里落到已存在的行上，
-      // 当作「新增版本」处理（与串行场景的 existing 分支语义一致）。
+      // An insert conflict must follow the same create/version rules as an existing row.
       const res = await this.ctx.files.createFileIfAbsent({
         name,
         ownerId: user.id,
@@ -309,8 +307,8 @@ export class UploadService {
       });
       fileRow = res.row;
       newFileCreated = res.created;
-      if (!newFileCreated && Boolean(fileRow.encrypted) !== willEncrypt) {
-        await this.ctx.files.setEncrypted(fileRow.id, Boolean(willEncrypt));
+      if (!newFileCreated && (params.entityType !== 'version' || fileRow.type !== FileType.File)) {
+        throw Err.objectExist();
       }
     }
 
@@ -327,12 +325,11 @@ export class UploadService {
     const encMetaJson = encryptMeta && encMasterKey
       ? JSON.stringify(await wrapEncryptMetadata(encryptMeta, encMasterKey))
       : null;
-
     // ⚠️ 上传也要让目录列表缓存失效。createSession 在**这一步**就把文件行写进
     // 库了（不是等到最后一片上传完），所以不失效的话，页面上看不到刚建的文件，
     // 要等 8s TTL —— 正是 fs.ts 里那条注释要避免的情形。
     // 这里拿得到 parent.id 与 user.id，与 fs.create 的失效口径一致。
-    this.fs.invalidateDirList(user.id, parent.id);
+    await this.fs.invalidateDirList(user.id, parent.id);
 
     // 实体：占位，等上传完成后写入真实大小并清掉 upload_session_id
     const entity = await this.ctx.entities.create({
@@ -345,6 +342,12 @@ export class UploadService {
       createdBy: user.id,
       uploadSessionId: sessionId,
       encMeta: encMetaJson,
+    }).catch(async (error) => {
+      if (newFileCreated) {
+        await this.ctx.files.deleteEmptyUpload(fileRow.id, user.id).catch(() => {});
+        await this.fs.invalidateDirList(user.id, parent.id);
+      }
+      throw error;
     });
 
     const expireAt = Date.now() + this.ctx.settings.uploadSessionTTL * 1000;
@@ -371,7 +374,6 @@ export class UploadService {
       ...(opts.nodeId ? { nodeId: opts.nodeId } : {}),
     };
 
-    const driver = this.ctx.driverFor(policy);
     const credential = await driver.token(session, {
       savePath,
       fileName: name,
@@ -379,6 +381,11 @@ export class UploadService {
       mimeType: params.mimeType ?? '',
       overwrite: !newFileCreated,
       metadata: params.metadata,
+    }).catch(async (error) => {
+      // Token creation may fail because an object already exists at this key.
+      // Only cancel a remote upload when the driver actually opened one.
+      await this.discardSession(session, !!session.uploadId).catch(() => {});
+      throw error;
     });
 
     // driver 可能在 token 阶段决定分片大小与 uploadId，回写到会话
@@ -402,7 +409,12 @@ export class UploadService {
         Math.ceil(session.chunkSize / AEAD_CHUNK_SIZE) * AEAD_CHUNK_SIZE;
     }
 
-    await this.saveSession(session);
+    try {
+      await this.saveSession(session);
+    } catch (error) {
+      await this.discardSession(session).catch(() => {});
+      throw error;
+    }
 
     const response: UploadSessionResponse = {
       session_id: sessionId,
@@ -599,7 +611,7 @@ export class UploadService {
       throw new AppError(CodePolicyNotAllowed, 'Policy type mismatch');
     }
 
-    await this.finishUpload(session);
+    await this.finishUpload(session, true);
     await this.deleteSessionRecord(sessionId);
   }
 
@@ -674,7 +686,22 @@ export class UploadService {
   // 收尾
   // -------------------------------------------------------------------------
 
-  private async finishUpload(session: UploadSession): Promise<void> {
+  /** Direct storage callbacks bypass the slave route. A lookup failure must
+   * leave the upload retryable. Only a definite denial may retire it. */
+  private async checkNodeUpload(
+    session: UploadSession, driver: StorageDriver, alreadyStored: boolean,
+  ): Promise<UserWithGroup> {
+    const [owner, node] = await Promise.all([
+      this.ctx.users.byIdWithGroup(session.uid),
+      this.ctx.nodes.byId(session.nodeId!),
+    ]);
+    if (owner && nodeAllowsAccount(node, this.ctx.withUser(owner))) return owner;
+    if (alreadyStored) await this.discardUploadedSession(session, driver);
+    else await this.discardSession(session);
+    throw Err.noPermission();
+  }
+
+  private async finishUpload(session: UploadSession, external = false): Promise<void> {
     // 快速重试拦截：已完成过的会话直接跳过（省掉一次远端 completeUpload）。
     // 注意 KV 写是弱一致、且这里是 check-then-set，单独靠它挡不住真并发 ——
     // 防重复容量记账由下面「记账前的 DB 原子抢占」兜底。
@@ -688,8 +715,7 @@ export class UploadService {
 
     const driver = this.ctx.driverFor(session.policy);
 
-    // 覆盖前的文件快照：既用于事件类型判定（create vs modify），
-    // 也用于容量预占失败时把「转正」回滚回去。
+    // The pre-commit snapshot distinguishes create from modify events.
     const prev = session.fileId ? await this.ctx.files.byId(session.fileId) : null;
     const hadContent = prev?.primary_entity != null;
 
@@ -697,16 +723,14 @@ export class UploadService {
     const storedParts = await this.loadSessionParts(session.id);
     if (storedParts.length > 0) session.parts = storedParts;
 
+    // A direct or stateless callback reports bytes already written by the
+    // client. A revoked node must never trigger server-side completion.
+    if (session.nodeId) await this.checkNodeUpload(session, driver, external);
     await driver.completeUpload(session);
 
-    // 哨兵式校验：远端对象必须存在，且大小与声明一致（原版 CodeMetaMismatch）。
-    // 原实现两个洞（S12）：① `meta === null`（对象根本不存在）直接跳过 ——
-    // 实体照样转正、旧版本还可能被 capVersionEntities 物理删掉；② 1 MiB 容差
-    // 是 OneDrive/SharePoint 的适配，却对所有驱动生效，S3/R2 的尺寸精确可控。
-    // 现在：对象不存在 → 拒；非 OneDrive 必须精确相等；网络/驱动错误仍不阻断。
+    // Direct and node uploads never pass through the Worker. Verify their
+    // stored size exactly before publishing, including empty and framed files.
     const isOneDrive = session.policy?.type === PolicyType.OneDrive;
-    // AEAD 密文对象按帧多 20 字节/64KiB；实体 size 仍是明文大小（下载端据此
-    // 算 Range / Content-Length），但存储对象的大小必须按密文公式核对。
     const expectedStoredSize = session.aeadUpload
       ? aeadCipherLength(session.size)
       : session.size;
@@ -715,102 +739,45 @@ export class UploadService {
       if (meta === null) {
         throw new AppError(CodeMetaMismatch, 'Uploaded object is missing at the storage backend');
       }
-      if (session.size > 0 && meta.size !== expectedStoredSize) {
+      if (meta.size !== expectedStoredSize) {
+        const mismatch = new AppError(
+          CodeMetaMismatch,
+          `File size mismatch: expected ${expectedStoredSize}, got ${meta.size}`,
+        );
+        if (external || !session.size || !Number.isSafeInteger(meta.size) || meta.size < 0) throw mismatch;
+        // Keep the existing OneDrive tolerance only for relayed uploads.
         if (!isOneDrive || Math.abs(meta.size - expectedStoredSize) > 1024 * 1024) {
-          throw new AppError(
-            CodeMetaMismatch,
-            `File size mismatch: expected ${expectedStoredSize}, got ${meta.size}`,
-          );
+          throw mismatch;
         }
       }
     } catch (e) {
-      if (e instanceof AppError) throw e;
-      // 校验本身失败（网络问题等）不阻断上传
+      if (external || e instanceof AppError) {
+        throw e;
+      }
     }
 
     // 配额上限按**文件归属人**算。普通上传时就是当前用户（零额外查询）；
     // 分享上传时属主 != 上传者，甚至可能没有登录态（直传回调），必须回查属主。
-    const storageOwner =
-      session.uid === this.ctx.user?.id
+    // The account or node may change while storage completes the upload.
+    const storageOwner = session.nodeId
+      ? await this.checkNodeUpload(session, driver, true)
+      : session.uid === this.ctx.user?.id
         ? this.ctx.user
-        : await this.ctx.users.byIdWithGroup(session.uid).catch(() => null);
-    const maxStorage = storageOwner ? this.ctx.maxStorageFor(storageOwner) : null;
+        : await this.ctx.users.byIdWithGroup(session.uid);
+    if (!storageOwner) throw Err.noPermission();
+    const maxStorage = this.ctx.maxStorageFor(storageOwner);
 
-    // ── 收尾的数据库部分必须是**一个事务** ─────────────────────────────────
-    //
-    // 旧实现的顺序是「先改主版本指针/文件大小 → 再认领会话 → 再记账」，认领
-    // 失败就直接 return：两次并发收尾里失败的那一次已经把指针改了却没记账，
-    // 于是主版本可能指向一个未计费实体。反过来，若在记账成功后崩溃，指针也
-    // 停在旧值上。
-    //
-    // 现在：认领会话（含补全实体大小）→ 一个事务里做「容量预占 + 关联 + 指针」。
-    // 事务内任何一步失败都整体回滚，容量与指针不会出现半成品状态。
-    //
-    // 预占用一条 CTE + 除零守卫：抢不到配额时让语句直接报错，从而把整个事务
-    // 连同后面两步一起回滚（`RETURNING` 返回 0 行是不会回滚的）。
-    const claimed = await this.ctx.entities.claimUploadSession(
-      session.entityId,
-      session.id,
-      session.size,
-    );
-    if (!claimed) return; // 已被并发/重试的另一次收尾记账（其上的转正操作都是幂等的）
-
-    const sql = this.ctx.sql;
-    try {
-      await sql.transaction([
-        sql`
-          WITH reserved AS (
-            UPDATE users SET storage = storage + ${session.size}, updated_at = now()
-             WHERE id = ${session.uid}
-               AND (${maxStorage}::bigint IS NULL OR storage <= ${maxStorage}::bigint - ${session.size})
-            RETURNING id
-          )
-          SELECT 1 / (CASE WHEN (SELECT count(*) FROM reserved) = 1 THEN 1 ELSE 0 END) AS ok
-        `,
-        sql`
-          INSERT INTO file_entities (file_id, entity_id, quota_owner, quota_amount)
-          VALUES (${session.fileId}, ${session.entityId}, ${session.uid}, ${session.size})
-          ON CONFLICT DO NOTHING
-        `,
-        sql`
-          UPDATE files SET primary_entity = ${session.entityId}, size = ${session.size},
-              updated_at = now()
-           WHERE id = ${session.fileId}
-        `,
-      ] as never);
-    } catch (e) {
-      // 配额不足是不可重试的终态：本次写进存储的对象、以及这个还没挂到任何
-      // 文件上的占位实体，都不会再有入口能用到。事务已经回滚，留着它们等于
-      // 在桶里堆一份没人引用、也查不到来源的垃圾，所以直接清掉。
-      const quota = isQuotaGuardError(e);
-      if (quota) {
-        await this.ctx.driverFor(session.policy).delete([session.savePath]).catch(() => undefined);
-        await this.ctx.entities.hardDelete([session.entityId]).catch(() => undefined);
-      } else {
-        // 数据库抖动之类的失败保留会话可重试：把认领还回去，让同一个会话
-        // 还能再走一次收尾（用户清理空间后重传也是这条路径）。
-        await this.ctx.entities
-          .releaseUploadSession(session.entityId, session.id)
-          .catch(() => undefined);
-        // 同时登记「可回收」：用户一直不重试的话，这个实体没挂到任何文件上，
-        // 6 小时后由 collectStaleEntities 连远端对象一起清掉。重试成功时
-        // claimUploadSession 会撤掉这个标记。
-        await this.ctx.entities.markRecyclable(session.entityId).catch(() => undefined);
-      }
-      if (quota) this.ctx.throwCapacity();
-      throw e;
+    const result = await this.ctx.entities.commitUpload(session, maxStorage);
+    if (result === 'duplicate') return;
+    if (result === 'stale') throw new AppError(CodeUploadSessionExpired, 'Upload session is stale');
+    if (result === 'quota') {
+      await this.discardUploadedSession(session, driver);
+      this.ctx.throwCapacity();
     }
-
-    // 清理同一文件下其它未完成会话遗留的占位实体
-    const entities = await this.ctx.entities.listByFile(session.fileId);
-    for (const e of entities) {
-      if (e.id !== session.entityId && e.upload_session_id !== null) {
-        await this.ctx.entities.unlinkFile(session.fileId, e.id);
-      }
-    }
-
+    await evictUserCache(session.uid).catch(() => {});
     // 按版本保留策略裁剪历史版本（原版 `dbfs/upload.go:305-351` 的 CapEntities）
     const target = await this.ctx.files.byId(session.fileId);
+    if (target) await this.fs.invalidateDirList(session.uid, target.file_children);
     await this.capVersionEntities(session.fileId, session.uid, target?.name ?? null);
 
     logAudit(this.ctx, 'entity_uploaded', session.uid, {
@@ -885,25 +852,19 @@ export class UploadService {
       }
     }
 
+    // Completion order can differ from creation order. Retain the actual primary
+    // even when its id is lower than the other versions.
+    const file = await this.ctx.files.byId(fileId);
+    if (!file?.primary_entity) return;
     const versions = (await this.ctx.entities.listByFile(fileId))
-      .filter((e) => e.type === EntityType.Version)
+      .filter((e) => e.type === EntityType.Version && e.id !== file.primary_entity && !e.upload_session_id)
       .sort((a, b) => b.id - a.id);
-
-    if (versions.length <= max) return;
-    const toCap = versions.slice(max);
-    if (toCap.length === 0) return;
-
-    // 幂等重试时可能已 unlink 过/不存在（quota 为 null），退款按关联上记录的
-    // 付款人（S4），不按 entity.created_by（共享实体可能记在别人名下）。
-    const refund = new Map<number, number>();
-    for (const e of toCap) {
-      const quota = await this.ctx.entities.unlinkFile(fileId, e.id);
-      if (quota?.ownerId && quota.amount > 0) {
-        refund.set(quota.ownerId, (refund.get(quota.ownerId) ?? 0) + quota.amount);
-      }
+    const detached: number[] = [];
+    for (const e of versions.slice(Math.max(0, max - 1))) {
+      if (await this.ctx.entities.detachVersion(fileId, e.id)) detached.push(e.id);
     }
-
-    const garbage = await this.ctx.entities.release(toCap.map((e) => e.id));
+    if (!detached.length) return;
+    const garbage = await this.ctx.entities.release(detached);
     for (const entity of garbage) {
       try {
         const policy = await this.ctx.policies.byId(entity.storage_policy_entities);
@@ -911,9 +872,6 @@ export class UploadService {
       } catch {
         // 物理删除失败不回滚数据库（与原版一致，留待人工清理）
       }
-    }
-    for (const [uid, amount] of refund) {
-      await this.ctx.users.addStorage(uid, -amount);
     }
     await this.ctx.entities.hardDelete(garbage.map((e) => e.id));
   }
@@ -948,16 +906,14 @@ export class UploadService {
     // 直接比 `file.owner_id !== user.id`，WebDAV 挂载别人开的可写分享后保存
     // 恒定 40025（文件在属主名下、写的人是访客），网页端能改、DAV 不能改。
     const shareOwner = await this.fs.shareWriteOwner(uri, true);
-    const actorId = shareOwner ?? user.id;
-    if (file.owner_id !== actorId && !this.ctx.isAdmin) {
+    if (file.owner_id !== (shareOwner ?? user.id) && !this.ctx.isAdmin) {
       throw new AppError(CodeOwnerOnly, 'Only owner or administrator can perform this action');
     }
-    const quotaOwner =
-      shareOwner !== null && shareOwner !== user.id
-        ? ((await this.ctx.users.byIdWithGroup(shareOwner)) ?? null)
-        : null;
-    const maxStorage = quotaOwner ? this.ctx.maxStorageFor(quotaOwner) : this.ctx.maxStorage;
-
+    const actorId = file.owner_id;
+    const quotaOwner = actorId === user.id ? user : await this.ctx.users.byIdWithGroup(actorId);
+    if (!quotaOwner) throw Err.noPermission();
+    const maxStorage = this.ctx.maxStorageFor(quotaOwner);
+    if (!Number.isSafeInteger(length) || length < 0) throw Err.param('Invalid file size');
     // 乐观锁（原版 UpdateContent 的 previous 参数）：编辑器保存时带上打开时的
     // 实体 hashid，与当前 primary_entity 不一致说明文件已被别人/别的窗口改过
     // → StaleVersion(40076)，前端据此弹「文件已被修改」冲突对话框。
@@ -991,7 +947,7 @@ export class UploadService {
 
     // 原版 `Update` 走 `ModeOverwrite`：建**新**实体，旧实体留作历史版本。
     // 容量按新文件全量记账，历史版本的去留交给 `maxEditSize` 之后的 CapEntities。
-    this.ctx.assertCapacity(length);
+    if (actorId === user.id) this.ctx.assertCapacity(length);
 
     const savePath = generateSavePath(policy, {
       uid: actorId,
@@ -1037,8 +993,10 @@ export class UploadService {
       }
     }
 
+    const sessionId = uuidv4();
     const entity = await this.ctx.entities.create({
       type: EntityType.Version,
+      uploadSessionId: sessionId,
       source: savePath,
       size: length,
       policyId: policy.id,
@@ -1050,32 +1008,35 @@ export class UploadService {
     // 绕过配额记账（容量按 length 预占，实际写入却是整条流）。长度断言包在
     // 加密之前（plaintext 已被 exactLengthStream 包住），否则 AEAD 的帧开销
     // 会让「收到多少字节」永远对不上声明值。
-    await driver.put(
-      { savePath, fileName: file.name, size: storedSize, mimeType, overwrite: false },
-      putBody,
-      storedSize,
-    );
-
-    await this.ctx.entities.linkFile(file.id, entity.id);
-    await this.ctx.files.updatePrimaryEntity(file.id, entity.id);
-    await this.ctx.files.updateSize(file.id, length);
-    if (Boolean(file.encrypted) !== Boolean(encMetaJson)) {
-      await this.ctx.files.setEncrypted(file.id, Boolean(encMetaJson));
+    try {
+      await driver.put(
+        { savePath, fileName: file.name, size: storedSize, mimeType, overwrite: false },
+        putBody,
+        storedSize,
+      );
+    } catch (error) {
+      // A failed PUT can mean that the key already existed. Never delete it.
+      await this.ctx.entities.discardPending(entity.id, sessionId).catch(() => {});
+      throw error;
     }
 
-    // 容量记账同样走原子预占（并发保存不会一起突破配额）。
-    // 失败要回滚上面三步：没记上容量就不能把新内容当成主版本。
-    const reserved = await this.ctx.users.reserveStorage(actorId, length, maxStorage);
-    if (!reserved) {
-      await this.ctx.entities.unlinkFile(file.id, entity.id);
-      await this.ctx.files.updatePrimaryEntity(file.id, file.primary_entity);
-      await this.ctx.files.updateSize(file.id, Number(file.size));
+    let result;
+    try {
+      result = await this.ctx.entities.commitUpload({
+        fileId: file.id, entityId: entity.id, uid: actorId, id: sessionId, size: length,
+      }, maxStorage, options.previous ? file.primary_entity : undefined);
+      if (result === 'stale') throw new AppError(CodeStaleVersion, 'File has been modified by others');
+    } catch (error) {
+      // An ambiguous DB error must not remove an object that actually committed.
+      await this.ctx.entities.markRecyclable(entity.id, sessionId).catch(() => {});
+      throw error;
+    }
+    if (result === 'quota') {
+      await this.removeRejectedObject(entity.id, sessionId, driver);
       this.ctx.throwCapacity();
     }
-    // 这条版本的容量记在 actorId 名下（S4）：删版本/删文件按关联退款，
-    // 不再按 entity.created_by 退给上传另一份共享实体的人。
-    await this.ctx.entities.setLinkQuota(file.id, entity.id, actorId, length);
-
+    await evictUserCache(actorId).catch(() => {});
+    await this.fs.invalidateDirList(actorId, file.file_children);
     // 新旧实体同在一张 file_entities 里，按版本保留策略裁剪（与上传提交同一条路径）
     await this.capVersionEntities(file.id, file.owner_id, file.name);
 
@@ -1095,54 +1056,52 @@ export class UploadService {
    * 「上传没成功、要把半成品清掉」的场景。上传成功后**必须**改用
    * `deleteSessionRecord`，否则会把刚上传好的文件删掉。
    */
-  async deleteSession(sessionId: string, uriHint?: string): Promise<void> {
+  async deleteSession(sessionId: string): Promise<void> {
     const session = await this.loadSession(sessionId);
-    if (session) {
-      // 会话属主校验：与 uploadChunk 同款（原版 UseUploadSession 中间件
-      // 对会话 UID 与请求者做一致性检查，防登录用户互删上传会话）。
-      // 分享上传例外：属主是分享主、请求者是访客，取消会话只允许发起访客本人
-      // （S15：会话 ID 泄漏不该让另一个账号删掉别人的上传会话）。
-      if (session.viaShare) {
-        if (!this.ctx.user || session.visitorId !== this.ctx.user.id) throw Err.noPermission();
-      } else if (session.uid !== this.ctx.requireUser().id) {
-        throw Err.noPermission();
-      }
-      await this.discardSession(session);
-      return;
+    // An expired session is not proof of ownership of a client-provided path.
+    if (!session) throw new AppError(CodeUploadSessionExpired, 'Upload session expired');
+    if (session.viaShare) {
+      if (!this.ctx.user || session.visitorId !== this.ctx.user.id) throw Err.noPermission();
+    } else if (session.uid !== this.ctx.requireUser().id) {
+      throw Err.noPermission();
     }
-
-    // 会话已过期：如果带了 uri，尝试按 uri 找到残留的占位文件清理掉
-    if (uriHint) {
-      try {
-        const uri = URI.parse(uriHint);
-        const file = await this.ctx.files.resolvePath(this.ctx.requireUser().id, uri.elements);
-        if (file && file.type === FileType.File && !file.primary_entity) {
-          await this.ctx.files.deleteMany([file.id]);
-        }
-      } catch {
-        // 尽力而为
-      }
-    }
-    throw new AppError(CodeUploadSessionExpired, 'Upload session expired');
+    await this.discardSession(session);
   }
-
   /**
    * 丢弃一个上传会话：撤销远端会话、回收占位实体（必要时连文件行）。
    * 公开给从节点回调（`/api/v4/slave/statelessUpload/failed`）用。
    */
-  async discardSession(session: UploadSession): Promise<void> {
-    const driver = this.ctx.driverFor(session.policy);
-    try {
-      await driver.cancelToken(session);
-    } catch {
-      // 忽略远端清理失败
+  async discardSession(session: UploadSession, cancelRemote = true): Promise<void> {
+    // KV can return a stale record after a successful callback. Let the DB
+    // arbitrate cancellation before touching the object or its file.
+    if (!await this.ctx.entities.discardPending(session.entityId, session.id)) return;
+    if (cancelRemote) await this.ctx.driverFor(session.policy).cancelToken(session).catch(() => {});
+    await this.clearDiscardedSession(session);
+  }
+
+  /** Aborting a token cannot remove a completed OneDrive upload or simple PUT.
+   * Retire the pending entity first. If storage is unavailable, its source
+   * stays on the zero-reference row for the scheduled collector to retry. */
+  private async removeRejectedObject(entityId: number, sessionId: string, driver: StorageDriver): Promise<boolean> {
+    const retired = await this.ctx.entities.markRecyclable(entityId, sessionId);
+    if (!retired) return false;
+    const failed = await driver.delete([retired.source]).catch(() => [retired.source]);
+    if (!failed.length) await this.ctx.entities.hardDelete([entityId]);
+    return true;
+  }
+
+  private async discardUploadedSession(session: UploadSession, driver: StorageDriver): Promise<void> {
+    if (await this.removeRejectedObject(session.entityId, session.id, driver)) {
+      await this.clearDiscardedSession(session);
     }
-    // 占位实体与占位文件一并回收
-    await this.ctx.entities.unlinkFile(session.fileId, session.entityId);
-    await this.ctx.entities.hardDelete([session.entityId]);
+  }
+
+  private async clearDiscardedSession(session: UploadSession): Promise<void> {
+    const parentId = (await this.ctx.files.byId(session.fileId))?.file_children;
     if (session.newFileCreated) {
-      await this.ctx.files.deleteMany([session.fileId]);
+      await this.ctx.files.deleteEmptyUpload(session.fileId, session.uid);
     }
+    if (parentId != null) await this.fs.invalidateDirList(session.uid, parentId);
     await this.deleteSessionRecord(session.id);
   }
 
@@ -1190,7 +1149,8 @@ export class UploadService {
   async loadSession(sessionId: string): Promise<UploadSession | null> {
     // `get(key, 'json')` 对非法 JSON 会抛，脏值应该按「会话不存在」处理
     const raw = await kvFor(this.ctx.env, 'upload').get(`${SESSION_PREFIX}${sessionId}`);
-    return safeJsonParse<UploadSession>(raw);
+    const session = safeJsonParse<UploadSession>(raw);
+    return session && session.expireAt > Date.now() ? session : null;
   }
 
   /**
@@ -1202,7 +1162,8 @@ export class UploadService {
    * `driver.meta` 比对大小）。
    */
   async completeStatelessSession(session: UploadSession): Promise<void> {
-    await this.finishUpload(session);
+    await this.finishUpload(session, true);
+    await this.deleteSessionRecord(session.id);
   }
 
   private async deleteSessionRecord(sessionId: string): Promise<void> {

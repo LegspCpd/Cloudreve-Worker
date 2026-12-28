@@ -52,6 +52,7 @@ interface Options {
   accountValid?: boolean;
   /** 组的 WebDAV 权限是否开启（测 403） */
   davPermission?: boolean;
+  userStatus?: string;
 }
 
 export class AppContext {
@@ -73,6 +74,7 @@ export class AppContext {
       id: 1,
       email: 'dav@example.com',
       nick: 'DAV User',
+      status: this.opts.userStatus ?? 'active',
       group_users: 1,
       settings: {},
       group: {

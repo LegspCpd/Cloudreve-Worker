@@ -12,8 +12,8 @@
  *
  * ## 需要真实 PostgreSQL 的测试默认跳过
  *
- * `test-archive-write-once` 会 `psql` 连 127.0.0.1:5432。CI runner 上没有这个
- * 实例，本机也常常没起。想强制跑：`INCLUDE_PG=1 node scripts/test-all.mjs`。
+ * `test-archive-write-once` 会连本地 PostgreSQL（默认端口 5432）。CI runner 上没有这个
+ * 实例，本机也常常没起。想强制跑：`INCLUDE_PG=1 REQUIRE_PG=1 node scripts/test-all.mjs`。
  *
  * 用法：
  *   node scripts/test-all.mjs            # 串行跑全部

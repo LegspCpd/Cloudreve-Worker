@@ -192,6 +192,10 @@ try {
     );
   }
   {
+    for (const userStatus of ['inactive', 'manual_banned', 'sys_banned']) {
+      const denied = await req(makeApp({ userStatus }), 'PROPFIND', '/dav/');
+      eq(`WebDAV refuses ${userStatus} account owners`, denied.status, 401);
+    }
     const noPerm = makeApp({ davPermission: false });
     const r = await noPerm.request('https://dav.test/dav', {
       method: 'PROPFIND',
@@ -377,6 +381,28 @@ try {
     });
     eq('Overwrite 非法值 → 400', r.status, 400);
   }
+  {
+    const url = 'https://dav.test/dav/renamed.txt';
+    const same = await req(app, 'MOVE', '/dav/renamed.txt', { headers: { Destination: url } });
+    eq('MOVE to itself leaves the source alone', same.status, 403);
+    const sameCopy = await req(app, 'COPY', '/dav/renamed.txt', { headers: { Destination: url } });
+    eq('COPY to itself leaves the source alone', sameCopy.status, 403);
+    const write = await req(app, 'PUT', '/dav/replacement.txt',
+      { body: 'replacement', headers: { 'Content-Length': '11' } });
+    check('prepare a different source', write.status === 201 || write.status === 204);
+    const keep = await req(app, 'MOVE', '/dav/replacement.txt',
+      { headers: { Destination: url, Overwrite: 'F' } });
+    eq('Overwrite F does not disturb either file', keep.status, 412);
+    eq('target still contains the old bytes', Buffer.from(contentOf('/renamed.txt') ?? []).toString(), 'hello');
+    const move = await req(app, 'MOVE', '/dav/replacement.txt', { headers: { Destination: url } });
+    eq('same-directory MOVE with overwrite', move.status, 204);
+    eq('MOVE publishes the new bytes', Buffer.from(contentOf('/renamed.txt') ?? []).toString(), 'replacement');
+    check('MOVE retired only the old source path', contentOf('/replacement.txt') === null);
+    const copy = await req(app, 'COPY', '/dav/readme.txt', { headers: { Destination: url } });
+    eq('COPY with overwrite', copy.status, 204);
+    eq('COPY publishes the new bytes', Buffer.from(contentOf('/renamed.txt') ?? []).toString(), 'hello');
+    eq('COPY preserves the source', Buffer.from(contentOf('/readme.txt') ?? []).toString(), 'hello');
+  }
 
   // -------------------------------------------------------------------------
   console.log('\n[7] LOCK / UNLOCK / 423');
@@ -456,6 +482,34 @@ try {
     });
     scoped.route('/dav', davRoutes);
     seedFolder('/scoped');
+    seedFolder('/scoped/sub dir');
+    seedFile('/scoped/sub dir/100%20.txt', 'literal');
+    seedFile('/scoped/report.txt', 'report');
+    const list = await req(scoped, 'PROPFIND', '/dav/', { headers: { Depth: 'infinity' } });
+    const hrefs = [...list.text.matchAll(/<D:href>(.*?)<\/D:href>/g)].map(match => match[1]);
+    check('mounted collection advertises its own root', hrefs.includes('/dav/') && !hrefs.some(h => h.includes('scoped')));
+    check('mounted file links use client paths', hrefs.includes('/dav/report.txt'));
+    const link = '/dav/sub%20dir/100%2520.txt';
+    check('nested links escape literal percent once', hrefs.includes(link));
+    eq('mounted clients can follow the nested href', (await req(scoped, 'GET', link)).text, 'literal');
+    check('HTML uses the same mount', (await req(scoped, 'GET', '/dav/sub%20dir/')).text.includes('href="' + link + '"'));
+    check('PROPPATCH uses the same mount', (await req(scoped, 'PROPPATCH', link)).text.includes('<D:href>' + link + '</D:href>'));
+    eq('COPY rejects a non-DAV destination', (await req(scoped, 'COPY', '/dav/report.txt',
+      { headers: { Destination: '/davother' } })).status, 502);
+    eq('COPY rejects malformed destinations', (await req(scoped, 'COPY', '/dav/report.txt',
+      { headers: { Destination: '/dav/new%00file' } })).status, 400);
+    eq('COPY preserves literal percents', (await req(scoped, 'COPY', '/dav/report.txt',
+      { headers: { Destination: '/dav/new%2520file' } })).status, 201);
+    check('COPY uses the literal destination name', allPaths().includes('/scoped/new%20file'));
+    const lock = await req(scoped, 'LOCK', link, { headers: { Depth: '0' }, body: LOCK_BODY });
+    check('LOCK uses the same mount', lock.text.includes('<D:lockroot><D:href>' + link + '</D:href>'));
+    const prop = await req(scoped, 'PROPFIND', link, { headers: { Depth: '0' } });
+    check('lock discovery uses the same mount', prop.text.includes('<D:lockroot><D:href>' + link + '</D:href>'));
+    eq('cannot MOVE onto the mount root', (await req(scoped, 'MOVE', '/dav/report.txt',
+      { headers: { Destination: '/dav/' } })).status, 403);
+    eq('cannot PUT over the mount root', (await req(scoped, 'PUT', '/dav/')).status, 405);
+    eq('cannot DELETE the mount root', (await req(scoped, 'DELETE', '/dav/')).status, 403);
+    check('mounted files are still present', allPaths().includes('/scoped/report.txt'));
     seedFile('/secret.txt', 'top secret');
     const r = await scoped.request('https://dav.test/dav/..%2Fsecret.txt', {
       method: 'PROPFIND',

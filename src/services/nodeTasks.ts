@@ -23,7 +23,7 @@
  */
 import type { Env } from '../env';
 import type { AppContext } from './context';
-import type { TaskRow } from '../db/types';
+import type { StoragePolicyRow, TaskRow } from '../db/types';
 import { loadSettings } from '../settings/provider';
 import { BACKEND_VERSION } from '../lib/version';
 import { pickNode, NodeCapability } from './nodePool';
@@ -74,13 +74,14 @@ export async function dispatchRemoteDownload(
     taskId: number;
     userId: number;
     url: string;
+    policy: StoragePolicyRow;
     dst: string;
     /** Pro：组级 allowed_nodes 过滤 + 用户自选节点（受 allow_select_node 控制）。 */
     allowedNodeIds?: number[];
     preferredNodeId?: number;
   },
 ): Promise<DispatchResult | null> {
-  const node = await pickNode(env, NodeCapability.RemoteDownload, args.preferredNodeId ?? 0, args.allowedNodeIds);
+  const node = await pickNode(env, NodeCapability.RemoteDownload, args.userId, args.policy, args.preferredNodeId ?? 0, args.allowedNodeIds);
   if (!node) return null;
 
   const meta = await siteMeta(env);
@@ -115,6 +116,7 @@ export async function dispatchTranscode(
     taskId: number;
     userId: number;
     srcUrl: string;
+    policy: StoragePolicyRow;
     dst: string;
     preset: string;
     fileName: string;
@@ -123,7 +125,7 @@ export async function dispatchTranscode(
     preferredNodeId?: number;
   },
 ): Promise<DispatchResult | null> {
-  const node = await pickNode(env, NodeCapability.Transcode, args.preferredNodeId ?? 0, args.allowedNodeIds);
+  const node = await pickNode(env, NodeCapability.Transcode, args.userId, args.policy, args.preferredNodeId ?? 0, args.allowedNodeIds);
   if (!node) return null;
 
   const meta = await siteMeta(env);
@@ -162,8 +164,11 @@ export async function dispatchArchiveTask(
     taskId: number;
     userId: number;
     kind: 'create' | 'extract';
-    /** 打包：全部条目（按 zip 内路径命名）；解压：只有一个压缩包本体 */
-    sources: Array<{ name: string; url: string; size: number }>;
+    policy: StoragePolicyRow;
+    allowedNodeIds?: number[];
+    /** Only mint download URLs after an eligible node is selected. */
+    sources: () => Promise<Array<{ name: string; url: string; size: number }>>;
+    maxExpandedBytes?: number;
     /** 产物落点 URI（打包）/ 解压目标目录 URI（须带尾斜杠） */
     dst: string;
     password?: string;
@@ -172,6 +177,10 @@ export async function dispatchArchiveTask(
   const node = await pickNode(
     env,
     args.kind === 'create' ? NodeCapability.CreateArchive : NodeCapability.ExtractArchive,
+    args.userId,
+    args.policy,
+    0,
+    args.allowedNodeIds,
   );
   if (!node) return null;
 
@@ -180,7 +189,9 @@ export async function dispatchArchiveTask(
     node_id: node.id,
     user_id: args.userId,
     kind: args.kind,
-    sources: args.sources,
+    sources: await args.sources(),
+    ...(args.maxExpandedBytes && args.maxExpandedBytes > 0
+      ? { max_expanded_bytes: args.maxExpandedBytes } : {}),
     dst: args.dst,
     ...(args.password ? { password: args.password } : {}),
     master_site_url: meta.siteUrl,

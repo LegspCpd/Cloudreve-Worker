@@ -97,9 +97,9 @@ function encryptZipCrypto(data, password, checkByte) {
     return (Math.imul(temp, temp ^ 1) >>> 8) & 0xff;
   };
   for (const ch of Buffer.from(password, 'utf8')) upd(ch);
-  // 12 字节头：11 随机 + 校验字节
+  // 固定测试向量，避免每次运行都改变错误密码用例的输入。仅用于本地夹具。
   const header = new Uint8Array(12);
-  for (let i = 0; i < 11; i++) header[i] = Math.floor(Math.random() * 256);
+  for (let i = 0; i < 11; i++) header[i] = i;
   header[11] = checkByte;
   const out = new Uint8Array(12 + data.length);
   for (let i = 0; i < 12; i++) {

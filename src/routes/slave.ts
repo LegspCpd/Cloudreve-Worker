@@ -12,7 +12,7 @@
  *
  *   1. **会话绑定**：`complete` / `failed` 只接受本节点发起的会话
  *      （会话里记了 nodeId），不能替别的节点收尾；user_id 仍要求与会话属主一致。
- *   2. **用户范围**：节点必须在 capabilities 里配 `allowed_users`（JSON 数组），
+ *   2. **用户范围**：节点必须在 settings 里配 `allowed_users`（JSON 数组），
  *      `prepare` / `create` 只能操作集合内的用户，越界直接拒绝。**默认拒绝**：
  *      未配置时密钥无法代表任何用户（历史行为是放行全站 + 一次性 warn，
  *      密钥泄漏即等于全站沦陷）。需要旧的全局范围时显式配 `["*"]`。
@@ -45,21 +45,21 @@ import type { AppBindings } from '../middleware/app';
 import { fail, ok } from '../lib/response';
 import { AppError, CodeNoPermissionErr, CodeUploadSessionExpired, Err } from '../lib/errors';
 import { logAudit, logAuditByEnv } from '../services/audit';
-import { PolicyRepo } from '../db/repo';
+import { NodeRepo, PolicyRepo } from '../db/repo';
 import { getSql } from '../db';
 import { PolicyType } from '../lib/boolset';
 import { getStorageDriver } from '../storage';
 import { OneDriveDriver } from '../storage/onedrive';
 import { verifyNodeSignature } from '../lib/nodeRpc';
 import { readBodyLimited } from '../lib/bodyLimit';
-import { loadNodeById } from '../db/nodes';
 import { loadSettings } from '../settings/provider';
 import { HashIDCodec } from '../lib/hashid';
 import { JWTService } from '../lib/jwt';
 import { AppContext } from '../services/context';
 import { FileSystemService } from '../services/fs';
 import { UploadService } from '../services/upload';
-import { URI } from '../services/uri';
+import { FileSystemType, URI } from '../services/uri';
+import { nodeAllowsAccount, nodeAllowsUser } from '../services/nodePool';
 
 export const slaveRoutes = new Hono<AppBindings>();
 
@@ -77,7 +77,8 @@ slaveRoutes.use('*', async (c, next) => {
   const nodeId = Number(c.req.header('X-Cr-Node-Id') ?? 0);
   if (!nodeId) return fail(c, Err.param('Unknown node ID'));
 
-  const node = await loadNodeById(c.env, nodeId);
+  // A cached storage endpoint may still hold a revoked key or user scope.
+  const node = await new NodeRepo(getSql(c.env)).byId(nodeId);
   if (!node || node.type !== 'slave') return fail(c, Err.param('Unknown node ID'));
   if (node.status !== 'active') return fail(c, Err.param(`Node "${node.name}" is suspended`));
 
@@ -112,38 +113,14 @@ function bodyOf<T = Record<string, unknown>>(c: Context<AppBindings>): T {
 /**
  * 节点可操作的用户范围，默认拒绝。
  *
- * 未配 `capabilities.allowed_users` 时一律 403：这条规则以前是「未配 = 全站
- * 放行 + 一次性 warn」，密钥一旦泄漏就等于替任意用户建上传会话、落文件。
- * 要保留旧的全局范围必须在数组里显式写 `"*"`。
+ * Default-deny. Recheck at callback time in case the scope changed after dispatch.
  */
 function assertUserInNodeScope(c: Context<AppBindings>, userId: number): void {
   const node = c.get('slaveNode');
-  const raw = (node?.capabilities ?? '') as string;
-  let allowed: unknown = null;
-  try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    allowed = parsed?.allowed_users ?? null;
-  } catch {
-    // capabilities 不是 JSON（上游某些版本是别的格式）：同样视为未配置
-    allowed = null;
-  }
-  // Default-deny: a node key without capabilities.allowed_users used to be able
-  // to operate on ANY user, so a leaked key compromised every account the
-  // protocol can reach. Operators must opt in explicitly - list user ids, or
-  // put "*" in the array to accept the old global scope knowingly.
-  const list = Array.isArray(allowed) ? allowed : [];
-  if (list.map(String).includes('*')) return;
-  const ids = list.map((v) => Number(v)).filter((v) => Number.isInteger(v) && v > 0);
-  if (ids.length === 0) {
+  if (!node || !nodeAllowsUser(node, userId)) {
     throw new AppError(
       CodeNoPermissionErr,
-      'Node capabilities contain no usable allowed_users - set it to a user id list (or ["*"] to knowingly accept the global scope) before this key can act on behalf of users',
-    );
-  }
-  if (!ids.includes(userId)) {
-    throw new AppError(
-      CodeNoPermissionErr,
-      `Node is not allowed to operate on user ${userId} (node.allowed_users)`,
+      `Node is not allowed to operate on user ${userId} (settings.allowed_users)`,
     );
   }
 }
@@ -165,16 +142,9 @@ async function ctxForNode(c: Context<AppBindings>, userId: number): Promise<AppC
   );
   const user = await base.users.byIdWithGroup(userId);
   if (!user) throw Err.param(`User ${userId} not found`);
-  return new AppContext(
-    c.env,
-    settings,
-    base.codec,
-    base.jwt,
-    user,
-    undefined,
-    base.db,
-    base.kv,
-  );
+  const ctx = base.withUser(user);
+  if (!nodeAllowsAccount(c.get('slaveNode'), ctx)) throw Err.noPermission();
+  return ctx;
 }
 
 /** 从请求体里取用户 id；缺省按参数错误处理。 */
@@ -367,7 +337,9 @@ slaveRoutes.post('/statelessUpload/create', async (c) => {
 
     const ctx = await ctxForNode(c, userId);
     const fs = new FileSystemService(ctx);
-    await fs.create(URI.parse(path), body.type === 1 ? 'folder' : 'file');
+    const uri = URI.parse(path);
+    if (uri.fsType !== FileSystemType.My) throw Err.noPermission();
+    await fs.create(uri, body.type === 1 ? 'folder' : 'file');
     logAudit(ctx, 'slave_file_create', userId, {
       node_id: c.get('slaveNode')?.id ?? 0, path, type: body.type === 1 ? 'folder' : 'file',
     });
