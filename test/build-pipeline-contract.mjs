@@ -212,9 +212,9 @@ await check('B9 build/deploy scripts and workflows stay English-only', () => {
 await check('B10 fetch-frontend rejects unsafe archive entries before extraction', () => {
   const src = read('scripts/fetch-frontend.mjs');
   assert.ok(src.includes('function assertSafeTar'));
-  const calls = src.match(/assertSafeTar\('_frontend\.tar\.gz'/g) || [];
+  const calls = src.match(/assertSafeTar\('-', \{ cwd: .*input: .*Tar \}\)/g) || [];
   assert.equal(calls.length, 2, `expected 2 assertSafeTar calls, got ${calls.length}`);
-  const extractions = src.match(/runOrDie\('tar', \['-xzf', '_frontend\.tar\.gz'\]/g) || [];
+  const extractions = src.match(/runOrDie\('tar', \['-xzf', '-'\]/g) || [];
   assert.equal(extractions.length, 2);
 });
 

@@ -113,7 +113,8 @@ def extract_frontend():
     for fn in sorted(os.listdir(FE_API_DIR)):
         if not fn.endswith(".ts"):
             continue
-        src = open(os.path.join(FE_API_DIR, fn), encoding="utf-8").read()
+        with open(os.path.join(FE_API_DIR, fn), encoding="utf-8") as fh:
+            src = fh.read()
         for m in re.finditer(r"\bsend\(", src):
             i = m.end()
             while i < len(src) and src[i] in " \t\r\n":
@@ -196,7 +197,8 @@ def extract_edge():
     for fn in sorted(os.listdir(EDGE_ROUTE_DIR)):
         if not fn.endswith(".ts"):
             continue
-        src = open(os.path.join(EDGE_ROUTE_DIR, fn), encoding="utf-8").read()
+        with open(os.path.join(EDGE_ROUTE_DIR, fn), encoding="utf-8") as fh:
+            src = fh.read()
 
         regs = []
         for m in re.finditer(
@@ -316,7 +318,8 @@ def main():
         "edgeStubs": sorted([{"method": d["method"], "path": d["path"]}
                              for d in ed if d["stub"]], key=lambda x: (x["path"], x["method"])),
     }
-    json.dump(report, open(OUT_JSON, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    with open(OUT_JSON, "w", encoding="utf-8") as fh:
+        json.dump(report, fh, ensure_ascii=False, indent=2)
 
     s = report["summary"]
     L = []
@@ -345,7 +348,8 @@ def main():
     for d in report["edgeStubs"]:
         L.append("   %-6s %s" % (d["method"], d["path"]))
 
-    open(OUT_TXT, "w", encoding="utf-8").write("\n".join(L))
+    with open(OUT_TXT, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(L))
     print("implemented=%d stubbed=%d missing=%d" % (s["implemented"], s["stubbed"], s["missing"]))
 
 

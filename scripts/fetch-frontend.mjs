@@ -213,11 +213,12 @@ console.log(`  frontend variant: ${VARIANT}`);
 const NPX = process.platform === 'win32' ? 'npx.cmd' : 'npx';
 const npxArgs = (args) => (process.platform === 'win32' ? args : ['--yes', ...args]);
 
-function run(cmd, args, { cwd, env } = {}) {
+function run(cmd, args, { cwd, env, input } = {}) {
   const r = spawnSync(cmd, args, {
     cwd: cwd || ROOT,
     encoding: 'utf8',
     env: { ...process.env, ...env },
+    input,
     shell: process.platform === 'win32',
   });
   return { code: r.status ?? 1, all: `${r.stdout || ''}${r.stderr || ''}`, stdout: r.stdout || '', stderr: r.stderr || '' };
@@ -244,8 +245,8 @@ function cleanup() {
  * paths outside the workspace. Refuse traversal entries, absolute or drive
  * paths, multi-root archives and symlink/hardlink entries.
  */
-function assertSafeTar(tarball, { cwd }) {
-  const listed = run('tar', ['-tzf', tarball], { cwd });
+function assertSafeTar(tarball, { cwd, input } = {}) {
+  const listed = run('tar', ['-tzf', tarball], { cwd, input });
   if (listed.code !== 0) {
     console.error(`\n✘ cannot read archive ${tarball}:\n${listed.all}`);
     process.exit(listed.code || 1);
@@ -271,7 +272,7 @@ function assertSafeTar(tarball, { cwd }) {
     console.error(`\n✘ archive ${tarball} must contain exactly one top-level directory, found: ${[...roots].join(', ')}`);
     process.exit(1);
   }
-  const verbose = run('tar', ['-tvzf', tarball], { cwd });
+  const verbose = run('tar', ['-tvzf', tarball], { cwd, input });
   if (verbose.code === 0) {
     for (const line of verbose.stdout.split('\n')) {
       const trimmed = line.trim();
@@ -851,12 +852,11 @@ try {
       }
     }
     if (res.ok) {
-      writeFileSync(TARBALL_PATH, Buffer.from(await res.arrayBuffer()));
-      // tar 的路径参数一律用**相对名 + cwd**：Windows 自带的 bsdtar 会把
-      // `F:\path` 里的冒号当成「远程主机 user@host:path」语法（报
-      // "Cannot connect to F:"），绝对路径连 `-C` 也会踩。Linux 无此问题。
-      assertSafeTar('_frontend.tar.gz', { cwd: ROOT });
-      runOrDie('tar', ['-xzf', '_frontend.tar.gz'], 'extract frontend bundle', { cwd: ROOT });
+      // Validate the downloaded bytes in memory and pipe the exact same buffer
+      // to tar via stdin. Never write a remote archive to disk before checking it.
+      const bundleTar = Buffer.from(await res.arrayBuffer());
+      assertSafeTar('-', { cwd: ROOT, input: bundleTar });
+      runOrDie('tar', ['-xzf', '-'], 'extract frontend bundle', { cwd: ROOT, input: bundleTar });
       const inner = path.join(SRC_DIR, RELEASE_ASSET.replace('.tar.gz', ''));
       rmSync(TARGET, { recursive: true, force: true });
       cpSync(inner, TARGET, { recursive: true });
@@ -905,10 +905,9 @@ if (!res.ok) {
   process.exit(1);
 }
 mkdirSync(SRC_DIR, { recursive: true });
-// 包放进 SRC_DIR 里再解压，让 tar 的参数是纯文件名（见上面冒号问题的注释）
-writeFileSync(path.join(SRC_DIR, '_frontend.tar.gz'), Buffer.from(await res.arrayBuffer()));
-assertSafeTar('_frontend.tar.gz', { cwd: SRC_DIR });
-runOrDie('tar', ['-xzf', '_frontend.tar.gz'], 'extract frontend source', { cwd: SRC_DIR });
+const sourceTar = Buffer.from(await res.arrayBuffer());
+assertSafeTar('-', { cwd: SRC_DIR, input: sourceTar });
+runOrDie('tar', ['-xzf', '-'], 'extract frontend source', { cwd: SRC_DIR, input: sourceTar });
 const src = path.join(SRC_DIR, `frontend-${COMMIT}`);
 if (!existsSync(src)) {
   console.error(`✘ source directory not found after extract: ${src}`);

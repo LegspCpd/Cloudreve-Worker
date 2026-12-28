@@ -171,14 +171,17 @@ export function verifyPublishDir(dir) {
   let totalBytes = 0;
   for (const rel of files) {
     const abs = path.join(dir, rel);
-    const st = statSync(abs);
-    totalBytes += st.size;
+    // Read once and measure the buffer: stat-then-read is a TOCTOU window (the file
+    // can grow between the two calls), and the size check only exists to skip
+    // minified bundles without holding them in memory.
+    const buf = readFileSync(abs);
+    totalBytes += buf.byteLength;
     if (FORBIDDEN_RE.test(rel)) report(`forbidden file in artifact: ${rel}`);
-    if (st.size > LIMITS.fileBytes && rel !== bundleRel) {
-      report(`file exceeds ${LIMITS.fileBytes / 1048576} MiB limit: ${rel} (${(st.size / 1048576).toFixed(1)} MiB)`);
+    if (buf.byteLength > LIMITS.fileBytes && rel !== bundleRel) {
+      report(`file exceeds ${LIMITS.fileBytes / 1048576} MiB limit: ${rel} (${(buf.byteLength / 1048576).toFixed(1)} MiB)`);
     }
-    if (BINARY_RE.test(rel) || st.size > LIMITS.scanBytes) continue;
-    const text = readFileSync(abs, 'utf8');
+    if (BINARY_RE.test(rel) || buf.byteLength > LIMITS.scanBytes) continue;
+    const text = buf.toString('utf8');
     for (const hit of scanText(text)) {
       if (hit.kind === 'strict') {
         report(`credential pattern "${hit.rule}" in ${rel}: ${redact(hit.value)}`);

@@ -26,6 +26,7 @@ import { cachePublicAnon, cachePublicAnonStore } from './middleware/cachePublic'
 import { cacheAuthed } from './middleware/cacheAuthed';
 import { applySiteIcons } from './lib/siteIcons';
 import { fail, ok } from './lib/response';
+import { safeRedirectUrl } from './lib/redirect';
 import { AppError, CodeNotFound, describeError } from './lib/errors';
 import { ensureSettings, loadSettings, prefetchSettings } from './settings/provider';
 import { provision } from './db/provision';
@@ -375,7 +376,7 @@ const shareShortLinkHandler = async (c: AppRequest) => {
   if (isSocialMediaBot(c.req.header('User-Agent'))) {
     return await renderSharePreview(c, ctx, c.req.param('id') ?? '', undefined, target);
   }
-  return c.redirect(target, 302);
+  return c.redirect(safeRedirectUrl(target), 302);
 };
 // 带尾斜杠的也挂上：Hono 5 严格匹配路径，`/s/xxx/` 会漏到 SPA fallback，
 // 用户从聊天软件复制来的链接常带尾斜杠，落到首页就等于分享打不开。
@@ -390,7 +391,7 @@ const shareShortLinkWithPasswordHandler = async (c: AppRequest) => {
   if (isSocialMediaBot(c.req.header('User-Agent'))) {
     return await renderSharePreview(c, ctx, c.req.param('id') ?? '', c.req.param('password'), target);
   }
-  return c.redirect(target, 302);
+  return c.redirect(safeRedirectUrl(target), 302);
 };
 app.get('/s/:id/:password', shareShortLinkWithPasswordHandler);
 app.get('/s/:id/:password/', shareShortLinkWithPasswordHandler);
@@ -426,7 +427,7 @@ const permLinkHandler = async (c: AppRequest) => {
     // 上游 PR #3524：禁止客户端缓存重定向。否则属主权限被撤销后，访问过
     // 的浏览器仍可凭缓存的 302 跳到旧签名地址，绕过服务端的重新校验。
     c.header('Cache-Control', 'no-store');
-    return c.redirect(target, 302);
+    return c.redirect(safeRedirectUrl(target), 302);
   } catch (e) {
     return fail(c, e, 404);
   }
@@ -452,7 +453,7 @@ const directShortLinkHandler = async (c: AppRequest) => {
       c.req.method === 'HEAD' ? 'HEAD' : 'GET',
     );
     c.header('Cache-Control', 'no-store');
-    return c.redirect(target, 302);
+    return c.redirect(safeRedirectUrl(target), 302);
   } catch (e) {
     return fail(c, e, 404);
   }

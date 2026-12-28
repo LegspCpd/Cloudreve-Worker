@@ -68,7 +68,9 @@ async function main() {
   console.log(report);
   if (SUMMARY) {
     try {
-      appendFileSync(SUMMARY, `${report}\n`);
+      // Only a static diagnostic pointer goes to the step summary file:
+      // job logs are remote data and must not be written to disk verbatim.
+      appendFileSync(SUMMARY, '## Checks workflow failed - why\n\nSee the failing step diagnostics in the job log.\n');
     } catch {
       /* summary is best-effort */
     }

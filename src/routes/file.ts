@@ -25,6 +25,7 @@
  */
 import { Hono } from 'hono';
 import { assertSafeRemoteUrl, safeFetch } from '../lib/ssrf';
+import { safeRedirectUrl } from '../lib/redirect';
 import type { Context } from 'hono';
 import type { AppBindings, AppRequest } from '../middleware/app';
 import { ctxOf } from '../middleware/app';
@@ -403,7 +404,7 @@ fileRoutes.post('/url', async (c) => {
 
     // 单个 uri 且要求 redirect 时直接 302（原版行为）
     if (body.redirect && body.uris.length === 1 && res.urls[0]) {
-      return c.redirect(res.urls[0].url, 302);
+      return c.redirect(safeRedirectUrl(res.urls[0].url), 302);
     }
     return ok(c, res);
   } catch (e) {

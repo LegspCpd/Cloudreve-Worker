@@ -87,7 +87,9 @@ function summary(markdown) {
   console.log(markdown);
   if (SUMMARY) {
     try {
-      appendFileSync(SUMMARY, `${markdown}\n`);
+      // The full digest goes to the log and the issue, not to the summary file:
+      // API-derived text must never be written to disk verbatim.
+      appendFileSync(SUMMARY, '## Build aftermath\n\nSee the failure digest in the job log and the ci-failure issue.\n');
     } catch {
       /* summary is best-effort */
     }
