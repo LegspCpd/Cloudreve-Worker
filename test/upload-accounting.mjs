@@ -41,7 +41,7 @@ try {
   const ctx = {
     user: owner, requireUser: () => owner, settings: { get: () => '{"entity_uploaded":false}' },
     files: new FileRepo(sql), entities: new EntityRepo(sql), users: new UserRepo(sql),
-    driverFor: () => driver, policies: { byId: async () => ({ id: 1 }) },
+    driverFor: () => driver, policies: { byId: async () => ({ id: 1 }), byIds: async ids => ids.map(id => ({ id })) },
     maxStorageFor: () => 100, throwCapacity() { throw Error('quota'); }, env, sql,
   };
   const fs = new FileSystemService(ctx);

@@ -2602,11 +2602,37 @@ export class EntityRepo {
     return rows.filter((r) => toNum(r.reference_count) <= 0).map(normalizeEntity);
   }
 
-  /** 硬删除实体记录。批量版：无论多少实体都只 2 次往返（原逐条是 2N 次）。 */
-  async hardDelete(ids: number[]): Promise<void> {
-    if (ids.length === 0) return;
-    await this.sql`DELETE FROM file_entities WHERE entity_id = ANY(${ids}::int[])`;
-    await this.sql`DELETE FROM entities WHERE id = ANY(${ids}::int[])`;
+  /** Recheck eligibility before sending keys to storage. A later upload or
+   * import may already be using a previously abandoned key. */
+  async recyclableByIds(ids: number[]): Promise<EntityRow[]> {
+    if (!ids.length) return [];
+    const rows = await this.sql`
+      SELECT e.* FROM entities e
+      WHERE e.id = ANY(${ids}::int[]) AND e.reference_count <= 0
+        AND e.upload_session_id IS NULL AND e.deleted_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM file_entities WHERE entity_id = e.id)
+        AND NOT EXISTS (SELECT 1 FROM files WHERE primary_entity = e.id)
+        AND NOT EXISTS (
+          SELECT 1 FROM entities other
+          WHERE other.storage_policy_entities = e.storage_policy_entities
+            AND other.source = e.source AND other.deleted_at IS NULL
+            AND (other.reference_count > 0 OR other.upload_session_id IS NOT NULL)
+        )
+    ` as Record<string, unknown>[];
+    return rows.map(normalizeEntity);
+  }
+
+  /** A cleanup retry must never unlink a live file. */
+  async hardDelete(ids: number[]): Promise<number> {
+    if (ids.length === 0) return 0;
+    const rows = await this.sql`
+      DELETE FROM entities e WHERE e.id = ANY(${ids}::int[]) AND e.reference_count <= 0
+        AND e.upload_session_id IS NULL AND e.deleted_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM file_entities WHERE entity_id = e.id)
+        AND NOT EXISTS (SELECT 1 FROM files WHERE primary_entity = e.id)
+      RETURNING id
+    ` as { id: number }[];
+    return rows.length;
   }
 
   /**

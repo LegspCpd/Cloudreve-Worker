@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { PGlite } from '@electric-sql/pglite';
 import { build } from 'esbuild';
+import { Hono } from 'hono';
 
 const outfile = '.tmpbuild/share-save.mjs';
 await build({ stdin: { resolveDir: process.cwd(), contents: `
@@ -12,9 +13,11 @@ await build({ stdin: { resolveDir: process.cwd(), contents: `
   export { ShareService } from './src/services/share';
   export { URI } from './src/services/uri';
   export { SearchService } from './src/services/search';
+  export { adminContentRoutes } from './src/routes/admin-content';
 ` }, outfile, bundle: true, platform: 'node', format: 'esm', packages: 'external',
+  loader: { '.sql': 'text' },
   alias: { 'cloudflare:sockets': './src/esa/socket-stub.ts' } });
-const { EntityRepo, FileRepo, UserRepo, ShareRepo, FileSystemService, ShareService, URI, SearchService } = await import(pathToFileURL(outfile));
+const { EntityRepo, FileRepo, UserRepo, ShareRepo, FileSystemService, ShareService, URI, SearchService, adminContentRoutes } = await import(pathToFileURL(outfile));
 const db = new PGlite();
 after(() => db.close());
 const sql = async (strings, ...values) => {
@@ -38,7 +41,7 @@ const ctx = {
   files, entities, shares, users: new UserRepo(sql), user: visitor, requireUser: () => visitor,
   maxStorage: 6, metadata: { removeAllForFiles: async () => {} },
   settings: { get: () => '', fts: { enabled: false } }, directLinks: { deleteByFileIds: async () => {} },
-  policies: { byIds: async () => [{ id: 1 }] }, driverFor: () => ({ delete: async () => {} }),
+  policies: { byIds: async () => [{ id: 1 }] }, driverFor: () => ({ delete: async () => [] }),
 };
 const fs = new FileSystemService(ctx);
 const service = new ShareService(ctx, fs);
@@ -190,7 +193,7 @@ function personalFiles(deleted, permitted = true) {
     ...ctx, env: {}, user: owner, requireUser: () => owner,
     resolvePolicy: async () => ({ id: 1 }),
     requireGroupPermission() { if (!permitted) throw Error('advanced delete denied'); },
-    driverFor: () => ({ delete: async keys => { deleted.push(...keys); } }),
+    driverFor: () => ({ delete: async keys => { deleted.push(...keys); return []; } }),
     settings: { ...ctx.settings, get: () => '{"delete_file":false,"copy_from":false,"copy_to":false}' },
   });
 }
@@ -246,6 +249,81 @@ test('ordinary permanent deletion still removes the physical objects', async () 
   const deleted = [];
   await personalFiles(deleted).delete([URI.my('/shared.txt')], { skipSoftDelete: true });
   assert.deepEqual(deleted.sort(), ['current','old','thumb']);
+});
+test('purge retains only failed keys and a retry does not issue another refund', async () => {
+  await db.exec('UPDATE users SET storage=25 WHERE id=1');
+  const calls = [];
+  let offline = false;
+  const storage = { delete: async keys => {
+    calls.push([...keys].sort());
+    if (offline) throw Error('offline');
+    return calls.length === 1 ? ['old'] : [];
+  } };
+  const service = new FileSystemService({ ...ctx, driverFor: () => storage });
+  await service.purgeByIds([30]);
+  assert.deepEqual(await sql`SELECT source, reference_count FROM entities`, [{ source: 'old', reference_count: 0 }]);
+  assert.equal((await ctx.users.byId(1)).storage, 8);
+  await db.exec("UPDATE entities SET updated_at = now() - interval '25 hours'");
+  offline = true;
+  assert.equal(await service.collectStaleEntities(), 0);
+  offline = false;
+  assert.equal(await service.collectStaleEntities(), 1);
+  assert.equal(await service.collectStaleEntities(), 0);
+  assert.deepEqual(calls, [['current', 'old', 'thumb'], ['old'], ['old']]);
+  assert.equal((await ctx.users.byId(1)).storage, 8);
+});
+test('a missing policy or storage outage leaves detached versions available for cleanup', async () => {
+  const service = new FileSystemService({
+    ...ctx, user: owner, requireUser: () => owner, policies: { byIds: async () => [] },
+  });
+  service.mustResolve = () => files.byId(30);
+  await service.deleteVersion(URI.my('/shared.txt'), 1);
+  assert.equal((await entities.byId(1))?.reference_count, 0);
+  assert.equal((await files.byId(30)).primary_entity, 2);
+  await service.purgeByIds([30]);
+  assert.deepEqual(await counts(), [0,0,0]);
+});
+test('administrative cleanup reports confirmed removals and never refunds detached objects twice', async () => {
+  await db.exec(`
+    DELETE FROM file_entities WHERE entity_id IN (1,3);
+    UPDATE entities SET reference_count = 0 WHERE id IN (1,3);
+    UPDATE users SET storage=19 WHERE id=1;
+  `);
+  const app = new Hono();
+  const calls = [];
+  const admin = { ...ctx, driverFor: () => ({
+    delete: async keys => { calls.push(...keys); return ['thumb']; },
+  }) };
+  app.use('*', async (c, next) => { c.set('ctx', admin); await next(); });
+  app.route('/', adminContentRoutes);
+  const res = await app.request('/entity/batch/delete', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: [1,2,3,1] }),
+  });
+  const { data } = await res.json();
+  assert.deepEqual([data.deleted, data.skipped], [1,2]);
+  assert.deepEqual(calls.sort(), ['old','thumb']);
+  assert.equal((await ctx.users.byId(1)).storage, 19);
+  assert.deepEqual(await counts(), [1,0]);
+});
+test('final cleanup cannot detach live, pending or linked entities', async () => {
+  await db.exec(`
+    UPDATE entities SET reference_count = 0 WHERE id = 1;
+    INSERT INTO entities (id,type,source,size,reference_count,storage_policy_entities,created_by,upload_session_id)
+      VALUES (4,0,'pending',1,0,1,1,gen_random_uuid());
+  `);
+  await entities.hardDelete([1,2,3,4]);
+  assert.deepEqual(await counts(), [0,1,1,0]);
+  assert.equal((await entities.listByFile(30)).length, 3);
+});
+test('a retry never deletes a reused storage key under the same policy', async () => {
+  await db.exec(`
+    INSERT INTO entities (id,type,source,size,reference_count,storage_policy_entities,created_by,updated_at)
+      VALUES (4,0,'current',1,0,1,1,now() - interval '25 hours');
+  `);
+  const calls = [];
+  assert.equal(await personalFiles(calls).collectStaleEntities(), 0);
+  assert.deepEqual(calls, []);
+  assert.equal((await entities.byId(2)).reference_count, 1);
 });
 test('unlink cannot silently turn a soft delete into a purge, and works on existing trash', async () => {
   const deleted = [];
