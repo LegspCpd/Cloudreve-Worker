@@ -5,9 +5,10 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const outfile = path.resolve('.tmpbuild/upload-session.mjs');
-await build({ entryPoints: ['src/services/upload.ts'], bundle: true, platform: 'node',
+await build({ stdin: { contents: `export * from './src/services/upload';
+  export { FileSystemService } from './src/services/fs';`, resolveDir: process.cwd() }, bundle: true, platform: 'node',
   format: 'esm', packages: 'external', alias: { 'cloudflare:sockets': './src/esa/socket-stub.ts' }, outfile });
-const { UploadService } = await import(pathToFileURL(outfile));
+const { UploadService, FileSystemService } = await import(pathToFileURL(outfile));
 
 function fixture() {
   const owner = { id: 11, status: 'active' };
@@ -41,7 +42,10 @@ function fixture() {
     entities: { create: async () => ({ id: 22 }), commitUpload: async () => { writes.push('claim'); return 'duplicate'; } },
   };
   const service = new UploadService(ctx, {
-    resolve: async () => ({ id: 10, type: 1, owner_id: 11 }), shareWriteOwner: async () => 11,
+    resolve: async uri => uri.isRoot
+      ? { id: 10, type: 1, owner_id: 11 }
+      : { id: 21, type: 0, owner_id: 11, file_children: 10, name: uri.name },
+    shareWriteOwner: async () => 11,
   });
   return { session, writes, driver, ctx, service };
 }
@@ -78,6 +82,97 @@ test('share uploads charge the owner but bind mutations to the original visitor'
   await assert.rejects(chunk(), /Unauthorized/);
   await assert.rejects(service.deleteSession(session.id), /Unauthorized/);
   assert.deepEqual(writes, ['chunk']);
+});
+function sharedCallback() {
+  const { session, ctx, driver, writes } = fixture();
+  const visitor = { id: 7, group: { id: 3 }, status: 'active' };
+  const owner = ctx.user;
+  const share = { id: 1, user_shares: owner.id, remain_downloads: null, props: { writable: true } };
+  const folder = { id: 10, owner_id: owner.id, type: 1, file_children: 2 };
+  const target = { id: 21, owner_id: owner.id, type: 0, name: 'a', file_children: folder.id };
+  Object.assign(session, { viaShare: true, visitorId: visitor.id, shareUri: 'cloudreve://link@share/a' });
+  // Direct callbacks carry a session secret and no signed-in user.
+  ctx.user = undefined;
+  ctx.codec.decodeShareID = () => share.id;
+  ctx.shares = { infoBundle: async () => ({ share, owner, file: folder }) };
+  ctx.files.childByName = async (id, name) => id === target.file_children && name === target.name ? target : null;
+  ctx.files.byId = async () => target;
+  ctx.users.byIdWithGroup = async id => id === visitor.id ? visitor : owner;
+  ctx.withUser = user => ({ ...ctx, user });
+  ctx.viewerPermissions = async () => ({ enabled: () => true });
+  driver.completeUpload = async () => { writes.push('finish'); };
+  ctx.entities.markRecyclable = async (entity, id) => {
+    assert.deepEqual([entity, id], [session.entityId, session.id]);
+    return { source: 'pending' };
+  };
+  driver.delete = async paths => { assert.deepEqual(paths, ['pending']); writes.push('remove'); return []; };
+  ctx.entities.hardDelete = async ids => { assert.deepEqual(ids, [session.entityId]); writes.push('retire'); };
+  const service = new UploadService(ctx, new FileSystemService(ctx));
+  return { visitor, share, target, ctx, session, driver, writes, complete: () => service.completeByCallback(session.id, 'key') };
+}
+
+test('a direct callback checks the original visitor against the current share ACL', async () => {
+  const { visitor, share, ctx, writes, complete } = sharedCallback();
+  share.props.acl = { users: [visitor.id] };
+  ctx.entities.commitUpload = async (session, limit, previous, location) => {
+    assert.equal(session.uid, 11);
+    assert.deepEqual(location, { parentId: 10, name: 'a' });
+    writes.push('claim');
+    return 'duplicate';
+  };
+  await complete();
+  assert.deepEqual(writes, ['finish', 'claim', 'delete']);
+});
+test('a direct callback cannot replace the original visitor with an anonymous viewer', async () => {
+  for (const change of ['disabled', 'missing', 'unavailable']) {
+    const { visitor, ctx, session, writes, complete } = sharedCallback();
+    if (change === 'disabled') visitor.status = 'manual_banned';
+    if (change === 'missing') delete session.visitorId;
+    if (change === 'unavailable') ctx.users.byIdWithGroup = async id => {
+      if (id === visitor.id) throw Error('visitor lookup offline');
+      return { id };
+    };
+    await assert.rejects(complete(), /Unauthorized|visitor lookup offline|expired/i);
+    assert.deepEqual(writes, [], change);
+  }
+});
+test('share callbacks stop when a file leaves the shared folder or its name is reused', async () => {
+  for (const change of ['moved', 'replaced']) {
+    const { target, writes, complete } = sharedCallback();
+    if (change === 'moved') target.file_children = 42;
+    else target.id = 42;
+    await assert.rejects(complete(), /writable|expired|changed/i);
+    assert.deepEqual(writes, [], change);
+  }
+});
+test('a share made read-only during storage completion stops publication', async () => {
+  const { share, driver, writes, complete } = sharedCallback();
+  driver.completeUpload = async () => { writes.push('finish'); share.props.writable = false; };
+  await assert.rejects(complete(), /read-only/);
+  assert.deepEqual(writes, ['finish', 'remove', 'retire', 'delete']);
+});
+test('a move that wins the file lock only retires a still-pending upload', async () => {
+  for (const pending of [true, false]) {
+    const { ctx, writes, complete } = sharedCallback();
+    ctx.entities.commitUpload = async () => 'stale';
+    if (!pending) ctx.entities.markRecyclable = async () => null;
+    await assert.rejects(complete(), /stale/);
+    assert.deepEqual(writes, pending ? ['finish', 'remove', 'retire', 'delete'] : ['finish']);
+  }
+});
+test('a temporary final share lookup failure leaves the upload retryable', async () => {
+  const { ctx, driver, writes, complete } = sharedCallback();
+  const lookup = ctx.shares.infoBundle;
+  driver.completeUpload = async () => {
+    writes.push('finish');
+    ctx.shares.infoBundle = async () => { throw Error('share lookup offline'); };
+  };
+  await assert.rejects(complete(), /share lookup offline/);
+  assert.deepEqual(writes, ['finish']);
+  ctx.shares.infoBundle = lookup;
+  driver.completeUpload = async () => {};
+  await complete();
+  assert.deepEqual(writes, ['finish', 'claim', 'delete']);
 });
 test('an expired session cannot remove an unrelated empty file by URI', async () => {
   const { service, ctx, writes } = fixture();
