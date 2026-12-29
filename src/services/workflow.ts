@@ -26,7 +26,7 @@ import { AppContext } from './context';
 import { FileSystemService } from './fs';
 import { UploadService } from './upload';
 import type { EncryptMetadata, EntityRow, FileRow, TaskRow } from '../db/types';
-import { EntityType, FileType, GroupPermission } from '../lib/boolset';
+import { FileType, GroupPermission } from '../lib/boolset';
 import { FileSystemType } from '../services/uri';
 import { DownloadService, EMPTY_CONTENT_URL } from './download';
 import { decryptFull, decryptStream, importCtrKey, deriveFileMasterKeys } from '../lib/encCrypto';
@@ -62,6 +62,8 @@ import { extractBzip2, MAX_BZ2_EXTRACT_BYTES } from '../lib/bzip2';
 import { joinUnder, URI, validateName } from './uri';
 import { dispatchRemoteDownload, dispatchTranscode, dispatchArchiveTask, markDispatched } from './nodeTasks';
 import { probeAndStore } from './media/indexer';
+import { evictUserCache } from './userCache';
+import { bumpAuthEpoch } from '../lib/edgeCacheAuth';
 import { assertSafeRemoteUrl, safeFetch, UnsafeRemoteUrlError, type SsrfOptions } from '../lib/ssrf';
 
 /**
@@ -1036,7 +1038,9 @@ export class WorkflowService {
     try {
       // 列举对象（分页拉全量，受条目数 / 总大小双重上限约束）
       const effectivePrefix = args.src.endsWith('/') || args.src === '' ? args.src : `${args.src}/`;
-      const objects: { key: string; size: number }[] = [];
+      const objects: { key: string; size: number; path: string[] }[] = [];
+      const seen = new Set<string>();
+      const cursors = new Set<string>();
       let continuation: string | null = null;
       let truncated = false;
       do {
@@ -1045,17 +1049,25 @@ export class WorkflowService {
           limit: 1000,
         });
         for (const obj of page.keys) {
-          if (obj.key.endsWith('/')) continue; // 目录占位对象
-          let rel = effectivePrefix ? obj.key.slice(effectivePrefix.length) : obj.key;
+          if (!obj.key.startsWith(effectivePrefix) || obj.key.endsWith('/') || seen.has(obj.key)) continue;
+          const rel = obj.key.slice(effectivePrefix.length);
           if (!rel || rel.startsWith('/')) continue;
           if (!args.recursive && rel.includes('/')) continue;
-          objects.push({ key: obj.key, size: obj.size });
+          const path = safeEntryPath(rel, true);
+          if (!path?.length || path.some(s => validateName(s) !== null)) continue;
+          if (!Number.isSafeInteger(obj.size) || obj.size < 0) throw Err.param('Invalid object size');
+          seen.add(obj.key);
+          objects.push({ key: obj.key, size: obj.size, path });
           if (objects.length >= MAX_WORKFLOW_ENTRIES) {
             truncated = true;
             break;
           }
         }
         continuation = truncated ? null : page.continuation;
+        if (continuation) {
+          if (cursors.has(continuation)) throw new AppError(CodeFeatureNotEnabled, 'Storage listing did not advance');
+          cursors.add(continuation);
+        }
       } while (continuation);
       if (!objects.length) {
         throw new AppError(CodeFeatureNotEnabled, 'No objects found under the given path');
@@ -1070,105 +1082,60 @@ export class WorkflowService {
       }
 
       // 容量预检（与上传同一语义：max_storage 0 = 不限）
-      const maxStorage = target.group?.max_storage ?? 0;
-      if (maxStorage > 0 && target.storage + totalBytes > maxStorage) {
+      const maxStorage = this.ctx.maxStorageFor(target);
+      if (maxStorage && maxStorage > 0 && target.storage + totalBytes > maxStorage) {
         throw new AppError(
           CodeFeatureNotEnabled,
           `Import needs ${totalBytes} bytes but only ${Math.max(0, maxStorage - target.storage)} are available`,
         );
       }
 
-      // 逐条建目录 + 文件 + 实体引用
       const dstUri = URI.parse(args.dst);
       const base = await this.ctx.files.resolvePath(target.id, dstUri.elements);
-      if (!base) throw new AppError(40016, 'Destination folder does not exist');
-
-      const dirIds = new Map<string, number>();
-      const ensureDir = async (segs: string[]): Promise<number> => {
-        let parent = base;
-        let key = '';
-        for (let i = 0; i < segs.length; i += 1) {
-          const seg = segs[i]!;
-          key = key ? `${key}/${seg}` : seg;
-          const cached = dirIds.get(key);
-          if (cached) {
-            parent = (await this.ctx.files.byId(cached)) ?? parent;
-            continue;
-          }
-          const existing = await this.ctx.files.resolvePath(target.id, [
-            ...dstUri.elements,
-            ...segs.slice(0, i + 1),
-          ]);
-          const row =
-            existing ??
-            (await this.ctx.files.create({
-              type: FileType.Folder,
-              name: seg,
-              ownerId: target.id,
-              parentId: parent.id,
-              policyId: policy.id,
-            }));
-          dirIds.set(key, row.id);
-          parent = row;
-        }
-        return parent.id;
-      };
-
-      let imported = 0;
-      for (const obj of objects) {
-        // 存储桶的 object key 是外部数据：sanitize 把云盘禁止的字符换掉，
-        // 再过 validateName，免得脏 key 变成 DB 里的非法文件名。
-        const segs = safeEntryPath(obj.key.slice(effectivePrefix.length), true) ?? [];
-        if (!segs.length || segs.some((s) => validateName(s) !== null)) continue;
-        const parentId = segs.length > 1 ? await ensureDir(segs.slice(0, -1)) : base.id;
-        // 同一个外部对象导入到多个位置时共用实体并增加引用计数（#3131）。
-        // 各建一个独立实体的话，删掉任一处都会让它的引用归零、物理对象被删，
-        // 另一处就成了指向空对象的文件行 —— 真数据丢失。
-        let entity = await this.ctx.entities.bySource(policy.id, obj.key);
-        if (entity) {
-          await this.ctx.entities.retain([entity.id]);
-        } else {
-          entity = await this.ctx.entities.create({
-            type: EntityType.Version,
-            source: obj.key,
-            size: obj.size,
-            policyId: policy.id,
-            createdBy: target.id,
-          });
-        }
-        const file = await this.ctx.files.create({
-          type: FileType.File,
-          name: segs[segs.length - 1]!,
-          ownerId: target.id,
-          parentId,
-          size: obj.size,
-          policyId: policy.id,
-          primaryEntity: entity.id,
-        });
-        await this.ctx.entities.linkFile(file.id, entity.id, {
-          ownerId: target.id,
-          amount: Number(obj.size),
-        });
-        if (args.extractMediaMeta) {
-          // 导入时按设置抽取媒体元数据（失败不影响导入主流程）。
-          await probeAndStore(this.ctx.withUser(target), file).catch(() => 0);
-        }
-        imported += 1;
+      if (!base || base.type !== FileType.Folder || base.is_symbolic || base.owner_id !== target.id) {
+        throw new AppError(40016, 'Destination folder does not exist');
       }
 
-      // 容量记账：导入的对象同样占用目标用户配额。
-      // 走数据库原子预占 —— 导入是批量写，先查后记在并发导入下会一起突破上限。
-      const quotaLimit = target.group?.max_storage ?? 0;
-      const reserved = await this.ctx.users.reserveStorage(
-        target.id,
-        totalBytes,
-        quotaLimit > 0 ? quotaLimit : null,
-      );
-      if (!reserved) {
-        throw new AppError(
-          CodeFeatureNotEnabled,
-          `Import needs ${totalBytes} bytes but the destination quota is insufficient`,
-        );
+      // Resolve existing directories once. Do not create empty folders if a
+      // later name collision or a concurrent quota change aborts this batch.
+      const dirIds = new Map<string, number>();
+      const folders: { temp: number; parent: number; name: string }[] = [];
+      const entries = [];
+      for (const obj of objects) {
+        let parent = base.id;
+        for (const name of obj.path.slice(0, -1)) {
+          const key = `${parent}/${name}`;
+          let id = dirIds.get(key);
+          if (id === undefined) {
+            const row = parent > 0 ? await this.ctx.files.childByName(parent, name) : null;
+            if (row && (row.type !== FileType.Folder || row.is_symbolic || row.owner_id !== target.id)) {
+              throw new AppError(40016, 'Import path is not a folder');
+            }
+            id = row?.id ?? -(folders.length + 1);
+            if (!row) folders.push({ temp: id, parent, name });
+            dirIds.set(key, id);
+          }
+          parent = id;
+        }
+        entries.push({ parent, name: obj.path.at(-1)!, source: obj.key, size: obj.size });
+      }
+
+      const saved = await this.ctx.files.importObjects({
+        ownerId: target.id, policyId: policy.id, maxStorage, folders, objects: entries,
+      });
+      if (!saved.length) {
+        throw new AppError(CodeFeatureNotEnabled, 'Import destination, storage objects or available quota changed');
+      }
+
+      const imported = saved.length;
+      await evictUserCache(target.id).catch(() => {});
+      await bumpAuthEpoch(this.ctx.env, String(target.id));
+      for (const id of new Set([...folders, ...entries].map(item => item.parent))) {
+        if (id > 0) await this.fs.invalidateDirList(target.id, id);
+      }
+      if (args.extractMediaMeta) {
+        const owner = this.ctx.withUser(target);
+        for (const file of saved) await probeAndStore(owner, file).catch(() => 0);
       }
 
       await this.ctx.tasks.updateStatus(task.id, 'completed', {
