@@ -3,8 +3,7 @@
  *
  * 原来锁存 Workers KV：`loadLocks`（list）→ overlap 判定 → `putLock`（put）是
  * check-then-set，两个并发 LOCK 都能读到「无冲突」再各自写，exclusive 互斥失效；
- * 跨 isolate 更是完全靠运气。KV 没有 CAS，所以搬到 DB 用 Postgres 的行锁 +
- * 一条 `INSERT ... SELECT ... WHERE NOT EXISTS` 把「判定 + 插入」做成原子操作。
+ * 跨 isolate 更是完全靠运气。现在通过事务级资源域锁串行化重叠判定和写入。
  *
  * 代价是每次 LOCK/UNLOCK 多一次 DB 往返（DAV 锁是低频操作，可以接受）；
  * PROPFIND 的 activelock 展示走 5 秒 colo 缓存，避免每个列目录请求都打库。
@@ -173,7 +172,7 @@ export async function readDavLock(sql: Sql, token: string): Promise<DavLockRow |
 }
 
 /**
- * 原子抢锁：一条 SQL 完成「overlap 判定 + 插入」。
+ * 同一资源域内串行抢锁，覆盖不同客户端、Worker 实例以及父子路径。
  *
  * 判定与原来一致（RFC 4918 §6.1）：同路径、或任一方 Depth:infinity 且路径在
  * 对方子树内；exclusive 与任何锁冲突，shared 只在撞上 exclusive 时冲突。
@@ -185,10 +184,7 @@ export async function acquireDavLock(sql: Sql, lock: DavLockRow): Promise<boolea
   const value = JSON.stringify(lock);
   const expireAt = new Date(lock.expiresAt).toISOString();
 
-  // 顺手清过期行（低频：只在抢锁时做）
-  await sql`DELETE FROM key_values WHERE key LIKE 'dav_lock:%' AND expire_at <= now()`;
-
-  const rows = (await sql(
+  const insert = sql(
     `INSERT INTO key_values (key, value, metadata, expire_at)
      SELECT $1, $2, $3, $4::timestamptz
      WHERE NOT EXISTS (
@@ -213,8 +209,16 @@ export async function acquireDavLock(sql: Sql, lock: DavLockRow): Promise<boolea
      )
      RETURNING key`,
     [lockKey(lock.token), value, meta, expireAt, lock.path, lock.depth, lock.scope, lock.realm ?? ''],
-  )) as Array<{ key: string }>;
-  return rows.length > 0;
+  );
+  // NOT EXISTS cannot lock a missing row. Take the realm lock in a separate
+  // statement so the insert gets a fresh READ COMMITTED snapshot after waiting.
+  // Hash collisions merely serialize unrelated realms.
+  const [, , rows] = await sql.transaction([
+    sql`SELECT pg_advisory_xact_lock(hashtext('cloudreve:dav_lock'), hashtext(${lock.realm ?? ''}))`,
+    sql`DELETE FROM key_values WHERE key LIKE 'dav_lock:%' AND expire_at <= now()`,
+    insert,
+  ]);
+  return rows!.length > 0;
 }
 
 /**
@@ -230,7 +234,7 @@ export async function refreshDavLock(
   const rows = (await sql(
     `UPDATE key_values
      SET value = $3, metadata = $4, expire_at = $5::timestamptz
-     WHERE key = $1 AND value = $2
+     WHERE key = $1 AND value = $2 AND expire_at > now()
      RETURNING key`,
     [
       lockKey(previous.token),

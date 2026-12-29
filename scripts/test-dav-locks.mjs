@@ -1,7 +1,7 @@
 /**
  * DAV 锁（DB 原子 CAS）与跨 isolate 缓存版本号的回归测试。
  * 用 PGlite（真 Postgres WASM）跑，验证：
- *   - acquireDavLock 的 overlap 判定与插入是一条 SQL，并发只有一个成功
+ *   - acquireDavLock 串行判定同一资源域内的冲突，独占锁只有一个成功
  *   - 路径覆盖语义（根、子树、Depth 0）
  *   - shared/exclusive 冲突规则
  *   - release/refresh 的 CAS
@@ -9,6 +9,7 @@
  *   - bumpDbGeneration 并发递增不重号
  */
 import { PGlite } from '@electric-sql/pglite';
+import { makeSql } from './fixtures/pglite-sql.mjs';
 import { build } from 'esbuild';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -29,26 +30,6 @@ function check(label, ok, detail = '') {
     failed += 1;
     console.log(`  FAIL  ${label}${detail ? ` → ${detail}` : ''}`);
   }
-}
-
-function makeSql(db) {
-  const run = async (text, values) => {
-    const res = await db.query(text, values ?? []);
-    return res.rows;
-  };
-  const sql = async (first, ...rest) => {
-    if (typeof first === 'string') {
-      const values = Array.isArray(rest[0]) ? rest[0] : rest;
-      return run(first, values);
-    }
-    let text = '';
-    for (let i = 0; i < first.length; i += 1) {
-      text += first[i];
-      if (i < rest.length) text += `$${i + 1}`;
-    }
-    return run(text, rest);
-  };
-  return sql;
 }
 
 const tmp = mkdtempSync(path.join(tmpdir(), 'davlocks-'));
@@ -146,6 +127,7 @@ try {
     JSON.stringify(expired),
     JSON.stringify({ path: expired.path, depth: expired.depth, scope: expired.scope, principal: expired.principal, expiresAt: expired.expiresAt }),
   ]);
+  check('续期不能恢复已经过期的锁', !(await locks.refreshDavLock(sql, expired, { ...expired, expiresAt: Date.now() + 60_000 })));
   check('过期锁不阻挡新 exclusive', await locks.acquireDavLock(sql, mk({ path: '/old', scope: 'exclusive', principal: 4 })));
 
   console.log('\n[6] refresh / release 的 CAS');
