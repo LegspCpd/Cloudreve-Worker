@@ -112,7 +112,7 @@ check('S28 provision 数据补丁剥存量 Admin scope',
   provision.includes("patchStripAutoAdminScopes") &&
   provision.includes("props->>'auto_provisioned' = 'true'") &&
   provision.includes("'Admin.Read'") && provision.includes("'Admin.Write'") &&
-  provision.includes("bootstrap:done:v30"));
+  provision.includes("bootstrap:done:v31"));
 
 // --- DAV P1-2 / P2-3 / P2-4 / P2-5 ---
 check('P1-2 GET/HEAD 整块缓冲上限提到 16 MiB',

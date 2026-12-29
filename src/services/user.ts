@@ -296,6 +296,41 @@ const ACTIVATION_INVALID_MESSAGE =
 /** 重置链接有效期 1 小时（上游 `login.go:100`）。 */
 const RESET_TTL_SECONDS = 3600;
 
+/**
+ * refresh token 轮换的幂等宽限期（秒）。
+ *
+ * 官方前端没有把刷新做成单飞：access token 临近过期时，首屏并发的多个请求
+ * 会各自带着同一条 refresh token 调 /session/token/refresh；多标签页也会
+ * 出现同样的并发/滞后刷新。旧实现把第二个请求当成盗用并吊销整个会话，
+ * 正常用户因此被踢出登录。宽限期内重复出示同一条 token 直接返回首次轮换
+ * 产出的同一对 token（幂等）；超过宽限期才判定为重放并吊销。
+ */
+const REFRESH_ROTATION_GRACE_SECONDS = 120;
+/** 并发刷新时等待首个请求写回结果的最长时间（毫秒）。 */
+const REFRESH_ROTATION_WAIT_MS = 2500;
+
+function parseStoredRefreshToken(raw: unknown): LoginResult['token'] | null {
+  let value: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!value || typeof value !== 'object') return null;
+  const token = value as Partial<LoginResult['token']>;
+  if (
+    typeof token.access_token !== 'string' ||
+    typeof token.refresh_token !== 'string' ||
+    typeof token.access_expires !== 'string' ||
+    typeof token.refresh_expires !== 'string'
+  ) {
+    return null;
+  }
+  return token as LoginResult['token'];
+}
+
 export class UserService {
   constructor(private readonly ctx: AppContext) {}
 
@@ -602,59 +637,10 @@ export class UserService {
 
     // 会话被吊销
     if (!claims.root_token_id) throw new AppError(40020, 'Invalid refresh token');
-    const revoked = await kvFor(this.ctx.env, 'session').get(`${RevokeTokenPrefix}${claims.root_token_id}`);
+    const sessionKv = kvFor(this.ctx.env, 'session');
+    const rootTokenId = claims.root_token_id;
+    const revoked = await sessionKv.get(`${RevokeTokenPrefix}${rootTokenId}`);
     if (revoked) throw new AppError(40020, 'Invalid refresh token');
-
-    // 轮换与复用检测：refresh token 一次性。旧 token（无 jti 的存量签发）
-    // 直接跳过，渐进迁移。复用一条已轮换的 refresh token 是**被盗**的标准
-    // 特征 —— 正常客户端只会在轮换瞬间同时持有新旧两条，旧的那条不会再发；
-    // 攻击者拿到的旧条在受害者刷新后仍可反复使用。检测到即吊销整个会话
-    // （root_token_id 进黑名单），新旧两条全部作废，逼攻击者重新登录。
-    if (claims.jti) {
-      const sessionKv = kvFor(this.ctx.env, 'session');
-      const nowSec = Math.floor(Date.now() / 1000);
-      const ttl = Math.max(60, (claims.exp ?? nowSec + 3600) - nowSec);
-      // S27：已用标记不能靠 KV 的 get-then-put（并发两个刷新请求都读到未使用、
-      // 各自签发一对新 token）。用 DB 主键的 INSERT ... ON CONFLICT DO NOTHING
-      // 做原子首用判定：只有一个请求能插入成功，另一个返回 0 行即视为重放。
-      // 顺带保留旧 KV 标记的读/写：滚动发布期间旧 isolate 还会写它，读它保证
-      // 部署前后已轮换过的旧 token 仍然识别为复用。
-      const legacyReuse = await sessionKv
-        .get(`${UsedRefreshPrefix}${claims.jti}`)
-        .catch(() => null);
-      let inserted: Array<{ jti: string }> = [];
-      try {
-        // R2：跳过 0026 迁移的部署形态（SKIP_BOOTSTRAP / 手工建库 / 备库切换）
-        // 在这里 100% 报「表不存在」。建表幂等且按 isolate 记忆，成功后零开销；
-        // 真·DB 不可用仍走下面的 fail-closed。
-        await ensureAuditTables(this.ctx.sql);
-        inserted = (await this.ctx.sql`
-          INSERT INTO used_refresh_tokens (jti, expires_at)
-          VALUES (${claims.jti}, ${new Date((nowSec + ttl) * 1000).toISOString()}::timestamptz)
-          ON CONFLICT (jti) DO NOTHING
-          RETURNING jti
-        `) as Array<{ jti: string }>;
-      } catch (e) {
-        // 判定不可用不能放行：刷新 token 重放等于把它变成长期有效凭证。
-        // 表缺失（兜底建表也失败）与 DB 不可用分开报，便于排查。
-        const detail = isUndefinedTableError(e)
-          ? 'replay table missing and runtime fallback failed'
-          : 'replay table unavailable';
-        throw new AppError(50005, `Could not validate refresh token replay state (${detail})`, e);
-      }
-      if (legacyReuse || inserted.length === 0) {
-        await sessionKv.put(`${RevokeTokenPrefix}${claims.root_token_id}`, '1', {
-          expirationTtl: Math.max(60, (claims.exp ?? nowSec + 3600) - nowSec),
-        });
-        logAudit(this.ctx, 'refresh_token_reuse_detected', uid, {
-          root_token_id: claims.root_token_id,
-        });
-        throw new AppError(40020, 'Invalid refresh token');
-      }
-      await sessionKv
-        .put(`${UsedRefreshPrefix}${claims.jti}`, '1', { expirationTtl: ttl })
-        .catch(() => undefined);
-    }
 
     // OAuth 客户端的 refresh token：grant 必须仍然有效（用户/管理员撤销后
     // 不能再刷新），且新 token 带上库里的 scopes 与 client_id —— checkScope
@@ -676,6 +662,148 @@ export class UserService {
         clientId: claims.client_id,
         refreshTTLSeconds: grant.refreshTTLSeconds,
       };
+    }
+
+    // 轮换与复用检测（S27）。旧 token（无 jti 的存量签发）直接跳过，渐进迁移。
+    // 复用一条已轮换的 refresh token 是**被盗**的标准特征；但正常的并发刷新
+    // （同一页面并行请求 / 多标签同时刷新）也会出现同一 token 同时到达，所以：
+    //   - 首个请求原子占用 jti（INSERT ... ON CONFLICT DO NOTHING），签发新
+    //     token 后把结果写进同一行的 result；
+    //   - 宽限期（REFRESH_ROTATION_GRACE_SECONDS）内重复出示同一条 token 的
+    //     请求直接返回同一份 result（幂等），不再吊销整个会话；
+    //   - 超过宽限期再次使用，或遇到旧版本遗留的已用记录，仍按重放处理，
+    //     把 root_token_id 写进吊销名单并审计。
+    if (claims.jti) {
+      const jti = claims.jti;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const ttl = Math.max(60, (claims.exp ?? nowSec + 3600) - nowSec);
+      const expiresAt = new Date((nowSec + ttl) * 1000).toISOString();
+      // 滚动发布兼容：旧版本只写 KV 已用标记（没有 DB 行）。
+      const legacyReuse = await sessionKv
+        .get(`${UsedRefreshPrefix}${jti}`)
+        .catch(() => null);
+
+      const deletePendingClaim = async (): Promise<void> => {
+        await this.ctx.sql`
+          DELETE FROM used_refresh_tokens WHERE jti = ${jti} AND result IS NULL
+        `.catch(() => undefined);
+      };
+
+      const rotate = async (): Promise<LoginResult['token']> => {
+        let token: LoginResult['token'];
+        try {
+          token = await this.issueToken(user, rootTokenId, oauth);
+          await this.ctx.sql`
+            UPDATE used_refresh_tokens
+               SET result = ${JSON.stringify(token)}::jsonb,
+                   rotated_at = COALESCE(rotated_at, now())
+             WHERE jti = ${jti} AND result IS NULL
+          `;
+        } catch (e) {
+          // 没写回结果就让出占用，允许客户端重试；否则该 jti 永远只有占用
+          // 没有结果，后续重试会被误判成重放。
+          await deletePendingClaim();
+          throw e;
+        }
+        await sessionKv
+          .put(`${UsedRefreshPrefix}${jti}`, '1', { expirationTtl: ttl })
+          .catch(() => undefined);
+        return token;
+      };
+
+      type RotationRow = { result: unknown; rotated_at: unknown; age: number | string | null };
+      const readRow = async (): Promise<RotationRow | null> => {
+        const rows = (await this.ctx.sql`
+          SELECT result, rotated_at, EXTRACT(EPOCH FROM now() - rotated_at)::float8 AS age
+          FROM used_refresh_tokens
+          WHERE jti = ${jti}
+        `) as RotationRow[];
+        return rows[0] ?? null;
+      };
+
+      let definiteReuse = false;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let claimed = false;
+        try {
+          // R2：跳过迁移的部署形态（SKIP_BOOTSTRAP / 手工建库 / 备库切换）
+          // 在这里会缺表/缺列。建表 + 补列幂等且按 isolate 记忆，成功后零开销；
+          // 真·DB 不可用仍走下面的 fail-closed。
+          await ensureAuditTables(this.ctx.sql);
+          const inserted = (await this.ctx.sql`
+            INSERT INTO used_refresh_tokens (jti, expires_at, rotated_at)
+            VALUES (${jti}, ${expiresAt}::timestamptz, now())
+            ON CONFLICT (jti) DO NOTHING
+            RETURNING jti
+          `) as Array<{ jti: string }>;
+          claimed = inserted.length > 0;
+        } catch (e) {
+          // 判定不可用不能放行：刷新 token 重放等于把它变成长期有效凭证。
+          // 表缺失（兜底建表也失败）与 DB 不可用分开报，便于排查。
+          const detail = isUndefinedTableError(e)
+            ? 'replay table missing and runtime fallback failed'
+            : 'replay table unavailable';
+          throw new AppError(50005, `Could not validate refresh token replay state (${detail})`, e);
+        }
+
+        if (claimed) {
+          if (legacyReuse) {
+            // 旧版本（仅 KV 已用标记）已经轮换过的 token：不能当首次使用放行。
+            await deletePendingClaim();
+            definiteReuse = true;
+            break;
+          }
+          return await rotate();
+        }
+
+        // 重复出示：等待并读取首次轮换写入的结果（并发的首个请求可能正在签发）。
+        let row = await readRow();
+        const deadline = Date.now() + REFRESH_ROTATION_WAIT_MS;
+        while (row && row.result == null && row.rotated_at != null && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          row = await readRow();
+        }
+        if (!row) continue; // 占用行已被失败的持有者清理：重试一次占用
+        if (row.result != null) {
+          const parsed = parseStoredRefreshToken(row.result);
+          const age = Number(row.age ?? Number.POSITIVE_INFINITY);
+          if (
+            parsed &&
+            row.rotated_at != null &&
+            Number.isFinite(age) &&
+            age >= 0 &&
+            age <= REFRESH_ROTATION_GRACE_SECONDS
+          ) {
+            return parsed;
+          }
+          definiteReuse = true;
+          break;
+        }
+        if (row.rotated_at == null) {
+          // 0026 时代留下的已用记录（无宽限期字段）：按重放处理。
+          definiteReuse = true;
+          break;
+        }
+        const age = Number(row.age ?? 0);
+        if (!Number.isFinite(age) || age < 30) {
+          // 另一个请求仍在轮换中（持有者尚未写回结果）：返回可重试错误，
+          // 不能返回 40020 —— 前端会把它当作登录失效并自动登出。
+          throw new AppError(50005, 'Refresh token rotation is still in progress, please retry');
+        }
+        definiteReuse = true;
+        break;
+      }
+
+      if (definiteReuse) {
+        await sessionKv.put(`${RevokeTokenPrefix}${rootTokenId}`, '1', {
+          expirationTtl: ttl,
+        });
+        logAudit(this.ctx, 'refresh_token_reuse_detected', uid, {
+          root_token_id: rootTokenId,
+        });
+        throw new AppError(40020, 'Invalid refresh token');
+      }
+      // 两次占用都没拿到行（极少见的并发清理竞态）：不误杀会话，让客户端重试。
+      throw new AppError(50005, 'Could not claim refresh token rotation, please retry');
     }
 
     return this.issueToken(user, claims.root_token_id, oauth);

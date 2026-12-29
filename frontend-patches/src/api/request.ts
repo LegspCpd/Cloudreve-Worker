@@ -195,12 +195,67 @@ function getAccessToken(): AppThunk<Promise<string | undefined>> {
   };
 }
 
+const SESSION_STORAGE_KEY = "cloudreve_session";
+
+type StoredToken = {
+  access_token: string;
+  refresh_token: string;
+  access_expires: string;
+  refresh_expires: string;
+};
+
+let refreshInFlight: { refreshToken: string; promise: Promise<string> } | null = null;
+
+/**
+ * Adopt a token pair rotated by another tab (same origin shares localStorage).
+ * Refreshing with our stale copy would be treated as refresh-token reuse and
+ * would revoke the whole session server-side.
+ */
+function readNewerStoredToken(uid: string, current: StoredToken): StoredToken | null {
+  try {
+    const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    const token = parsed?.sessions?.[uid]?.token as StoredToken | undefined;
+    if (!token || typeof token.access_token !== "string" || typeof token.refresh_token !== "string") {
+      return null;
+    }
+    if (token.access_token === current.access_token) return null;
+    if (Date.parse(token.access_expires) <= Date.parse(current.access_expires)) return null;
+    return token;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Refresh is single-flight per tab: concurrent API calls near expiry all
+ * receive the same promise instead of each posting the same refresh token.
+ */
 function refreshToken(): AppThunk<Promise<string>> {
   return async (dispatch, _getState) => {
     const user = SessionManager.currentLogin();
-    const token = await dispatch(sendRefreshToken({ refresh_token: user.token.refresh_token }));
-    SessionManager.refreshToken(user.user.id, token);
-    return token.access_token;
+    const newer = readNewerStoredToken(user.user.id, user.token);
+    if (newer) {
+      SessionManager.refreshToken(user.user.id, newer);
+      return newer.access_token;
+    }
+    if (refreshInFlight && refreshInFlight.refreshToken === user.token.refresh_token) {
+      return refreshInFlight.promise;
+    }
+    const promise = (async () => {
+      const token = await dispatch(sendRefreshToken({ refresh_token: user.token.refresh_token }));
+      SessionManager.refreshToken(user.user.id, token);
+      return token.access_token;
+    })();
+    refreshInFlight = { refreshToken: user.token.refresh_token, promise };
+    try {
+      return await promise;
+    } finally {
+      if (refreshInFlight && refreshInFlight.promise === promise) {
+        refreshInFlight = null;
+      }
+    }
   };
 }
 

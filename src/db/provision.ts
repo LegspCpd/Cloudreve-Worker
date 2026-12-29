@@ -41,6 +41,7 @@ import m0023 from '../../migrations/0023_migration_ledger.sql';
 import m0024 from '../../migrations/0024_fulfillment_lease.sql';
 import m0025 from '../../migrations/0025_cron_lease.sql';
 import m0026 from '../../migrations/0026_audit_v4b.sql';
+import m0027 from '../../migrations/0027_refresh_rotation.sql';
 import { withRetry } from './index';
 import { randomString } from '../lib/crypto';
 import { splitStatements } from '../lib/sql-split.mjs';
@@ -52,7 +53,7 @@ import { resolveDb, type DbHandle } from './shard';
 // 都必须 bump 这里的版本号。ensureSettings 只在「flag 不存在」时跑一次，
 // 不 bump 的话老部署永远补不上新增的设置行 —— 管理端读 values.xxx 得到
 // undefined 就会在渲染阶段崩（v20 → v21 就是因为 siteURL 缺失导致整页白屏）。
-export const BOOTSTRAP_FLAG = 'bootstrap:done:v30';
+export const BOOTSTRAP_FLAG = 'bootstrap:done:v31';
 
 const MIGRATIONS: ReadonlyArray<readonly [name: string, sqlText: string]> = [
   ['0001_init.sql', m0001],
@@ -96,6 +97,8 @@ const MIGRATIONS: ReadonlyArray<readonly [name: string, sqlText: string]> = [
   // 0026：S4 关联级配额归属 / S14 上传分片状态 / S27 refresh jti 原子占用 /
   //       DAV 账号 uri 拆出分享密码（uri_secret）
   ['0026_audit_v4b.sql', m0026],
+  // 0027：S27 后续 —— 并发刷新幂等（used_refresh_tokens 增加 rotated_at/result）
+  ['0027_refresh_rotation.sql', m0027],
 ];
 
 /** KV 标记：值是最后一个已应用的迁移文件名 + 补丁版本，两者都没变就跳过。 */

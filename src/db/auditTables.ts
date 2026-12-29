@@ -20,9 +20,14 @@ async function createAll(sql: Sql): Promise<void> {
     CREATE TABLE IF NOT EXISTS used_refresh_tokens (
         jti        TEXT PRIMARY KEY,
         expires_at TIMESTAMPTZ NOT NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        rotated_at TIMESTAMPTZ,
+        result     JSONB
     )
   `;
+  // 存量表（先于 0027 建好）补齐轮换结果列：并发刷新幂等依赖它们。
+  await sql`ALTER TABLE used_refresh_tokens ADD COLUMN IF NOT EXISTS rotated_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE used_refresh_tokens ADD COLUMN IF NOT EXISTS result JSONB`;
   await sql`
     CREATE TABLE IF NOT EXISTS upload_session_chunks (
         session_id  TEXT NOT NULL,
