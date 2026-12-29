@@ -1116,8 +1116,12 @@ export class UploadService {
   private async removeRejectedObject(entityId: number, sessionId: string, driver: StorageDriver): Promise<boolean> {
     const retired = await this.ctx.entities.markRecyclable(entityId, sessionId);
     if (!retired) return false;
+    // Retiring this session does not establish exclusive ownership of its
+    // storage key. Leave shared or unconfirmed keys for the collector.
+    const [candidate] = await this.ctx.entities.recyclableByIds([entityId]).catch(() => []);
+    if (!candidate || candidate.source !== retired.source) return true;
     const failed = await driver.delete([retired.source]).catch(() => [retired.source]);
-    if (!failed.length) await this.ctx.entities.hardDelete([entityId]);
+    if (Array.isArray(failed) && !failed.length) await this.ctx.entities.hardDelete([entityId]);
     return true;
   }
 

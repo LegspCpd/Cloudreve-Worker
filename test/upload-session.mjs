@@ -105,6 +105,10 @@ function sharedCallback() {
     assert.deepEqual([entity, id], [session.entityId, session.id]);
     return { source: 'pending' };
   };
+  ctx.entities.recyclableByIds = async ids => {
+    assert.deepEqual(ids, [session.entityId]);
+    return [{ source: 'pending' }];
+  };
   driver.delete = async paths => { assert.deepEqual(paths, ['pending']); writes.push('remove'); return []; };
   ctx.entities.hardDelete = async ids => { assert.deepEqual(ids, [session.entityId]); writes.push('retire'); };
   const service = new UploadService(ctx, new FileSystemService(ctx));
@@ -225,6 +229,10 @@ test('node direct uploads check access before completion and again before accoun
     ctx.entities.markRecyclable = async (entityId, id) => {
       assert.deepEqual([entityId, id], [session.entityId, session.id]);
       return { source: 'node-output' };
+    };
+    ctx.entities.recyclableByIds = async ids => {
+      assert.deepEqual(ids, [session.entityId]);
+      return [{ source: 'node-output' }];
     };
     driver.delete = async paths => { assert.deepEqual(paths, ['node-output']); writes.push('remove'); return []; };
     ctx.entities.hardDelete = async ids => { assert.deepEqual(ids, [session.entityId]); writes.push('retire'); };

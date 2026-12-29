@@ -234,6 +234,18 @@ try {
     [{ quota_owner: 1, quota_amount: 7 }]);
   assert.deepEqual(await sql`SELECT storage::int FROM users ORDER BY id`, [{ storage: 23 }, { storage: 0 }]);
   console.log('A signed-out share callback publishes the visitor upload and debits only the owner');
+
+  // A rejected version may resolve to a key that another file still uses.
+  const live = await ctx.entities.byId(saved.primary_entity);
+  const duplicate = await make(7, live.storage_policy_entities, null);
+  await sql`UPDATE entities SET source = ${live.source} WHERE id = ${duplicate.entityId}`;
+  deleted.length = 0;
+  await upload.discardUploadedSession({ ...duplicate, newFileCreated: false, savePath: live.source }, driver);
+  assert.deepEqual(deleted, [], 'rejecting a reused key must not delete published content');
+  assert.equal((await ctx.entities.byId(duplicate.entityId)).reference_count, 0);
+  assert.equal((await ctx.entities.byId(live.id)).reference_count, 1);
+  assert.equal((await ctx.files.byId(saved.id)).primary_entity, live.id);
+  assert.equal((await snapshot()).storage, 23);
 } finally {
   await db.close();
 }
