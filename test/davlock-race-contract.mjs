@@ -23,10 +23,11 @@ await build({
   bundle: true, format: 'esm', platform: 'node', target: 'node20',
   outfile: out, logLevel: 'silent',
 });
-const { acquireDavLock } = await import(pathToFileURL(out).href);
+const { acquireDavLock, removeDavPlaceholders, releaseDavLock } = await import(pathToFileURL(out).href);
 
 const db = new PGlite();
 await db.exec(`
+  CREATE TABLE files (id INTEGER PRIMARY KEY);
   CREATE TABLE key_values (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -74,33 +75,53 @@ if (process.env.INCLUDE_PG === '1') {
     format: 'esm', platform: 'node', packages: 'external' });
   const { buildPgSql } = await import(pathToFileURL(pgOut));
   await withLocalDatabase(async pg => {
-    await pg`CREATE TABLE key_values (key TEXT PRIMARY KEY, value TEXT NOT NULL, metadata TEXT, expire_at TIMESTAMPTZ)`;
+    const { readFile } = await import('node:fs/promises');
+    for (const name of ['0001_init', '0018_key_values']) {
+      await pg.unsafe(await readFile('migrations/' + name + '.sql', 'utf8')).simple();
+    }
     const other = buildPgSql(pg);
-    let second;
-    await pg.begin(async tx => {
-      const held = buildPgSql({
-        unsafe: (...args) => tx.unsafe(...args),
-        begin: fn => fn(tx), // hold the first writer's outer transaction until both writers overlap
+    async function race(first, start) {
+      let second;
+      await pg.begin(async tx => {
+        const held = buildPgSql({
+          unsafe: (...args) => tx.unsafe(...args),
+          begin: fn => fn(tx), // hold the first writer's outer transaction until both writers overlap
+        });
+        assert.equal(await acquireDavLock(held, first), true);
+        let finished = false;
+        second = start().finally(() => { finished = true; });
+        for (let i = 0; i < 200; i++) {
+          if (finished) return;
+          await tx`SELECT pg_stat_clear_snapshot()`;
+          const [row] = await tx`
+            SELECT count(*)::int AS n FROM pg_stat_activity
+            WHERE datname = current_database() AND wait_event_type = 'Lock' AND state = 'active'
+          `;
+          if (row.n > 0) return;
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        throw Error('second DAV writer did not reach the database');
       });
-      assert.equal(await acquireDavLock(held, mk('first', 'alice')), true);
-      let finished = false;
-      second = acquireDavLock(other, mk('second', 'bob')).finally(() => { finished = true; });
-      for (let i = 0; i < 200; i++) {
-        if (finished) return;
-        await tx`SELECT pg_stat_clear_snapshot()`;
-        const [row] = await tx`
-          SELECT count(*)::int AS n FROM pg_stat_activity
-          WHERE datname = current_database() AND wait_event_type = 'Lock' AND state = 'active'
-        `;
-        if (row.n > 0) return;
-        await new Promise(resolve => setTimeout(resolve, 10));
-      }
-      throw Error('second DAV writer did not reach the database');
-    });
-    const acquired = await second;
+      return second;
+    }
+    const acquired = await race(mk('first', 'alice'), () => acquireDavLock(other, mk('second', 'bob')));
     const rows = await pg`SELECT key FROM key_values WHERE key LIKE 'dav_lock:%'`;
     assert.deepEqual({ acquired, locks: rows.length }, { acquired: false, locks: 1 });
     console.log('PostgreSQL: concurrent exclusive locks on two connections have one winner');
+
+    await pg.unsafe(`
+      INSERT INTO groups(id,name) VALUES (1,'g');
+      INSERT INTO users(id,email,nick,group_users) VALUES (1,'owner@example.invalid','owner',1);
+      INSERT INTO files(id,type,name,owner_id,file_children,props)
+        VALUES (1,1,'',1,NULL,'{}'),(2,0,'new',1,1,'{"_davPlaceholder":true}');
+    `).simple();
+    const lock = { ...mk('third', 'alice'), path: '/new', createdFileId: 2 };
+    const removed = await race(lock, () => removeDavPlaceholders(other, [2], false));
+    assert.equal(removed.length, 0);
+    assert.equal((await pg`SELECT id FROM files WHERE id=2`).length, 1);
+    assert.ok(await releaseDavLock(other, lock));
+    assert.equal((await removeDavPlaceholders(other, [2], false)).length, 1);
+    console.log('PostgreSQL: cleanup waits for a concurrent lock and sees the committed token');
   });
 }
 console.log('');

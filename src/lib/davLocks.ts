@@ -36,7 +36,7 @@ export interface DavLockRow {
    * 锁互斥按资源而不是按账号：不同用户挂载同一个分享时共享同一组锁。
    */
   realm?: string;
-  /** LOCK 在不存在的路径上创建的 0 字节占位文件 id（P2-4 清理用）。 */
+  /** LOCK 创建的 0 字节占位文件 id，后续共享锁也要保留它。 */
   createdFileId?: number;
   createdAt: number;
   expiresAt: number;
@@ -207,8 +207,10 @@ export async function acquireDavLock(sql: Sql, lock: DavLockRow): Promise<boolea
          )
          AND ((metadata::jsonb->>'scope') = 'exclusive' OR $7::text = 'exclusive')
      )
+     AND ($9::int IS NULL OR EXISTS (SELECT 1 FROM files WHERE id = $9 FOR KEY SHARE))
      RETURNING key`,
-    [lockKey(lock.token), value, meta, expireAt, lock.path, lock.depth, lock.scope, lock.realm ?? ''],
+    [lockKey(lock.token), value, meta, expireAt, lock.path, lock.depth, lock.scope, lock.realm ?? '',
+      lock.createdFileId ?? null],
   );
   // NOT EXISTS cannot lock a missing row. Take the realm lock in a separate
   // statement so the insert gets a fresh READ COMMITTED snapshot after waiting.
@@ -219,6 +221,45 @@ export async function acquireDavLock(sql: Sql, lock: DavLockRow): Promise<boolea
     insert,
   ]);
   return rows!.length > 0;
+}
+
+// Never pass an active lock, uploaded content, or a dependent record to
+// recursive file deletion. Keep candidate selection and the final check aligned.
+const EMPTY_PLACEHOLDER = `
+  f.type = 0 AND NOT f.is_symbolic AND f.props->>'_davPlaceholder' = 'true'
+  AND f.size = 0 AND f.primary_entity IS NULL
+  AND NOT EXISTS (SELECT 1 FROM file_entities WHERE file_id = f.id)
+  AND NOT EXISTS (SELECT 1 FROM metadata WHERE file_id = f.id)
+  AND NOT EXISTS (SELECT 1 FROM direct_links WHERE file_id = f.id)
+  AND NOT EXISTS (SELECT 1 FROM shares WHERE file_shares = f.id AND deleted_at IS NULL)
+  AND NOT EXISTS (
+    SELECT 1 FROM key_values k WHERE k.expire_at > now()
+      AND CASE WHEN k.key LIKE 'dav_lock:%' THEN k.value::jsonb->>'createdFileId' END = f.id::text
+  )`;
+
+export async function staleDavPlaceholders(sql: Sql): Promise<number[]> {
+  const rows = await sql(`
+    SELECT f.id FROM files f WHERE ${EMPTY_PLACEHOLDER}
+      AND f.updated_at < now() - interval '1 hour'
+    ORDER BY f.updated_at, f.id LIMIT 200
+  `);
+  return rows.map(row => Number(row.id));
+}
+
+/** A PUT or another shared lock may arrive after the initial lookup.
+ * Lock candidates first, then recheck against a fresh transaction snapshot.
+ * LOCK holds a key-share lock on the same row while attaching a new token. */
+export async function removeDavPlaceholders(sql: Sql, ids: number[], staleOnly: boolean) {
+  if (!ids.length) return [];
+  const [, removed] = await sql.transaction([
+    sql`SELECT id FROM files WHERE id = ANY(${ids}::int[]) ORDER BY id FOR UPDATE`,
+    sql(`
+      DELETE FROM files f WHERE f.id = ANY($1::int[]) AND ${EMPTY_PLACEHOLDER}
+        AND (NOT $2::boolean OR f.updated_at < now() - interval '1 hour')
+      RETURNING f.owner_id, f.file_children
+    `, [ids, staleOnly]),
+  ]);
+  return removed as { owner_id: number; file_children: number | null }[];
 }
 
 /**

@@ -30,6 +30,7 @@ import { syncNodeTasks } from './nodeTasks';
 import { runDailyBackup } from './backup';
 import { BOOTSTRAP_FLAG } from '../db/provision';
 import { acquireCronLease } from '../lib/cronLease';
+import { staleDavPlaceholders } from '../lib/davLocks';
 
 /** EdgeOne HTTP cron 的节流窗口：这个端点是公开的，别让它被当 DoS 放大器。 */
 export const CRON_TICK_THROTTLE_MS = 10 * 60 * 1000;
@@ -167,17 +168,10 @@ async function runCronTasksInner(env: Env): Promise<void> {
   //     PUT 写过内容后 primary_entity 非空，不会被误删。
   try {
     const sql = getSql(env);
-    const rows = (await sql`
-      SELECT id FROM files
-       WHERE props->>'_davPlaceholder' = 'true'
-         AND size = 0
-         AND primary_entity IS NULL
-         AND updated_at < now() - interval '1 hour'
-       LIMIT 200
-    `) as Array<{ id: number | string }>;
-    if (rows.length > 0 && cronCtx) {
-      await new FileSystemService(cronCtx).purgeByIds(rows.map((r) => Number(r.id)));
-      console.log(`dav placeholder cleanup: removed ${rows.length} empty lock placeholder(s)`);
+    const ids = await staleDavPlaceholders(sql);
+    if (ids.length > 0 && cronCtx) {
+      const removed = await new FileSystemService(cronCtx).cleanupDavPlaceholders(ids, true);
+      if (removed) console.log(`dav placeholder cleanup: removed ${removed} empty lock placeholder(s)`);
     }
   } catch (e) {
     console.error('dav placeholder cleanup failed', describeError(e));

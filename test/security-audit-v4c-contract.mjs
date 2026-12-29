@@ -122,7 +122,10 @@ check('P2-3 infinity BFS 层内 4 路并发（减少串行往返）',
 check('P2-4 LOCK 占位文件打标 + UNLOCK 回收 + cron 兜底',
   davSrc.includes('_davPlaceholder: true') &&
   davSrc.includes('createdFileId') &&
-  read('src/services/cron.ts').includes("_davPlaceholder' = 'true'"));
+  davSrc.includes('cleanupDavPlaceholders([lock.createdFileId], false)') &&
+  locksSrc.includes("_davPlaceholder' = 'true'") &&
+  read('src/services/cron.ts').includes('staleDavPlaceholders(sql)') &&
+  read('src/services/cron.ts').includes('cleanupDavPlaceholders(ids, true)'));
 check('P2-5 锁互斥按资源域（realm），同分享跨用户共享锁',
   locksSrc.includes("COALESCE(metadata::jsonb->>'realm', '') = $8") &&
   locksSrc.includes("COALESCE(metadata::jsonb->>'realm', '') = ${scope}") &&

@@ -58,6 +58,7 @@ try {
 
   const db = new PGlite();
   const sql = makeSql(db);
+  await sql('CREATE TABLE files (id INTEGER PRIMARY KEY)');
   await sql(`
     CREATE TABLE key_values (
       key TEXT PRIMARY KEY,
