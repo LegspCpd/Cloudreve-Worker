@@ -24,6 +24,8 @@
  * `settings.relay=true` 时切中转模式，由 Worker 签名转发分片。
  */
 import type { StoragePolicyRow } from '../db/types';
+import { bytesToBase64, fromHex } from '../lib/crypto';
+import { md5 } from '../lib/md5';
 import { attachmentDisposition } from '../lib/disposition';
 import { RangeNotSatisfiable } from '../lib/errors';
 import {
@@ -44,6 +46,36 @@ import {
 // ---------------------------------------------------------------------------
 
 const encoder = new TextEncoder();
+
+function decodeEntities(text: string): string {
+  return text
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(x[\da-f]+|\d+);/gi, (_, n: string) =>
+      String.fromCodePoint(n[0]?.toLowerCase() === 'x' ? parseInt(n.slice(1), 16) : Number(n)))
+    .replace(/&amp;/g, '&');
+}
+
+/** Quiet DeleteObjects can return HTTP 200 with errors for individual keys.
+ * An incomplete or unrecognizable result must not retire the batch. */
+function failedDeleteKeys(xml: string, batch: string[]): string[] {
+  const body = xml.trim().replace(/^<\?xml[^>]*>\s*/, '');
+  if (/^<DeleteResult\b[^>]*\/>$/.test(body)) return [];
+  const result = /^<DeleteResult\b[^>]*>([\s\S]*)<\/DeleteResult>$/.exec(body);
+  if (!result) return batch;
+  const failed = new Set<string>();
+  const unparsed = result[1]!.replace(/<(Error|Deleted)>([\s\S]*?)<\/\1>/g, (_, tag, block) => {
+    const key = /<Key>([^<]*)<\/Key>/.exec(block)?.[1];
+    if (!key) return '?';
+    const source = decodeEntities(key);
+    if (!batch.includes(source)) return '?';
+    if (tag === 'Error') failed.add(source);
+    return '';
+  });
+  return unparsed.trim() ? batch : batch.filter(key => failed.has(key));
+}
 
 async function sha256Hex(data: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', encoder.encode(data));
@@ -376,7 +408,7 @@ export class S3CompatibleDriver implements StorageDriver {
     const signable: Record<string, string> = {};
     for (const [k, v] of Object.entries(opts.headers ?? {})) {
       const name = k.toLowerCase();
-      if (name === 'range' || name === 'content-type') signable[name] = String(v);
+      if (name === 'range' || name === 'content-type' || name === 'content-md5') signable[name] = String(v);
     }
     const headers: Record<string, string> = {
       ...(await this.signedHeaders(method, url, payloadHash, signable)),
@@ -591,12 +623,20 @@ export class S3CompatibleDriver implements StorageDriver {
         batch
           .map(
             (k) =>
-              `<Object><Key>${k.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</Key></Object>`,
+              `<Object><Key>${k.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\r/g, '&#13;')}</Key></Object>`,
           )
           .join('') +
         '<Quiet>true</Quiet></Delete>';
       try {
-        await this.signedFetch('POST', this.objectUrl('', [['delete', '']]), { body: xml });
+        const response = await this.signedFetch('POST', this.objectUrl('', [['delete', '']]), {
+          body: xml,
+          headers: {
+            'content-type': 'application/xml',
+            // Required wire checksum for S3 DeleteObjects. SigV4 still uses SHA-256.
+            'content-md5': bytesToBase64(fromHex(md5(xml))),
+          },
+        });
+        if (response.status !== 204) failed.push(...failedDeleteKeys(await response.text(), batch));
       } catch {
         failed.push(...batch);
       }
@@ -674,15 +714,6 @@ export class S3CompatibleDriver implements StorageDriver {
     const res = await this.signedFetch('GET', this.objectUrl('', q));
     const text = await res.text();
     if (!res.ok) throw new Error(`S3 ListObjectsV2 failed (${res.status}): ${text.slice(0, 300)}`);
-
-    const decodeEntities = (s: string): string =>
-      s
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&quot;/g, '"')
-        .replace(/&apos;/g, "'")
-        .replace(/&#(\d+);/g, (_, d: string) => String.fromCodePoint(Number(d)))
-        .replace(/&amp;/g, '&');
 
     const pick = (block: string, tag: string): string =>
       decodeEntities(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(block)?.[1] ?? '');

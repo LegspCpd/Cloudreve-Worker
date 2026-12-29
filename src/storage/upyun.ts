@@ -332,9 +332,9 @@ export class UpyunDriver implements StorageDriver {
     const failed: string[] = [];
     for (const s of sources) {
       try {
-        // 目录形态的路径补尾斜杠（又拍云目录以 / 结尾）
-        const target = s.endsWith('/') ? s : s;
-        await this.fetchUpyun('DELETE', this.objectUrl(target), { raw: true });
+        const result = await this.fetchUpyun('DELETE', this.objectUrl(s), { raw: true });
+        if (!result.ok && result.status !== 404) failed.push(s);
+        await result.body?.cancel().catch(() => {});
       } catch {
         failed.push(s);
       }

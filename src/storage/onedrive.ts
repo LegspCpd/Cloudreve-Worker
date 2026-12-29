@@ -645,12 +645,12 @@ export class OneDriveDriver implements StorageDriver {
       const json = (await res.json()) as {
         responses: { id: string; status: number }[];
       };
-      for (const r of json.responses ?? []) {
-        // 404 视为已删除
-        if (r.status !== 204 && r.status !== 404) {
-          const original = batch[Number(r.id)];
-          if (original) failed.push(original);
-        }
+      // Graph can return responses out of order. Only confirmed deletions
+      // and already absent objects are safe to forget.
+      const results = new Map((json.responses ?? []).map(r => [r.id, r.status]));
+      for (const { id } of requests) {
+        const status = results.get(id);
+        if (status !== 204 && status !== 404) failed.push(batch[Number(id)]!);
       }
     }
 
