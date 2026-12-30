@@ -122,7 +122,20 @@ function cli(args, { allowFailure = false } = {}) {
 async function resolveProject() {
   const id = (process.env.VERCEL_PROJECT_ID || '').trim();
   if (id) return id;
-  const data = await api('GET', `/v9/projects/${encodeURIComponent(PROJECT_NAME)}`);
+  let data;
+  try {
+    data = await api('GET', `/v9/projects/${encodeURIComponent(PROJECT_NAME)}`);
+  } catch (err) {
+    if (/not found/i.test(err.message)) {
+      throw new Error(
+        `${err.message} No Vercel project named "${PROJECT_NAME}" is visible to this token. ` +
+          'Create it in the Vercel dashboard (lowercase name, no Git integration), or set ' +
+          'VERCEL_PROJECT_NAME to the real name, VERCEL_PROJECT_ID (prj_...) to skip name lookup, ' +
+          'or VERCEL_TEAM_ID when the project belongs to a team.',
+      );
+    }
+    throw err;
+  }
   if (!data?.id) throw new Error(`Vercel project "${PROJECT_NAME}" not found`);
   return data.id;
 }
