@@ -44,8 +44,6 @@ export function resendConfigFromEnv(env: unknown): ResendConfig | null {
 
 /** Send one HTML email through Resend. Never logs the API key. */
 export async function sendResendMail(config: ResendConfig, message: ResendMessage): Promise<void> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15_000);
   try {
     const res = await fetch('https://api.resend.com/emails', {
       method: 'POST',
@@ -60,7 +58,8 @@ export async function sendResendMail(config: ResendConfig, message: ResendMessag
         html: message.html,
         ...(message.replyTo ? { reply_to: message.replyTo } : {}),
       }),
-      signal: controller.signal,
+      // Constant timeout signal (no setTimeout with request-derived data).
+      signal: AbortSignal.timeout(15_000),
     });
     if (!res.ok) {
       const detail = await res.text().catch(() => '');
@@ -77,7 +76,5 @@ export async function sendResendMail(config: ResendConfig, message: ResendMessag
   } catch (e) {
     if (e instanceof ResendError) throw e;
     throw new ResendError(`Resend request failed: ${e instanceof Error ? e.message : String(e)}`);
-  } finally {
-    clearTimeout(timer);
   }
 }
