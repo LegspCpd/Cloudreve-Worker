@@ -632,8 +632,8 @@ try {
     // Neon: -pooler vs direct endpoint of the same compute.
     assert.equal(
       urlLib.sameDatabaseTarget(
-        'postgres://u:p@ep-test-pooler.us-east-2.aws.neon.tech/db',
-        'postgres://u:p@ep-x.us-east-2.aws.neon.tech/db',
+        'postgres://u:p@ep-test-1-pooler.us-east-2.aws.neon.tech/db',
+        'postgres://u:p@ep-test-1.us-east-2.aws.neon.tech/db',
       ),
       true,
     );
@@ -653,16 +653,16 @@ try {
     // A domain DB that is the primary in another spelling is ignored...
     assert.equal(
       dbIndex.metadataDomainUrl({
-        DATABASE_URL: 'postgres://u:p@ep-x.us-east-2.aws.neon.tech/db',
-        METADATA_DB: 'postgres://u:p@ep-test-pooler.us-east-2.aws.neon.tech/db',
+        DATABASE_URL: 'postgres://u:p@ep-test-1.us-east-2.aws.neon.tech/db',
+        METADATA_DB: 'postgres://u:p@ep-test-1-pooler.us-east-2.aws.neon.tech/db',
       }),
       null,
     );
     // ...and a same-database backup does not survive dedupe.
     assert.deepEqual(
       dbIndex.backupDatabaseUrls({
-        DATABASE_URL: 'postgres://u:p@ep-x.aws.neon.tech/db',
-        DATABASE_URL_2: 'postgres://u:p@ep-test-pooler.aws.neon.tech/db',
+        DATABASE_URL: 'postgres://u:p@ep-test-1.aws.neon.tech/db',
+        DATABASE_URL_2: 'postgres://u:p@ep-test-1-pooler.aws.neon.tech/db',
         DATABASE_URL_3: 'postgres://u:p@ep-y.aws.neon.tech/db',
       }),
       [{ url: 'postgres://u:p@ep-y.aws.neon.tech/db', name: 'DATABASE_URL_3' }],
