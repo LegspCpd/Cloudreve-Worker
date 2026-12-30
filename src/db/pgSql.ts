@@ -107,6 +107,17 @@ export function createPgClient(url: string): PgClient {
     // Supabase 事务池化（6543）、Prisma pooled 等 PgBouncer 形态不支持
     // 命名预处理语句，必须关掉。
     prepare: false,
+    // JSON 参数沿用 Neon 的约定，在仓库层已经序列化为文本。
+    // postgres.js 对推断出的 json/jsonb 参数默认再次 stringify，
+    // 结果 jsonb 字段访问失效，合并设置时还会把对象变成数组。
+    types: {
+      wireJson: {
+        to: 114, // json
+        from: [114, 3802], // json, jsonb
+        serialize: (value: unknown) => typeof value === 'string' ? value : JSON.stringify(value),
+        parse: JSON.parse,
+      },
+    },
     onnotice: () => {},
   });
 }
