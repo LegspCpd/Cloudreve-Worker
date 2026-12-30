@@ -388,8 +388,8 @@ GitHub → Settings → Secrets and variables → Actions 里配置：
 | 名称 | 位置 | 作用 |
 |---|---|---|
 | `VERCEL_TOKEN` | Secret（必填） | Vercel Access Token，在 vercel.com/account/tokens 创建；不填则跳过 Vercel 部署 |
-| `VERCEL_PROJECT_ID` | Secret 或 Variable | 项目 ID，推荐填；不填则按 `VERCEL_PROJECT_NAME` 查找 |
-| `VERCEL_PROJECT_NAME` | Variable | 项目名，默认 `cloudreve-worker` |
+| `VERCEL_PROJECT_ID` | Secret 或 Variable | 项目 ID（`prj_` 开头），可不填：不填时按 `VERCEL_PROJECT_NAME` 查找 |
+| `VERCEL_PROJECT_NAME` | Variable | 项目名，默认 `cloudreve-worker`（Vercel 只允许小写，填 `Cloudreve-Worker` 会自动转小写） |
 | `VERCEL_TEAM_ID` | Secret 或 Variable | 团队/scope ID，个人账号留空 |
 | `VERCEL_HEALTHCHECK_URL` | Secret 或 Variable | 部署后的只读探测地址；不填则跳过探测并告警 |
 | `VERCEL_HEALTHCHECK_HEADERS` | Secret 或 Variable | 可选额外请求头（JSON 对象或每行 `Name: value`），自适应降级 |

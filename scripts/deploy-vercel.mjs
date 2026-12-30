@@ -37,7 +37,9 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLISH_DIR = path.join(ROOT, 'vercel-publish');
 const API = 'https://api.vercel.com';
 const VERCEL_CLI_VERSION = '69.11.1'; // pinned; no floating npx@latest
-const PROJECT_NAME = (process.env.VERCEL_PROJECT_NAME || 'cloudreve-worker').trim();
+// Vercel project names are lowercase-only; normalize so "Cloudreve-Worker"
+// (the GitHub repo name) still resolves to the Vercel project.
+const PROJECT_NAME = (process.env.VERCEL_PROJECT_NAME || 'cloudreve-worker').trim().toLowerCase();
 const TEAM_ID = (process.env.VERCEL_TEAM_ID || '').trim();
 const TOKEN = (process.env.VERCEL_TOKEN || '').trim();
 const SKIP_HEALTH = process.argv.includes('--no-health-check');
