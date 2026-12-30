@@ -777,6 +777,8 @@ jobs:
           VERCEL_DB_FAILOVER: ${{ vars.VERCEL_DB_FAILOVER }}
           VERCEL_JWT_SECRET: ${{ secrets.VERCEL_JWT_SECRET }}
           VERCEL_SITE_URL: ${{ vars.VERCEL_SITE_URL }}
+          VERCEL_RESEND_API_KEY: ${{ secrets.VERCEL_RESEND_API_KEY }}
+          VERCEL_RESEND_FROM: ${{ secrets.VERCEL_RESEND_FROM || vars.VERCEL_RESEND_FROM }}
           VERCEL_OPEN_VIP: ${{ secrets.VERCEL_OPEN_VIP || vars.VERCEL_OPEN_VIP }}
         run: node scripts/deploy-vercel.mjs
 

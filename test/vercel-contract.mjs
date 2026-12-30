@@ -38,12 +38,13 @@ function jobBlock(yaml, name) {
   return next < 0 ? rest : rest.slice(0, next);
 }
 
-await check('V1 Vercel entry reuses the EdgeOne handler and forces Neon transport', () => {
+await check('V1 Vercel entry reuses the EdgeOne handler without forcing DB_PROVIDER', () => {
   assert.ok(entry.includes("import { onRequest } from './makers'"));
-  assert.ok(entry.includes("DB_PROVIDER: 'neon'"));
+  assert.ok(!entry.includes("DB_PROVIDER: 'neon'"), 'must not force Neon for standard postgresql:// URLs');
+  assert.ok(entry.includes('IncomingMessage') && entry.includes('ServerResponse'));
+  assert.ok(entry.includes('Readable.fromWeb'));
   assert.ok(entry.includes("headers.delete('CF-Connecting-IP')"));
   assert.ok(entry.includes('x-forwarded-uri'));
-  assert.ok(entry.includes("export const config = { runtime: 'edge' }"));
   assert.ok(makers.includes('const overrides = (context.env ?? {}) as Record<string, unknown>;'));
   assert.ok(makers.includes('...overrides'));
 });
@@ -53,10 +54,11 @@ await check('V2 build output uses Build Output API v3 with safe route precedence
   assert.ok(build.includes("{ handle: 'filesystem' }"));
   assert.ok(build.includes("{ handle: 'miss' }"));
   assert.ok(build.includes("dest: '/backend'"));
-  assert.ok(build.includes("runtime: 'edge'"));
-  assert.ok(build.includes("entrypoint: 'index.js'"));
-  assert.ok(build.includes("'cloudflare:sockets': path.join(ROOT, 'src', 'esa', 'socket-stub.ts')"));
-  assert.ok(build.includes('gzipSync(bundle)'));
+  assert.ok(build.includes("runtime: 'nodejs22.x'"));
+  assert.ok(build.includes("handler: 'index.mjs'"));
+  assert.ok(build.includes("launcherType: 'Nodejs'"));
+  assert.ok(build.includes("'cloudflare:sockets': path.join(ROOT, 'src', 'edgeone', 'socket-shim.ts')"));
+  assert.ok(build.includes("target: 'node22'"));
   assert.ok(build.includes("writeFileSync(path.join(ROOT, 'vercel-publish.sha256'), buildManifest(OUT))"));
   assert.ok(build.includes('!p.endsWith(\'.artifact\')') && build.includes('!p.endsWith(\'_headers\')'));
   const routes = {
@@ -90,14 +92,16 @@ await check('V3 verifier checks config, bundle, assets, secrets and manifest', (
   assert.ok(verify.includes('const { errors: refErrors } = validateIndexRefs(html, staticFiles)'));
   assert.ok(verify.includes('scanText(buf.toString(\'utf8\'))'));
   assert.ok(verify.includes('spawnSync(process.execPath, [\'--check\''));
-  assert.ok(verify.includes('EDGE_GZIP_BUDGET'));
+  assert.ok(verify.includes("desc.launcherType !== 'Nodejs'"));
+  assert.ok(verify.includes("desc.handler !== 'index.mjs'"));
 });
 
-await check('V4 deploy script pins the CLI, syncs isolated env and rolls back on probe failure', () => {
+await check('V4 deploy script pins the CLI, syncs standard env names and rolls back on probe failure', () => {
   assert.ok(deploy.includes("const VERCEL_CLI_VERSION = '69.11.1'"));
   assert.ok(deploy.includes("'--prebuilt'") && deploy.includes("'--prod'") && deploy.includes("'--archive=tgz'"));
   assert.ok(deploy.includes('/v9/projects/${encodeURIComponent(projectId)}/env'));
   assert.ok(deploy.includes("['VERCEL_DATABASE_URL', 'DATABASE_URL']"));
+  assert.ok(deploy.includes("['VERCEL_RESEND_API_KEY', 'RESEND_API_KEY']"));
   assert.ok(!deploy.includes("['DATABASE_URL', 'DATABASE_URL']"));
   assert.ok(deploy.includes('previousProduction(projectId, deployed.id)'));
   assert.ok(deploy.includes("cli(rollbackArgs, { allowFailure: true })"));
@@ -123,6 +127,7 @@ await check('V5 ci.yml builds, verifies, uploads and gates the Vercel deploy', (
   assert.ok(job.includes('run: node scripts/verify-vercel.mjs --dir vercel-publish --verify-manifest vercel-publish.sha256'));
   assert.ok(job.includes('run: node scripts/deploy-vercel.mjs'));
   assert.ok(job.includes("VERCEL_DATABASE_URL: ${{ secrets.VERCEL_DATABASE_URL }}"));
+  assert.ok(job.includes('VERCEL_RESEND_API_KEY: ${{ secrets.VERCEL_RESEND_API_KEY }}'));
   assert.ok(job.includes('VERCEL_HEALTHCHECK_URL: ${{ secrets.VERCEL_HEALTHCHECK_URL || vars.VERCEL_HEALTHCHECK_URL }}'));
 
   const aftermath = jobBlock(ci, 'aftermath');

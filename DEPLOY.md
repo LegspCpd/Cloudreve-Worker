@@ -222,9 +222,12 @@ node agent/cloudreve-node-agent.mjs --root /data/cloudreve --port 8666 --secret 
 
 ### 邮件
 
-管理后台 → 设置 → 邮件，填 SMTP 主机、端口、用户名、密码、加密方式、发件人。
+两种方式任选其一：
 
-开了「注册需邮件激活」之后，新用户必须收邮件激活才能登——SMTP 没配好会导致所有人都注册不了，想清楚了再开。
+1. **Resend（推荐）**：在平台环境变量里添 `RESEND_API_KEY` 和 `RESEND_FROM`（发件地址，需已在 Resend 验证域名；也可复用后台的发件人地址）。走 HTTPS API，不需要 SMTP 端口，Vercel / EdgeOne / Workers 都能用；配了就优先于 SMTP，后台「测试发信」也直接走它。
+2. **SMTP**：管理后台 → 设置 → 邮件，填 SMTP 主机、端口、用户名、密码、加密方式、发件人。
+
+开了「注册需邮件激活」之后，新用户必须收邮件激活才能登——发信没配好会导致所有人都注册不了，想清楚了再开。
 
 ### 站点地址
 
@@ -376,9 +379,11 @@ EdgeOne 项目必须是「直接上传」类型。绑着 Git 集成的项目，p
 
 CI 用 Vercel Build Output API v3 组装预构建目录（`vercel-publish/`），再由固定版本 CLI 执行 `vercel deploy --prebuilt --prod`。先在 Vercel 建一个空项目（项目名默认 `cloudreve-worker`，或把项目 ID 填进 `VERCEL_PROJECT_ID`），**不要连 Git 集成**：Vercel 侧不需要也不允许再跑构建，连了 Git 会被平台构建覆盖 CI 上传的产物。
 
-函数跑在 Vercel Edge Runtime：没有 TCP socket，数据库必须填 Neon 连接串（走 HTTP），SMTP 直连发信不可用。代码体积按 Hobby 套餐 1 MiB（gzip）校验，构建阶段超限会直接失败。
+函数跑在 Vercel Node.js Runtime（`nodejs22.x`），支持完整 TCP socket：数据库既可以填普通 `postgresql://user:pass@host:5432/db`（走 postgres.js），也可以填 Neon 连接串（自动走 Neon HTTP），由 `DATABASE_URL` 自动选择，不需要额外设置 `DB_PROVIDER`。发信推荐配 `RESEND_API_KEY` 走 Resend HTTPS（见「邮件」），后台 SMTP 直连也可用。
 
-在 GitHub → Settings → Secrets and variables → Actions 里配置：
+业务环境变量**直接在 Vercel 项目 → Settings → Environment Variables 配标准名即可**，跟 Cloudflare 面板一样：`DATABASE_URL`、`DATABASE_URL_2`…`_5`、`JWT_SECRET`、`SITE_URL`、`DB_FAILOVER`、`RESEND_API_KEY`、`RESEND_FROM`、`OPEN_VIP`，不需要加 `VERCEL_` 前缀。GitHub 侧只放部署凭据（下面第一组）；如果希望在 GitHub 里统一管理，也可以另配带 `VERCEL_` 前缀的 Secrets/Variables 便于区分平台，CI 会自动映射成上述标准名写入 Vercel，不会影响平台已有变量。
+
+GitHub → Settings → Secrets and variables → Actions 里配置：
 
 | 名称 | 位置 | 作用 |
 |---|---|---|
@@ -386,16 +391,12 @@ CI 用 Vercel Build Output API v3 组装预构建目录（`vercel-publish/`）�
 | `VERCEL_PROJECT_ID` | Secret 或 Variable | 项目 ID，推荐填；不填则按 `VERCEL_PROJECT_NAME` 查找 |
 | `VERCEL_PROJECT_NAME` | Variable | 项目名，默认 `cloudreve-worker` |
 | `VERCEL_TEAM_ID` | Secret 或 Variable | 团队/scope ID，个人账号留空 |
-| `VERCEL_DATABASE_URL` | Secret（必填） | Vercel 专用的独立 Neon 库；**不与 Cloudflare / EdgeOne 共用库** |
-| `VERCEL_DATABASE_URL_2` … `_5` | Secret | 可选备库，语义同主库 |
-| `VERCEL_JWT_SECRET` | Secret | JWT 密钥；不填则 Vercel 平台原有变量生效 |
-| `VERCEL_SITE_URL` | Variable | 站点公网地址；不填时跟随实际请求来源 |
-| `VERCEL_DB_FAILOVER` / `VERCEL_OPEN_VIP` | Variable / Secret | 故障切换与 VIP 开关，可选 |
 | `VERCEL_HEALTHCHECK_URL` | Secret 或 Variable | 部署后的只读探测地址；不填则跳过探测并告警 |
 | `VERCEL_HEALTHCHECK_HEADERS` | Secret 或 Variable | 可选额外请求头（JSON 对象或每行 `Name: value`），自适应降级 |
+| `VERCEL_DATABASE_URL` 等 `VERCEL_*` 业务变量 | Secret / Variable（可选） | 仅在想由 Actions 同步业务变量时填；写入 Vercel 时会去掉 `VERCEL_` 前缀，映射为 `DATABASE_URL` 等标准名 |
 | `VERCEL_SKIP_ENV_SYNC` | Variable | 设为 `1` 时不同步业务变量，全部以 Vercel 控制台为准 |
 
-同步规则：只有 GitHub 侧填了值的 `VERCEL_*` 业务变量才会写入 Vercel 项目的 production 环境变量，映射为 `DATABASE_URL`、`JWT_SECRET`、`SITE_URL` 等标准名称；没填的键不动平台已有配置。因此也可以只在 Vercel 控制台配业务变量、GitHub 只放 `VERCEL_TOKEN` 与项目定位信息。探测失败时自动 `vercel rollback` 到上一个就绪的生产部署；无上一版本时会报错并写入失败摘要。
+同步规则：只有 GitHub 侧填了值的 `VERCEL_*` 业务变量才会写入 Vercel 项目的 production 环境变量，且一律使用不带前缀的标准名；没填的键不动平台已有配置。探测失败时自动 `vercel rollback` 到上一个就绪的生产部署；无上一版本时会报错并写入失败摘要。
 
 ## 12. Windows 桌面客户端
 

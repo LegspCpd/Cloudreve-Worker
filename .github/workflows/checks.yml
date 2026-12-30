@@ -233,10 +233,13 @@ jobs:
       - name: Pro feature parity
         run: npm run test:edge-pro
 
-      # Vercel platform adapter: entry reuse, Build Output API routes,
-      # verifier gates, pinned CLI deploy/rollback and CI wiring.
-      - name: Vercel platform adapter
-        run: node test/vercel-contract.mjs
+      # Vercel platform adapter + Resend transport: entry reuse, Build Output
+      # API routes, verifier gates, pinned CLI deploy/rollback, CI wiring,
+      # and HTTPS mail delivery.
+      - name: Vercel / Resend adapters
+        run: |
+          node test/vercel-contract.mjs
+          node test/resend-contract.mjs
 
       # Focused cases under test/ (not wired through package.json scripts):
       # payment ledger / state machine, policy settings, bottom-up deletion,

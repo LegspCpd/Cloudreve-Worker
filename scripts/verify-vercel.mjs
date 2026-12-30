@@ -8,7 +8,6 @@
 //   node scripts/verify-vercel.mjs --manifest vercel-publish.sha256
 //   node scripts/verify-vercel.mjs --dir vercel-publish --verify-manifest vercel-publish.sha256
 import { spawnSync } from 'node:child_process';
-import { gzipSync } from 'node:zlib';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,10 +25,8 @@ import {
 
 const CONFIG_REL = '.vercel/output/config.json';
 const DESC_REL = '.vercel/output/functions/backend.func/.vc-config.json';
-const BUNDLE_REL = '.vercel/output/functions/backend.func/index.js';
+const BUNDLE_REL = '.vercel/output/functions/backend.func/index.mjs';
 const STATIC_PREFIX = '.vercel/output/static/';
-const EDGE_GZIP_BUDGET = 1024 * 1024; // Hobby plan Edge Runtime limit
-const UNSUPPORTED_NODE = /\b(?:require\(['"]node:(?:fs|net|tls|child_process)|from\s*['"]node:(?:fs|net|tls|child_process))/;
 
 function redact(value) {
   const s = String(value);
@@ -92,28 +89,26 @@ export function verifyVercelDir(dir) {
   if (fileSet.has(DESC_REL)) {
     try {
       const desc = JSON.parse(readFileSync(path.join(dir, DESC_REL), 'utf8'));
-      if (desc.runtime !== 'edge') report(`${DESC_REL}: runtime must be "edge"`);
-      if (desc.entrypoint !== 'index.js') report(`${DESC_REL}: entrypoint must be "index.js"`);
+      if (!/^nodejs\d+\.x$/.test(desc.runtime || '')) {
+        report(`${DESC_REL}: runtime must be a Node.js version (e.g. nodejs22.x)`);
+      }
+      if (desc.handler !== 'index.mjs') report(`${DESC_REL}: handler must be "index.mjs"`);
+      if (desc.launcherType !== 'Nodejs') report(`${DESC_REL}: launcherType must be "Nodejs"`);
     } catch (e) {
       report(`${DESC_REL} is invalid JSON: ${e.message}`);
     }
   }
   if (fileSet.has(BUNDLE_REL)) {
     const bundle = readFileSync(path.join(dir, BUNDLE_REL));
-    const gzipped = gzipSync(bundle).byteLength;
-    if (gzipped === 0) report(`${BUNDLE_REL} is empty`);
-    if (gzipped > EDGE_GZIP_BUDGET) {
-      report(`${BUNDLE_REL} is ${(gzipped / 1048576).toFixed(2)} MiB gzip, over the 1 MiB Hobby limit`);
+    if (bundle.byteLength === 0) report(`${BUNDLE_REL} is empty`);
+    if (bundle.byteLength > LIMITS.bundleBytes) {
+      report(`${BUNDLE_REL} is ${(bundle.byteLength / 1048576).toFixed(1)} MiB, over the 20 MiB budget`);
     }
     const checked = spawnSync(process.execPath, ['--check', path.join(dir, BUNDLE_REL)], {
       encoding: 'utf8',
     });
     if (checked.status !== 0) {
       report(`${BUNDLE_REL} failed syntax check: ${(checked.stderr || checked.stdout || '').trim().split('\n')[0]}`);
-    }
-    const text = bundle.toString('utf8');
-    if (UNSUPPORTED_NODE.test(text)) {
-      report(`${BUNDLE_REL} references unsupported Node built-ins (fs/net/tls/child_process)`);
     }
   }
   if (fileSet.has(`${STATIC_PREFIX}index.html`)) {

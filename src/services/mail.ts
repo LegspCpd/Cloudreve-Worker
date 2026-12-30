@@ -1,9 +1,11 @@
 /**
  * 邮件服务。对应上游 `pkg/email`（`Driver` 接口 + 两个模板渲染器）。
  *
- * 配置来源：**数据库设置表**，也就是管理后台「邮件」设置页填的那几项。
- * 不走环境变量 —— 官方前端的面板里就是那几个 SMTP 字段，配置放进环境变量
- * 等于把面板变成摆设。协议本身由 `src/services/smtp.ts` 实现。
+ * 配置来源有两种，任选其一：
+ *   1. 平台环境变量 `RESEND_API_KEY`（+ `RESEND_FROM` / `MAIL_FROM`）：走 Resend
+ *      HTTPS API，无需 SMTP TCP socket，适合 Vercel / EdgeOne / Workers；
+ *   2. 数据库设置表（管理后台「邮件」页的 SMTP 字段）：走 `src/services/smtp.ts`。
+ * 配了 RESEND_API_KEY 优先用 Resend；否则沿用原有 SMTP 行为。
  *
  * 上游在没有可用驱动时返回 `email.ErrNoActiveDriver`，这里对应
  * `CodeFailedSendEmail` + "No available email provider"。
@@ -18,6 +20,7 @@ import {
   CodeParamErr,
 } from '../lib/errors';
 import { sendSmtpMail, SmtpError } from './smtp';
+import { resendConfigFromEnv, sendResendMail } from './resend';
 
 // ---------------------------------------------------------------------------
 // 模板
@@ -122,9 +125,9 @@ export function isTrueValue(v: string | undefined | null): boolean {
 export class MailService {
   constructor(private readonly ctx: AppContext) {}
 
-  /** 当前站点是否配好了发件能力（只判断有没有填服务器地址）。 */
+  /** 当前站点是否配好了发件能力（Resend 环境变量或后台 SMTP 服务器地址）。 */
   get available(): boolean {
-    return this.ctx.settings.smtp.host.trim() !== '';
+    return resendConfigFromEnv(this.ctx.env) !== null || this.ctx.settings.smtp.host.trim() !== '';
   }
 
   /** 从设置表组装配置，`overrides` 用于后台「测试发信」——它要测的是**表单里当前的值**。 */
@@ -154,6 +157,28 @@ export class MailService {
     errorCode: number = CodeFailedSendEmail,
   ): Promise<void> {
     const cfg = this.resolveConfig(overrides);
+    const resend = resendConfigFromEnv(this.ctx.env);
+    if (resend) {
+      const from = resend.from || cfg.fromAddress;
+      if (!from) {
+        throw new AppError(CodeInternalSetting, 'Sender address (fromAdress) is not configured');
+      }
+      const formatted = cfg.fromName && !from.includes('<') ? `${cfg.fromName} <${from}>` : from;
+      try {
+        await sendResendMail(resend, {
+          from: formatted,
+          to,
+          subject: title,
+          html: body,
+          replyTo: cfg.replyTo || undefined,
+        });
+        logAudit(this.ctx, 'email_sent', this.ctx.user?.id ?? null, { to, title });
+      } catch (e) {
+        const detail = e instanceof Error ? e.message : String(e);
+        throw new AppError(errorCode, detail, e instanceof Error ? e.name : undefined);
+      }
+      return;
+    }
 
     if (!cfg.host) {
       // 对应上游 `email.ErrNoActiveDriver`
@@ -343,6 +368,26 @@ export class MailService {
 
     if (!to || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
       throw new AppError(CodeParamErr, 'Invalid recipient address');
+    }
+
+    // Resend needs no SMTP form values. Only fall back to it when the admin
+    // did not explicitly provide an SMTP host to test.
+    if (resendConfigFromEnv(this.ctx.env) && !settings.smtpHost) {
+      try {
+        await this.send(
+          to,
+          'Cloudreve SMTP Test',
+          'This is a test email from Cloudreve.',
+          undefined,
+          CodeInternalSetting,
+        );
+      } catch (e) {
+        if (e instanceof AppError && e.code === CodeInternalSetting) {
+          throw new AppError(CodeInternalSetting, `Failed to send test email: ${e.message}`);
+        }
+        throw e;
+      }
+      return;
     }
 
     const rawPort = settings.smtpPort ?? String(stored.port);

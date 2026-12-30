@@ -3,26 +3,28 @@
  * Build the self-contained Vercel deployment directory (vercel-publish/).
  *
  * Uses the official Build Output API v3 so Vercel does not need to run any
- * build step of its own: CI assembles static files + one Edge Function and
+ * build step of its own: CI assembles static files + one Node.js Function and
  * deploys the directory with `vercel deploy --prebuilt`.
  *
  * Layout:
  *   vercel-publish/.vercel/output/config.json                  routes
  *   vercel-publish/.vercel/output/static/index.html, assets/   frontend
- *   vercel-publish/.vercel/output/functions/backend.func/      Edge Function
- *     .vc-config.json  {"runtime":"edge","entrypoint":"index.js"}
- *     index.js         bundled api/vercel.ts (all deps inlined)
+ *   vercel-publish/.vercel/output/functions/backend.func/      Node.js Function
+ *     .vc-config.json  {"runtime":"nodejs22.x","handler":"index.mjs",
+ *                       "launcherType":"Nodejs","shouldAddHelpers":true}
+ *     index.mjs        bundled api/vercel.ts (all deps inlined)
  *   vercel-publish/package.json                                ESM marker
  *
  * Routing mirrors EdgeOne: static files first, then backend prefixes into the
  * single function, missing /assets/* stays 404 (never HTML), and SPA navigation
- * falls back to index.html. DB_PROVIDER=neon is forced in api/vercel.ts because
- * the Vercel Edge runtime has no TCP sockets.
+ * falls back to index.html. The Node.js runtime has full net/tls support, so
+ * standard postgresql:// URLs work with postgres.js via the node:net socket
+ * shim, while Neon URLs use the Neon HTTP transport - chosen by DATABASE_URL,
+ * not by a hardcoded DB_PROVIDER.
  *
- * Usage: node scripts/build-vercel.mjs [--check-gzip]
+ * Usage: node scripts/build-vercel.mjs
  */
 import esbuild from 'esbuild';
-import { gzipSync } from 'node:zlib';
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -33,9 +35,7 @@ const FRONTEND = path.join(ROOT, 'frontend');
 const OUT = path.join(ROOT, 'vercel-publish');
 const OUTPUT = path.join(OUT, '.vercel', 'output');
 const FUNC = path.join(OUTPUT, 'functions', 'backend.func');
-
-// Vercel Edge Runtime gzip code limit: 1 MiB (Hobby), 2 MiB (Pro), 4 MiB (Enterprise).
-const EDGE_GZIP_BUDGET = 1024 * 1024;
+const BUNDLE_BUDGET = 20 * 1024 * 1024; // same budget as the EdgeOne bundle
 
 const VERCEL_ROUTES = {
   version: 3,
@@ -68,21 +68,21 @@ cpSync(FRONTEND, path.join(OUTPUT, 'static'), {
   filter: (p) => !p.endsWith('.artifact') && !p.endsWith('_headers'),
 });
 
-console.log('> [2/4] bundling api/vercel.ts for the Edge runtime ...');
-const bundlePath = path.join(FUNC, 'index.js');
+console.log('> [2/4] bundling api/vercel.ts for the Node.js runtime ...');
+const bundlePath = path.join(FUNC, 'index.mjs');
 await esbuild.build({
   entryPoints: [path.join(ROOT, 'api', 'vercel.ts')],
   bundle: true,
   platform: 'node',
-  target: 'es2022',
+  target: 'node22',
   format: 'esm',
   minify: true,
   outfile: bundlePath,
   loader: { '.html': 'text', '.sql': 'text' },
   alias: {
-    // Edge runtime has no TCP sockets. Force the same stub used by ESA so
-    // postgres.js import resolves while all DB traffic uses Neon HTTP.
-    'cloudflare:sockets': path.join(ROOT, 'src', 'esa', 'socket-stub.ts'),
+    // Same node:net implementation used by EdgeOne; enables standard
+    // postgresql:// connections on Vercel.
+    'cloudflare:sockets': path.join(ROOT, 'src', 'edgeone', 'socket-shim.ts'),
   },
   plugins: [
     {
@@ -99,14 +99,11 @@ await esbuild.build({
 });
 
 const bundle = readFileSync(bundlePath);
-const gzipped = gzipSync(bundle).byteLength;
-console.log(
-  `  bundled ${(bundle.byteLength / 1024).toFixed(0)} KiB raw / ${(gzipped / 1024).toFixed(0)} KiB gzip`,
-);
-if (gzipped > EDGE_GZIP_BUDGET) {
+console.log(`  bundled ${(bundle.byteLength / 1024).toFixed(0)} KiB raw`);
+if (bundle.byteLength > BUNDLE_BUDGET) {
   console.error(
-    `::error::Vercel Edge Function is ${(gzipped / 1048576).toFixed(2)} MiB gzip, over the ` +
-      `${(EDGE_GZIP_BUDGET / 1048576).toFixed(0)} MiB Hobby limit. Upgrade the Vercel plan or split the bundle.`,
+    `::error::Vercel Node Function is ${(bundle.byteLength / 1048576).toFixed(1)} MiB, ` +
+      `over the ${BUNDLE_BUDGET / 1048576} MiB budget.`,
   );
   process.exit(1);
 }
@@ -114,7 +111,17 @@ if (gzipped > EDGE_GZIP_BUDGET) {
 console.log('> [3/4] writing Build Output API descriptors ...');
 writeFileSync(
   path.join(FUNC, '.vc-config.json'),
-  JSON.stringify({ runtime: 'edge', entrypoint: 'index.js' }, null, 2) + '\n',
+  JSON.stringify(
+    {
+      runtime: 'nodejs22.x',
+      handler: 'index.mjs',
+      maxDuration: 60,
+      launcherType: 'Nodejs',
+      shouldAddHelpers: true,
+    },
+    null,
+    2,
+  ) + '\n',
 );
 writeFileSync(path.join(OUTPUT, 'config.json'), JSON.stringify(VERCEL_ROUTES, null, 2) + '\n');
 writeFileSync(

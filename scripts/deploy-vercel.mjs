@@ -17,13 +17,13 @@
  *   VERCEL_HEALTHCHECK_HEADERS  optional extra probe headers
  *   VERCEL_SKIP_ENV_SYNC=1  do not sync env vars from GitHub Secrets
  *
- * Business env vars synced only when set in the deploy environment. GitHub
- * Secrets use a VERCEL_ prefix so Vercel never shares the Cloudflare / EdgeOne
- * databases: VERCEL_DATABASE_URL, VERCEL_DATABASE_URL_2..5, VERCEL_JWT_SECRET,
- * VERCEL_SITE_URL, VERCEL_DB_FAILOVER, VERCEL_OPEN_VIP map to DATABASE_URL,
- * DATABASE_URL_2..5, JWT_SECRET, SITE_URL, DB_FAILOVER, OPEN_VIP inside the
- * Vercel project. Unset keys are left untouched so values configured in the
- * Vercel dashboard still work. All output is English; secrets are never printed.
+ * Business env vars are optional here: configure them directly in the Vercel
+ * dashboard (same standard names as Cloudflare: DATABASE_URL, JWT_SECRET,
+ * SITE_URL, ...) and nothing is overwritten; or set VERCEL_*-prefixed GitHub
+ * Secrets for easy filtering, which are mapped to those exact standard names
+ * inside the Vercel project (never with a VERCEL_ prefix at runtime). The
+ * prefix only separates platforms in GitHub Actions; it is not a runtime name.
+ * All output is English; secrets are never printed.
  *
  * Usage: node scripts/deploy-vercel.mjs [--no-health-check]
  */
@@ -53,6 +53,8 @@ const SYNC_MAP = [
   ['VERCEL_DB_FAILOVER', 'DB_FAILOVER'],
   ['VERCEL_JWT_SECRET', 'JWT_SECRET'],
   ['VERCEL_SITE_URL', 'SITE_URL'],
+  ['VERCEL_RESEND_API_KEY', 'RESEND_API_KEY'],
+  ['VERCEL_RESEND_FROM', 'RESEND_FROM'],
   ['VERCEL_OPEN_VIP', 'OPEN_VIP'],
 ];
 
