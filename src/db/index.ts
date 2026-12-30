@@ -175,6 +175,15 @@ export function sqlDbKey(sql: Sql): string | null {
   return typeof v === 'string' && v.length > 0 ? v : null;
 }
 
+/** Compare the database targets, ignoring differences in driver and
+ * preparation mode. Health-reporting wrappers preserve this handle key. */
+export function sameSqlTarget(a: Sql, b: Sql): boolean {
+  if (a === b) return true;
+  const source = sqlDbKey(a)?.split('\0')[1];
+  const target = sqlDbKey(b)?.split('\0')[1];
+  return !!source && !!target && sameDatabaseTarget(source, target);
+}
+
 function tagSqlHandle(sql: Sql, key: string): void {
   Object.defineProperty(sql, SQL_DB_KEY, { value: key, enumerable: false, configurable: true });
 }

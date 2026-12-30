@@ -37,8 +37,12 @@ check('分域表并入 skipSet', /for \(const t of shardedTables\) skipSet\.add\
 // 3) 跳过发生在同步之前（否则已经 TRUNCATE 过了）
 {
   const skipAt = code.indexOf('if (skipSet.has(table))');
-  const syncAt = code.indexOf('const r = await syncTable(primary, backupSql, table);');
-  check('跳过判断在 syncTable 之前', skipAt >= 0 && syncAt > skipAt, 'skip@' + skipAt + ' sync@' + syncAt);
+  const syncAt = code.indexOf('await copySelection(primary, backupSql, selected)');
+  check('跳过判断在同步之前', skipAt >= 0 && syncAt > skipAt, 'skip@' + skipAt + ' sync@' + syncAt);
+  check('清理只覆盖已选表', code.includes('TRUNCATE TABLE') && code.includes(' RESTRICT') &&
+    !/TRUNCATE TABLE[^\n]+CASCADE/.test(code));
+  check('直接拉取同样核对源库和目标库', code.includes('sameSqlTarget(from, to)') &&
+    code.includes('return copySelection(primary, target,'));
 }
 
 // 4) 日志要区分「分域跳过」与「按配置跳过」

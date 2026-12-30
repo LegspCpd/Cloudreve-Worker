@@ -79,6 +79,7 @@
     "test:delete-errors": "node test/delete-errors-contract.mjs",
     "test:dav-propfind-limit": "node test/dav-propfind-limit-contract.mjs",
     "test:replicate-tables": "node test/replicate-tables-contract.mjs",
+    "test:replication-scope": "node test/replication-scope.mjs",
     "test:cache-prefix": "node test/cache-prefix-contract.mjs",
     "test:shard-metadata-search": "node test/shard-metadata-search-contract.mjs",
     "test:sync-shard-skip": "node test/sync-shard-skip-contract.mjs",

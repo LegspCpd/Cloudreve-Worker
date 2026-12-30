@@ -83,7 +83,7 @@ Workers & Pages → Create → 选你 fork 的仓库，只填两格：
 | `R2_PUBLIC_BASE` | 否 | R2 的公共域名，配了生成的直链不带签名 |
 | `OPEN_VIP` | 否 | Frontend bundle variant: `1` = extended build, unset / other = stock build. Must be a build-time variable (Workers Builds env var / repo Actions secrets or vars). |
 | `KV_COUNT` | 否 | 建几个 KV namespace，1–5，默认 1。⚠️ 见下面那条 |
-| `DATABASE_URL_2` … `_5` | 否 | 备库，按顺序。全部自动从主库整库同步（只读）；除最后一个外都可作为 `DB_FAILOVER` 的切换目标，最后一个只做备份 |
+| `DATABASE_URL_2` … `_5` | 否 | 备库，需自行维护数据同步。最后一个只做冷备，其他槽位可供 `DB_FAILOVER` 切换 |
 | `AUDIT_DB` / `METADATA_DB` | 否 | 可选：把审计日志 / 文件元数据单独写一个库（拆列表热路径）。不占备库槽位，普通部署不用配 |
 | `DB_FAILOVER` | 否 | 填 `1` 打开主库故障切换，降级窗口内读写切到第一个备库 |
 | `DB_SYNC_SKIP` | 否 | 全量同步时要跳过的表，逗号分隔。一般不用配 |
@@ -346,6 +346,8 @@ curl -X POST https://pan.example.com/api/v4/share/<shareId> \
 ## 8. 多数据库容灾
 
 在别的库（或 Neon 另建项目）准备好连接串，按顺序填进 `DATABASE_URL_2` 到 `_5`。**本版本不内置构建期主备全量同步**（原 `db-sync.mjs` 已移除）：备库的数据需要用 pg_dump / 逻辑复制等工具自行维护；日常配置与账号备份走 Worker 每日快照（`BACKUP_ENCRYPTION_KEY` → R2，见第 10 节）。
+
+如果自行调用 `src/db/replicate.ts` 的同步函数，请先核对源库、目标库和备份。同步会覆盖所选表，清理和后续各批复制分开提交，中断时目标库可能只包含部分数据。未选中的子表有记录且通过外键引用所选表时，同步会中止，避免级联清除未选中的记录。配置的跳过表和分域表在两条同步路径上都受保护。
 
 切换规则：主库出现**可用性错误**（连不上、网关 5xx、连接被池化器回收等）且 `DB_FAILOVER=1` 时，进入 30 秒降级窗口，读写切到**第一个备库**（`DATABASE_URL_2`）；窗口结束后再试主库，成功即恢复。**最后一个备库只做冷备不接流量**——比如配了 `_2`、`_3`、`_4`、`_5`：能切的是 `_2`、`_3`、`_4`，`_5` 纯备份；只配了一个 `_2` 时它属于「最后一个」，不会被切换。
 
