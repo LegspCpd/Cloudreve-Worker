@@ -2102,9 +2102,13 @@ export class FileRepo {
     return rows.length === 1;
   }
 
-  /** The share grants the current version only. Keep the file, reference
-   * count and link in one statement so any failure unwinds all three. */
-  async saveSharedFile(file: FileRow, ownerId: number, parentId: number): Promise<boolean> {
+  /** Publish the current version and its receipts together. Lock the source
+   * and share before charging so a rejected save has no effects to refund. */
+  async saveSharedFile(
+    file: FileRow, ownerId: number, parentId: number, share: ShareRow, maxStorage: number | null,
+  ): Promise<'ok' | 'stale' | 'limited' | 'quota'> {
+    const limit = maxStorage && maxStorage > 0 ? maxStorage : null;
+    const props = JSON.stringify(share.props ?? {});
     const rows = await this.sql`
       WITH source AS (
         SELECT f.* FROM files f JOIN files p ON p.id = ${parentId}
@@ -2112,13 +2116,42 @@ export class FileRepo {
           AND (p.file_children IS NOT NULL OR p.name = '')
           AND f.id = ${file.id} AND f.owner_id = ${file.owner_id} AND f.type = 0
           AND f.file_children IS NOT NULL AND f.name = ${file.name}
-          AND f.size = ${file.size} AND f.primary_entity IS NOT DISTINCT FROM ${file.primary_entity}::int
+          AND f.size >= 0 AND f.size = ${file.size}
+          AND f.primary_entity IS NOT DISTINCT FROM ${file.primary_entity}::int
         FOR SHARE OF f, p
+      ), version AS (
+        SELECT e.id
+        FROM source s JOIN file_entities fe ON fe.file_id = s.id AND fe.entity_id = s.primary_entity
+        JOIN entities e ON e.id = fe.entity_id
+        WHERE e.type = 0 AND e.deleted_at IS NULL
+          AND e.reference_count > 0 AND e.upload_session_id IS NULL AND e.size = s.size
+        FOR UPDATE OF e FOR SHARE OF fe
+      ), granted AS (
+        SELECT sh.id, s.size, sh.deleted_at, sh.expires, sh.remain_downloads
+        FROM shares sh JOIN source s ON sh.file_shares = s.id
+        WHERE sh.id = ${share.id} AND sh.user_shares = s.owner_id
+          AND sh.password IS NOT DISTINCT FROM ${share.password}::text AND sh.score = ${share.score}
+          -- Older postgres.js writes could store a serialized object as a JSON string.
+          AND COALESCE(sh.props, '{}'::jsonb) IN (${props}::text::jsonb, to_jsonb(${props}::text))
+          AND ((s.primary_entity IS NULL AND s.size = 0) OR EXISTS (SELECT 1 FROM version))
+        FOR NO KEY UPDATE OF sh
+      ), available AS (
+        SELECT id, size FROM granted
+        WHERE deleted_at IS NULL AND (expires IS NULL OR expires > clock_timestamp())
+          AND (remain_downloads IS NULL OR remain_downloads > 0)
+      ), charged AS (
+        UPDATE users u SET storage = u.storage + a.size, updated_at = now()
+        FROM available a WHERE u.id = ${ownerId} AND u.deleted_at IS NULL
+          AND (a.size = 0 OR ${limit}::bigint IS NULL OR u.storage <= ${limit}::bigint - a.size)
+        RETURNING a.id AS share_id
+      ), counted AS (
+        UPDATE shares sh SET downloads = sh.downloads + 1,
+          remain_downloads = sh.remain_downloads - 1, updated_at = now()
+        FROM charged c WHERE sh.id = c.share_id
+        RETURNING sh.id
       ), retained AS (
         UPDATE entities e SET reference_count = e.reference_count + 1, updated_at = now()
-        FROM source s JOIN file_entities fe ON fe.file_id = s.id AND fe.entity_id = s.primary_entity
-        WHERE e.id = fe.entity_id AND e.type = 0 AND e.deleted_at IS NULL
-          AND e.reference_count > 0 AND e.upload_session_id IS NULL AND e.size = s.size
+        WHERE e.id IN (SELECT id FROM version) AND EXISTS (SELECT 1 FROM counted)
         RETURNING e.id, e.storage_policy_entities, e.enc_meta
       ), saved AS (
         INSERT INTO files (type, name, owner_id, file_children, size, primary_entity,
@@ -2126,16 +2159,20 @@ export class FileRepo {
         SELECT 0, s.name, ${ownerId}, ${parentId}, s.size, r.id,
                COALESCE(r.storage_policy_entities, s.storage_policy_files),
                r.enc_meta IS NOT NULL, '{}'::jsonb
-        FROM source s LEFT JOIN retained r ON r.id = s.primary_entity
-        WHERE r.id IS NOT NULL OR (s.primary_entity IS NULL AND s.size = 0)
+        FROM source s CROSS JOIN counted LEFT JOIN retained r ON r.id = s.primary_entity
         RETURNING id, primary_entity, owner_id, size
       ), linked AS (
         INSERT INTO file_entities (file_id, entity_id, quota_owner, quota_amount)
         SELECT id, primary_entity, owner_id, size FROM saved WHERE primary_entity IS NOT NULL
       )
-      SELECT id FROM saved
-    ` as { id: number }[];
-    return rows.length === 1;
+      SELECT CASE
+        WHEN EXISTS (SELECT 1 FROM saved) THEN 'ok'
+        WHEN EXISTS (SELECT 1 FROM available) THEN 'quota'
+        WHEN EXISTS (SELECT 1 FROM granted) THEN 'limited'
+        ELSE 'stale'
+      END AS result
+    ` as { result: 'ok' | 'stale' | 'limited' | 'quota' }[];
+    return rows[0]!.result;
   }
 
   /** Publish an import batch together. Negative parent IDs refer to folders

@@ -33,7 +33,7 @@ sql.transaction = statements => db.transaction(async tx => {
   for (const statement of statements) results.push(await statement.run(tx));
   return results;
 });
-const migrations = ['0001_init', '0003_dav_passkey', '0017_entity_encryption', '0026_audit_v4b'];
+const migrations = ['0001_init', '0003_dav_passkey', '0007_paid_share', '0017_entity_encryption', '0026_audit_v4b'];
 for (const file of migrations) {
   await db.exec(await readFile('migrations/' + file + '.sql', 'utf8'));
 }
@@ -146,18 +146,91 @@ test('version removal and purge refund only the recorded payer and amount, once'
   assert.equal(await usage(), 16);
   assert.equal(Number((await sql`SELECT storage FROM users WHERE id=1`)[0].storage), 20);
 });
-test('a version change while reserving storage cancels the copy and returns the quota', async () => {
-  const reserve = ctx.users.reserveStorage.bind(ctx.users);
-  ctx.users.reserveStorage = async (...args) => {
-    await db.exec('UPDATE files SET primary_entity=1, size=8 WHERE id=30');
-    return reserve(...args);
-  };
-  try {
-    await assert.rejects(save());
+// Interleave another operation at the publication boundary, after the service's preflight.
+async function duringSave(intercept) {
+  const publish = files.saveSharedFile;
+  files.saveSharedFile = (...args) => intercept(() => publish.apply(files, args));
+  try { return await save(); } finally { files.saveSharedFile = publish; }
+}
+async function ledger() {
+  const share = (await sql`SELECT downloads, remain_downloads FROM shares WHERE id=1`)[0];
+  return [await usage(), share.downloads, share.remain_downloads, ...(await counts())];
+}
+test('calibrating before publication cannot erase the charge for a successful save', async () => {
+  await duringSave(async publish => {
+    await ctx.users.recalcStorage(2);
+    return publish();
+  });
+  assert.equal((await copy()).size, 6);
+  assert.deepEqual(await ledger(), [6, 1, 1, 1, 2, 1]);
+  assert.equal(await ctx.users.recalcStorage(2), 6);
+});
+test('losing the database reply after publication does not refund a committed save', async () => {
+  await assert.rejects(duringSave(async publish => {
+    await publish();
+    throw Error('lost reply');
+  }), /lost reply/);
+  assert.equal((await copy()).primary_entity, 2);
+  assert.deepEqual(await ledger(), [6, 1, 1, 1, 2, 1]);
+  assert.deepEqual(invalidated, [[2, 20]]);
+  await assert.rejects(save());
+  assert.deepEqual(await ledger(), [6, 1, 1, 1, 2, 1]);
+});
+for (const [name, change] of [
+  ['new version', 'UPDATE files SET primary_entity=1, size=8 WHERE id=30'],
+  ['missing link', 'DELETE FROM file_entities WHERE entity_id=2'],
+  ['removed destination', 'DELETE FROM files WHERE id=20'],
+  ['revoked share', 'UPDATE shares SET deleted_at=now()'],
+  ['expired share', "UPDATE shares SET expires=now()-interval '1 second'"],
+  ['changed share target', 'UPDATE shares SET file_shares=10'],
+  ['changed share options', 'UPDATE shares SET props=\'{"disable_download":true}\''],
+  ['changed password', "UPDATE shares SET password='changed'"],
+  ['changed price', 'UPDATE shares SET score=1'],
+]) {
+  test(`${name} before publication leaves both counters and references untouched`, async () => {
+    await assert.rejects(duringSave(async publish => {
+      await db.exec(change);
+      return publish();
+    }));
     assert.equal(await copy(), null);
-    assert.equal(await usage(), 0);
-    assert.equal((await shares.byId(1)).remain_downloads, 2);
-  } finally { ctx.users.reserveStorage = reserve; }
+    assert.deepEqual(await ledger(), [0, 0, 2, 1, 1, 1]);
+  });
+}
+test('a competing insert rolls back all effects on a late name conflict', async () => {
+  await assert.rejects(duringSave(async publish => {
+    await db.exec("INSERT INTO files(id,type,name,owner_id,file_children) VALUES (31,0,'shared.txt',2,20)");
+    return publish();
+  }), { code: '23505' });
+  assert.equal((await copy()).id, 31);
+  assert.deepEqual(await ledger(), [0, 0, 2, 1, 1, 1]);
+});
+test('insufficient storage or an exhausted share does not consume the other allowance', async () => {
+  await db.exec('UPDATE users SET storage=1 WHERE id=2');
+  await assert.rejects(save(), /exceed your storage quota/);
+  assert.deepEqual(await ledger(), [1, 0, 2, 1, 1, 1]);
+  await db.exec('UPDATE shares SET remain_downloads=0');
+  await assert.rejects(save(), /Download limit/);
+  assert.equal(await copy(), null);
+  assert.deepEqual(await ledger(), [1, 0, 0, 1, 1, 1]);
+});
+test('empty shares need no entity or new capacity and still count a download', async () => {
+  await db.exec('UPDATE files SET primary_entity=null,size=0 WHERE id=30; UPDATE users SET storage=9 WHERE id=2');
+  await save();
+  assert.equal((await copy()).primary_entity, null);
+  assert.deepEqual(await ledger(), [9, 1, 1, 1, 1, 1]);
+});
+test('unlimited shares and storage still record usage', async () => {
+  await db.exec('UPDATE shares SET remain_downloads=null,props=null; UPDATE users SET storage=6 WHERE id=2');
+  ctx.maxStorage = null;
+  try {
+    await save();
+    assert.deepEqual(await ledger(), [12, 1, null, 1, 2, 1]);
+  } finally { ctx.maxStorage = 6; }
+});
+test('a legacy JSON string containing the same share options still allows saving', async () => {
+  await db.exec(`UPDATE shares SET props=to_jsonb('{"writable":true}'::text)`);
+  await save();
+  assert.deepEqual(await ledger(), [6, 1, 1, 1, 2, 1]);
 });
 test('changes to write permissions take effect without waiting for a cache TTL', async () => {
   assert.equal((await shares.infoBundle(1)).share.props.writable, true);
@@ -506,6 +579,90 @@ if (process.env.INCLUDE_PG === '1') {
       await new Promise(resolve => setTimeout(resolve, 10));
     }
     throw Error(`expected ${count} blocked writer(s)`);
+  }
+  async function withShareDatabase(check) {
+    const { withLocalDatabase } = await import('../scripts/fixtures/local-postgres.mjs');
+    await withLocalDatabase(async pg => {
+      for (const file of migrations) {
+        await pg.unsafe(await readFile('migrations/' + file + '.sql', 'utf8')).simple();
+      }
+      await pg.unsafe(`
+        INSERT INTO groups(id,name) VALUES (1,'group');
+        INSERT INTO users(id,email,nick,group_users) VALUES
+          (1,'a@example.invalid','a',1),(2,'b@example.invalid','b',1);
+        INSERT INTO storage_policies(id,name,type) VALUES (1,'bucket','s3');
+        INSERT INTO entities(type,source,size,storage_policy_entities) VALUES (0,'x',6,1);
+        INSERT INTO files(id,type,name,owner_id) VALUES (10,1,'',1),(20,1,'',2);
+        INSERT INTO files(id,type,name,owner_id,size,primary_entity,file_children)
+          VALUES (30,0,'shared.txt',1,6,1,10),(21,1,'sub',2,0,null,20);
+        INSERT INTO file_entities VALUES (30,1,1,6);
+        INSERT INTO shares(id,user_shares,file_shares,remain_downloads) VALUES (1,1,30,2);
+      `).simple();
+      const sql = buildPgSql(pg);
+      const users = new UserRepo(sql), files = new FileRepo(sql), shares = new ShareRepo(sql);
+      const save = (parent, maxStorage) => {
+        const service = new ShareService({ ...ctx, files, users, shares, maxStorage }, {
+          mustResolve: () => files.byId(parent), invalidateDirList: async () => {},
+        });
+        service.resolveShareSource = async () => ({ share: await shares.byId(1), file: await files.byId(30) });
+        return service.saveToMyFiles('share', '', 'cloudreve://my/');
+      };
+      await check(pg, save, users);
+    });
+  }
+  test('calibration while a save waits for its destination cannot erase a debit', () =>
+    withShareDatabase(async (pg, save, users) => {
+      let saving;
+      await pg.begin(async tx => {
+        await tx`SELECT id FROM files WHERE id=20 FOR UPDATE`;
+        saving = save(20, 6);
+        await waitForBlockedWriters(tx, 1);
+        assert.equal(await users.recalcStorage(2), 0);
+      });
+      await saving;
+      assert.equal(Number((await pg`SELECT storage FROM users WHERE id=2`)[0].storage), 6);
+      assert.equal(await users.recalcStorage(2), 6);
+    }));
+  test('a direct download can take the last slot while a save waits for the share lock', () =>
+    withShareDatabase(async (pg, save) => {
+      await pg`UPDATE shares SET remain_downloads=1`;
+      let saving;
+      await pg.begin(async tx => {
+        assert.equal(await new ShareRepo(tx).reserveShareDownload(1), true);
+        saving = assert.rejects(save(20, 6), /Download limit/);
+        await waitForBlockedWriters(tx, 1);
+      });
+      await saving;
+      const [row] = await pg`
+        SELECT storage::int, downloads, remain_downloads, reference_count,
+          (SELECT count(*)::int FROM files WHERE type=0 AND owner_id=2) AS copies
+        FROM users CROSS JOIN shares CROSS JOIN entities WHERE users.id=2
+      `;
+      assert.deepEqual(row, { storage: 0, downloads: 1, remain_downloads: 0, reference_count: 1, copies: 0 });
+    }));
+  for (const [remaining, limit, error] of [[1, 12, /Download limit/], [2, 6, /storage quota/]]) {
+    test(`two saves compete for ${remaining} download(s) and ${limit} bytes`, () =>
+      withShareDatabase(async (pg, save, users) => {
+        let attempts;
+        await pg`UPDATE shares SET remain_downloads=${remaining}`;
+        await pg.begin(async tx => {
+          await tx`SELECT id FROM users WHERE id=2 FOR UPDATE`;
+          attempts = Promise.allSettled([save(20, limit), save(21, limit)]);
+          await waitForBlockedWriters(tx, 2);
+        });
+        const results = await attempts;
+        assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+        assert.match(results.find(r => r.status === 'rejected').reason.message, error);
+        const [row] = await pg`
+          SELECT storage::int, downloads, remain_downloads, reference_count,
+            (SELECT count(*)::int FROM files WHERE type=0 AND owner_id=2) AS copies,
+            (SELECT sum(quota_amount)::int FROM file_entities WHERE quota_owner=2) AS billed
+          FROM users CROSS JOIN shares CROSS JOIN entities WHERE users.id=2
+        `;
+        assert.deepEqual(row, { storage: 6, downloads: 1, remain_downloads: remaining - 1,
+          reference_count: 2, copies: 1, billed: 6 });
+        assert.equal(await users.recalcStorage(2), 6);
+      }));
   }
   test('calibration sees changes committed while waiting for the account lock', async () => {
     const { withLocalDatabase } = await import('../scripts/fixtures/local-postgres.mjs');
