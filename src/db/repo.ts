@@ -3114,21 +3114,22 @@ export class ShareRepo {
    *   - 'already'      已经买过（幂等成功，不重复扣款）
    *   - 'insufficient' 余额不足，什么都没动
    *   - 'payee_missing' 卖方不存在，什么都没动
+   *   - 'stale'        分享已变更或不可用，什么都没动
    */
   async deductForSharePurchase(
     shareId: number,
     buyerId: number,
     sellerId: number,
     amount: number,
-  ): Promise<'ok' | 'already' | 'insufficient' | 'payee_missing'> {
+  ): Promise<'ok' | 'already' | 'insufficient' | 'payee_missing' | 'stale'> {
     if (amount <= 0) return 'ok';
     const rows = (await this.sql(SHARE_PURCHASE_SQL, [
       shareId,
       buyerId,
       sellerId,
       amount,
-    ])) as Array<{ charged: number; payee: number; purchased: number }>;
-    const r = rows[0] ?? { charged: 0, payee: 0, purchased: 0 };
+    ])) as Array<{ charged: number; payee: number; purchased: number; seller_ok: boolean; current_offer: boolean }>;
+    const r = rows[0]!;
     const charged = Number(r.charged);
     const payee = Number(r.payee);
     const purchased = Number(r.purchased);
@@ -3138,13 +3139,11 @@ export class ShareRepo {
       await evictUserCache(sellerId).catch(() => undefined);
       return 'ok';
     }
-    // 什么都没动（charged=0）。三种原因：已经买过（幂等）、余额不足、
-    // 卖方不存在（语句里的 seller_ok 前置条件挡掉了扣款）。按顺序区分。
-    const already = await this.hasPurchased(shareId, buyerId);
-    if (already) return 'already';
-    const seller = await this.sql`SELECT 1 FROM users WHERE id = ${sellerId} LIMIT 1`;
-    if ((seller as unknown[]).length === 0) return 'payee_missing';
-    return 'insufficient';
+    // A concurrent purchase may have committed while we waited for the
+    // buyer lock. Check it on a fresh snapshot, even if the balance is now low.
+    if (await this.hasPurchased(shareId, buyerId)) return 'already';
+    if (!r.current_offer) return 'stale';
+    return r.seller_ok ? 'insufficient' : 'payee_missing';
   }
 
   /**
