@@ -440,5 +440,16 @@ await check('B12 EdgeOne fallback steps stay reachable after a failed deploy ste
   assert.match(retry, /always\(\)/, 'China retry needs always()');
 });
 
+await check('B13 tests job runs native PostgreSQL 17 for the INCLUDE_PG suites', () => {
+  const checks = read('.github/workflows/checks.yml');
+  const tests = jobBlock(checks, 'tests');
+  assert.match(tests, /^    services:\s*$/m, 'tests job missing services block');
+  assert.match(tests, /image:\s*postgres:17@sha256:[0-9a-f]{64}\s*$/m, 'postgres image must stay digest-pinned');
+  assert.match(tests, /^      INCLUDE_PG:\s*'1'\s*$/m);
+  assert.match(tests, /^      REQUIRE_PG:\s*'1'\s*$/m);
+  assert.match(tests, /^      PGPORT:\s*'5432'\s*$/m);
+  assert.match(tests, /^      PGPASSWORD:\s*\S+\s*$/m);
+});
+
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);

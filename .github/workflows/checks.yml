@@ -4,7 +4,8 @@
 # One file, one entry point. Jobs decide what to run from the event type:
 #
 #   push / pull_request / workflow_dispatch
-#     tests            offline unit & contract tests (no build, no deploy)
+#     tests            unit & contract tests with a native PostgreSQL 17 service
+#                      (no build, no deploy)
 #     structure        repo hygiene: references exist, tests registered, syntax
 #     secret-scan      worktree + full history credential scan
 #     privacy          credentials in CI logs, PII in runtime logs, beacons,
@@ -90,6 +91,33 @@ jobs:
     if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    # Native PostgreSQL 17 for the integration suites gated by INCLUDE_PG.
+    # The image is pinned by digest, not only by tag, so the tag cannot be
+    # moved under us and unpinned-image audit findings stay out of the SARIF.
+    services:
+      postgres:
+        image: postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      # test/*.mjs (and archive-write-once) run their native PostgreSQL cases
+      # only when INCLUDE_PG=1. REQUIRE_PG turns an unreachable server into a
+      # failure instead of a silent skip, so a broken service cannot pass CI.
+      INCLUDE_PG: '1'
+      REQUIRE_PG: '1'
+      PGHOST: 127.0.0.1
+      PGPORT: '5432'
+      PGUSER: postgres
+      PGPASSWORD: postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -203,8 +231,8 @@ jobs:
 
       # L1/KV/DB caches and invalidation on writes, policy cache, OneDrive
       # token rotation single-flight, load-balance virtual policies, domain
-      # shard resolution, archive WAL. The last one verifies DB triggers and
-      # skips itself when psql is absent (see the script header).
+      # shard resolution, archive WAL. The last one verifies DB triggers
+      # against the native PostgreSQL service.
       - name: Caches / storage policies / domain shards
         run: |
           npm run test:edge-cache
@@ -245,7 +273,8 @@ jobs:
       # Focused cases under test/ (not wired through package.json scripts):
       # payment ledger / state machine, policy settings, bottom-up deletion,
       # AEAD, HTML cache contract, i18n patch contract, repo hygiene, upstream sync,
-      # Vercel adapter.
+      # Vercel adapter. The job-level INCLUDE_PG/REQUIRE_PG pair also runs each
+      # file's native PostgreSQL section against the service above.
       - name: Focused cases (test/)
         run: |
           set -euo pipefail
