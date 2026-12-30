@@ -2086,6 +2086,80 @@ export class FileRepo {
     return rows.length === 1;
   }
 
+  /** Publish an import batch together. Negative parent IDs refer to folders
+   * planned in this batch. Real IDs are allocated only by the files sequence.
+   * Lock the policy first so concurrent imports see the preceding import's
+   * entities before deciding which object keys need new rows. */
+  async importObjects(args: {
+    ownerId: number; policyId: number; maxStorage: number | null;
+    folders: { temp: number; parent: number; name: string }[];
+    objects: { parent: number; name: string; source: string; size: number }[];
+  }): Promise<FileRow[]> {
+    const { ownerId, policyId, objects, folders } = args;
+    if (!objects.length) return [];
+    const limit = args.maxStorage && args.maxStorage > 0 ? args.maxStorage : null;
+    const [, rows] = await this.sql.transaction([
+      this.sql`SELECT id FROM storage_policies WHERE id = ${policyId} FOR NO KEY UPDATE`,
+      this.sql`
+        WITH items AS (
+          SELECT * FROM jsonb_to_recordset(${JSON.stringify(objects)}::text::jsonb)
+            AS i(parent int, name text, source text, size bigint)
+        ), planned AS MATERIALIZED (
+          SELECT d.*, nextval(pg_get_serial_sequence('files','id'))::int AS id
+          FROM jsonb_to_recordset(${JSON.stringify(folders)}::text::jsonb) AS d(temp int, parent int, name text)
+        ), required AS (
+          SELECT parent FROM items UNION SELECT parent FROM planned
+        ), parents AS (
+          SELECT f.id FROM files f JOIN required r ON r.parent = f.id
+          WHERE f.owner_id = ${ownerId} AND f.type = 1 AND NOT f.is_symbolic
+            AND (f.file_children IS NOT NULL OR f.name = '')
+          ORDER BY f.id FOR SHARE OF f
+        ), existing AS (
+          SELECT e.* FROM entities e JOIN items i ON e.source = i.source
+          WHERE e.storage_policy_entities = ${policyId} AND e.deleted_at IS NULL
+          ORDER BY e.id FOR UPDATE OF e
+        ), ready AS (
+          SELECT sum(size)::bigint AS bytes FROM items
+          HAVING count(*) = count(DISTINCT source)
+            AND EXISTS (SELECT 1 FROM storage_policies WHERE id = ${policyId} AND deleted_at IS NULL)
+            AND NOT EXISTS (SELECT parent FROM required EXCEPT (SELECT id FROM parents UNION ALL SELECT temp FROM planned))
+            AND NOT EXISTS (SELECT 1 FROM existing e JOIN items i USING (source)
+              WHERE e.type <> 0 OR e.upload_session_id IS NOT NULL OR e.reference_count <= 0 OR e.size <> i.size)
+            AND NOT EXISTS (SELECT source FROM existing GROUP BY source HAVING count(*) > 1)
+        ), charged AS (
+          UPDATE users u SET storage = u.storage + r.bytes, updated_at = now()
+          FROM ready r WHERE u.id = ${ownerId} AND u.deleted_at IS NULL
+            AND (${limit}::bigint IS NULL OR u.storage <= ${limit}::bigint - r.bytes)
+          RETURNING u.id
+        ), made_dirs AS (
+          INSERT INTO files (id, type, name, owner_id, file_children, storage_policy_files, props)
+          SELECT d.id, 1, d.name, c.id, COALESCE(p.id, d.parent), ${policyId}, '{}'::jsonb
+          FROM planned d LEFT JOIN planned p ON p.temp = d.parent CROSS JOIN charged c
+        ), retained AS (
+          UPDATE entities e SET reference_count = e.reference_count + 1, updated_at = now()
+          WHERE e.id IN (SELECT id FROM existing) AND EXISTS (SELECT 1 FROM charged)
+          RETURNING e.id, e.source, e.enc_meta
+        ), added AS (
+          INSERT INTO entities (type, source, size, storage_policy_entities, created_by, recycle_options)
+          SELECT 0, i.source, i.size, ${policyId}, c.id, '{}'::jsonb FROM items i CROSS JOIN charged c
+          WHERE NOT EXISTS (SELECT 1 FROM existing e WHERE e.source = i.source)
+          RETURNING id, source, enc_meta
+        ), published AS (
+          INSERT INTO files (type, name, owner_id, file_children, size, storage_policy_files, primary_entity, encrypted, props)
+          SELECT 0, i.name, ${ownerId}, COALESCE(p.id, i.parent), i.size, ${policyId}, e.id, e.enc_meta IS NOT NULL, '{}'::jsonb
+          FROM items i JOIN (SELECT * FROM retained UNION ALL SELECT * FROM added) e USING (source)
+          LEFT JOIN planned p ON p.temp = i.parent
+          RETURNING *
+        ), linked AS (
+          INSERT INTO file_entities (file_id, entity_id, quota_owner, quota_amount)
+          SELECT id, primary_entity, owner_id, size FROM published
+        )
+        SELECT * FROM published
+      `,
+    ]);
+    return (rows as Record<string, unknown>[]).map(normalizeFile);
+  }
+
   async deleteEmptyUpload(id: number, ownerId: number): Promise<void> {
     await this.sql`
       DELETE FROM files WHERE id = ${id} AND owner_id = ${ownerId} AND type = 0
