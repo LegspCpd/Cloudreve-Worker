@@ -3,7 +3,6 @@
  *
  * 使用方：
  *   - src/db/provision.ts（Worker 运行时自举，esbuild 打包进 Worker）
- *   - scripts/db-sync.mjs（构建期备库自动建表）
  *   - scripts/migrate.mjs（开发期手动迁移）
  *   - scripts/test-db-schema-sync.mjs（真机测试 —— 测的就是这份代码）
  *

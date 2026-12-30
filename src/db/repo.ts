@@ -1581,7 +1581,7 @@ export class FileRepo {
     /**
      * 分域部署时由调用方预解析的「满足 metadata 条件的 file_id 集合」。
      *
-     * `metadata` 表在配了 `DATABASE_URL_3` 时会被搬到**元数据域库**，且搬迁
+     * `metadata` 表在配了 `METADATA_DB` 时会被搬到**元数据域库**，且搬迁
      * 完成后 `domainBootstrap` 会 `DELETE FROM metadata` 清空主库侧。而本方法
      * 跑在主库上，原来直接用 `EXISTS (SELECT 1 FROM metadata ...)` 做主库内
      * 的关联 —— 分域之后那个子查询永远查不到东西，**按元数据搜索静默失效**
@@ -3681,10 +3681,7 @@ function normalizeDavAccount(r: Record<string, unknown>): DavAccountRow {
         ? null
         : String(r.uri_secret),
     password: String(r.password ?? ''),
-    options:
-      r.options instanceof Uint8Array
-        ? r.options
-        : new Uint8Array(Buffer.from(String(r.options ?? ''), 'base64')),
+    options: toBytes(r.options),
     owner_id: toNum(r.owner_id),
   };
 }

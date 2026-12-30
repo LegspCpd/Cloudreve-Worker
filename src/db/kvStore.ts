@@ -15,6 +15,7 @@
  * 就近 PG）。CF 部署有 KV 绑定不会走到这里；EdgeOne 部署没有更快的选项。
  */
 import type { Sql } from './index';
+import { oncePerDatabase } from './dbOnce';
 
 /** Workers KV 的用量子集（Cloudreve 全仓只用到了这四个方法）。 */
 export interface KvLike {
@@ -36,35 +37,24 @@ export interface KvLike {
   }>;
 }
 
-// Table readiness is per Sql handle, not process-wide: primary/backup/domain
-// databases are separate targets, and a process-level flag would skip creating
-// key_values on a backup target after the primary already succeeded.
-const readyBySql = new WeakMap<Sql, Promise<void>>();
-
+// Table readiness is per database target (driver + normalized URL), not per
+// process and not per handle: primary/backup/domain databases are separate
+// targets, while Workers postgres.js handles are recreated on every request.
 /** 首次使用时确保表存在（与 0018 迁移同构，幂等）。 */
-async function ensureTable(sql: Sql): Promise<void> {
-  let ready = readyBySql.get(sql);
-  if (!ready) {
-    ready = (async () => {
-      await sql`
-        CREATE TABLE IF NOT EXISTS key_values (
-            key       TEXT PRIMARY KEY,
-            value     TEXT NOT NULL,
-            metadata  TEXT,
-            expire_at TIMESTAMPTZ
-        )
-      `;
-      await sql`
-        CREATE INDEX IF NOT EXISTS idx_key_values_expire ON key_values (expire_at)
-      `;
-    })().catch((err) => {
-      // 失败重置，下次调用重试（DB 暂时不可达时不能永久卡死）
-      readyBySql.delete(sql);
-      throw err;
-    });
-    readyBySql.set(sql, ready);
-  }
-  await ready;
+function ensureTable(sql: Sql): Promise<void> {
+  return oncePerDatabase(sql, async () => {
+    await sql`
+      CREATE TABLE IF NOT EXISTS key_values (
+          key       TEXT PRIMARY KEY,
+          value     TEXT NOT NULL,
+          metadata  TEXT,
+          expire_at TIMESTAMPTZ
+      )
+    `;
+    await sql`
+      CREATE INDEX IF NOT EXISTS idx_key_values_expire ON key_values (expire_at)
+    `;
+  });
 }
 
 export function createDbKv(sql: Sql): KvLike {

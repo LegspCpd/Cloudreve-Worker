@@ -2,7 +2,7 @@
 // normalization, postgres.js COPY streams, Node connection reuse, CLI scripts
 // using neon 1.x `.query()`, and Vercel DB env mapping.
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
@@ -42,6 +42,24 @@ async function bundle(entry, name) {
 try {
   const dbIndex = await bundle('src/db/index.ts', 'db-index.mjs');
   const pgSql = await bundle('src/db/pgSql.ts', 'pg-sql.mjs');
+  // index + dbOnce 必须在同一个 bundle 里（SQL_DB_KEY 是 Symbol，分两次打包会得到不同实例）
+  const combinedEntry = path.join(outDir, 'db-combined-entry.ts');
+  writeFileSync(
+    combinedEntry,
+    `export * from ${JSON.stringify(path.join(ROOT, 'src/db/index.ts'))};\n` +
+      `export * from ${JSON.stringify(path.join(ROOT, 'src/db/dbOnce.ts'))};\n`,
+  );
+  const combinedOut = path.join(outDir, 'db-combined.mjs');
+  await build({
+    entryPoints: [combinedEntry],
+    outfile: combinedOut,
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node20',
+    logLevel: 'silent',
+  });
+  const dbOnce = await import(pathToFileURL(combinedOut).href);
 
   await check('normalizeDbUrl trims quotes and adds missing scheme', () => {
     assert.equal(
@@ -245,9 +263,15 @@ try {
   });
 
   await check('failover and domain handles resolve the driver per URL', () => {
+    const idx = read('src/db/index.ts');
     const shard = read('src/db/shard.ts');
-    assert.ok(shard.includes('sql: sqlForUrl(backupUrl)'));
-    assert.ok(!shard.includes('sqlForUrl(failoverCandidates[backupIndex]!.url, provider)'));
+    // 选库（含 failover）集中在 index.ts 的 resolveActiveDb，getSql 与 resolveDb 共用
+    assert.ok(idx.includes('export function resolveActiveDb(env: Env)'));
+    assert.ok(idx.includes('sql: sqlForUrl(backup.url)'));
+    assert.ok(idx.includes('sql: sqlForUrl(primaryUrl, resolveProvider(env))'));
+    assert.ok(!idx.includes('sqlForUrl(failoverCandidates[backupIndex]!.url, provider)'));
+    assert.ok(shard.includes('resolveActiveDb(env)'));
+    assert.ok(shard.includes('observeSqlForSlot(active.sql, active.index)'));
     assert.ok(shard.includes("domain === 'audit' ? auditDomainUrl(env) : metadataDomainUrl(env)"));
     assert.ok(shard.includes('sql: sqlForUrl(url)'));
   });
@@ -261,10 +285,20 @@ try {
     assert.ok(!rep.includes(".filter((l) => l.length > 0)"));
   });
 
-  await check('kvStore keeps table readiness per Sql handle', () => {
-    const kv = read('src/db/kvStore.ts');
-    assert.ok(kv.includes('new WeakMap<Sql, Promise<void>>()'));
-    assert.ok(!kv.includes('let readyPromise'));
+  await check('runtime DDL readiness is keyed per database target', () => {
+    for (const rel of [
+      'src/db/kvStore.ts',
+      'src/db/auditTables.ts',
+      'src/lib/davLocks.ts',
+      'src/lib/atomicLock.ts',
+      'src/lib/cacheFence.ts',
+    ]) {
+      const src = read(rel);
+      assert.ok(src.includes('oncePerDatabase('), rel);
+      assert.ok(!src.includes('let readyPromise'), rel);
+      assert.ok(!src.includes('let tableReady'), rel);
+      assert.ok(!/let ready: Promise<void> \| null/.test(src), rel);
+    }
   });
 
   await check('CLI scripts use neon 1.x query() and close postgres clients', () => {
@@ -295,6 +329,214 @@ try {
     for (const name of ['VERCEL_DB_PROVIDER', 'VERCEL_AUDIT_DB', 'VERCEL_METADATA_DB']) {
       assert.ok(ci.includes(name), name);
     }
+  });
+  await check('toBytes turns driver Buffers into plain Uint8Arrays that survive JSON cache round-trips', () => {
+    for (const raw of [Buffer.from([1, 2, 3]), new Uint8Array([1, 2, 3])]) {
+      const bytes = dbIndex.toBytes(raw);
+      assert.equal(Object.getPrototypeOf(bytes), Uint8Array.prototype);
+      const revived = dbIndex.toBytes(JSON.parse(JSON.stringify(bytes)));
+      assert.deepEqual(Array.from(revived), [1, 2, 3]);
+    }
+    // Buffer.toJSON shape written by older cache entries must revive too.
+    assert.deepEqual(Array.from(dbIndex.toBytes({ type: 'Buffer', data: [4, 5] })), [4, 5]);
+    assert.deepEqual(Array.from(dbIndex.toBytes('\\x0a0b')), [10, 11]);
+  });
+
+  await check('permission / bytea readers use toBytes instead of base64 fallbacks', () => {
+    assert.ok(read('src/services/context.ts').includes('new BooleanSet(toBytes(group.permissions))'));
+    assert.ok(read('src/services/user.ts').includes('new BooleanSet(toBytes(g.permissions))'));
+    assert.ok(read('src/db/repo.ts').includes('options: toBytes(r.options)'));
+  });
+
+  await check('primaryDatabaseUrl only reads slot 1 and backups keep normalized names', () => {
+    assert.equal(
+      dbIndex.primaryDatabaseUrl({ DATABASE_URL: '"postgres://u:p@h1/db?schema=public"' }),
+      'postgres://u:p@h1/db',
+    );
+    // Hyperdrive-only runtime: DATABASE_URL_2 must stay a backup, not become primary.
+    assert.equal(dbIndex.primaryDatabaseUrl({ DATABASE_URL_2: 'postgres://u:p@h2/db' }), undefined);
+    assert.deepEqual(
+      dbIndex.backupDatabaseUrls({
+        DATABASE_URL_2: '"postgres://u:p@h2/db?pgbouncer=true"',
+        DATABASE_URL_3: 'postgres://u:p@h3/db',
+      }),
+      [
+        { url: 'postgres://u:p@h2/db', name: 'DATABASE_URL_2' },
+        { url: 'postgres://u:p@h3/db', name: 'DATABASE_URL_3' },
+      ],
+    );
+    assert.deepEqual(
+      dbIndex.backupDatabaseUrls({
+        DATABASE_URL: 'postgres://u:p@h1/db',
+        DATABASE_URL_2: 'postgres://u:p@h1/db',
+        DATABASE_URL_3: 'postgres://u:p@h3/db',
+      }),
+      [{ url: 'postgres://u:p@h3/db', name: 'DATABASE_URL_3' }],
+    );
+  });
+
+  await check('isAvailabilityError distinguishes outages from SQL errors', () => {
+    const conn = Object.assign(new Error('too many connections'), { code: '53300' });
+    assert.equal(dbIndex.isAvailabilityError(conn), true);
+    assert.equal(dbIndex.isAvailabilityError(new Error('write CONNECTION_CLOSED h:5432')), true);
+    assert.equal(dbIndex.isAvailabilityError(new Error('Server error (HTTP status 522): x')), true);
+    assert.equal(dbIndex.isAvailabilityError(Object.assign(new Error('x'), { code: '57P01' })), true);
+    assert.equal(dbIndex.isAvailabilityError(Object.assign(new Error('dup'), { code: '23505' })), false);
+    assert.equal(dbIndex.isAvailabilityError(new Error('syntax error at or near "x"')), false);
+    assert.equal(dbIndex.isAvailabilityError(new Error('rate limit 429')), false);
+  });
+
+  await check('observeSql reports outcomes and reports failover-triggering failures only', async () => {
+    const inner = (value, err) => ({
+      then(onf, onr) {
+        const p = err ? Promise.reject(err) : Promise.resolve(value);
+        return p.then(onf, onr);
+      },
+      catch(f) {
+        return (err ? Promise.reject(err) : Promise.resolve(value)).catch(f);
+      },
+      finally(f) {
+        return (err ? Promise.reject(err) : Promise.resolve(value)).finally(f);
+      },
+      get [Symbol.toStringTag]() {
+        return 'Promise';
+      },
+    });
+    const makeBase = (fn) => {
+      const b = ((first, ...rest) => fn(first, rest)) ;
+      b.transaction = async (queries) => queries.map(() => []);
+      return b;
+    };
+    let mode = 'ok';
+    const base = makeBase(() => (mode === 'ok' ? inner([{ ok: 1 }]) : inner(null, mode)));
+    dbIndex.resetPrimaryHealth();
+    const sql = dbIndex.observeSqlForSlot(base, 0);
+    await sql`SELECT 1`;
+    assert.equal(dbIndex.isDegraded(), false);
+    // Availability error on primary → degraded; next success clears it.
+    mode = Object.assign(new Error('gone'), { code: '08006' });
+    await assert.rejects(() => sql`SELECT 1`);
+    assert.equal(dbIndex.isDegraded(), true);
+    mode = 'ok';
+    await sql`SELECT 1`;
+    assert.equal(dbIndex.isDegraded(), false);
+    // SQL errors must not trigger failover, and backup failures never do.
+    dbIndex.resetPrimaryHealth();
+    mode = Object.assign(new Error('dup'), { code: '23505' });
+    await assert.rejects(() => sql`SELECT 1`);
+    assert.equal(dbIndex.isDegraded(), false);
+    const backup = dbIndex.observeSqlForSlot(base, 1);
+    mode = Object.assign(new Error('down'), { code: '08006' });
+    await assert.rejects(() => backup`SELECT 1`);
+    assert.equal(dbIndex.isDegraded(), false);
+  });
+
+  await check('observeSql.transaction unwraps observed queries and reports once', async () => {
+    const reports = [];
+    const received = [];
+    const inner = {
+      marker: 'inner',
+      then(onf, onr) {
+        return Promise.resolve([]).then(onf, onr);
+      },
+      catch(f) {
+        return Promise.resolve([]).catch(f);
+      },
+      finally(f) {
+        return Promise.resolve([]).finally(f);
+      },
+      get [Symbol.toStringTag]() {
+        return 'Promise';
+      },
+    };
+    const base = (() => inner);
+    base.transaction = async (queries) => {
+      received.push(...queries);
+      return queries.map(() => []);
+    };
+    const observed = dbIndex.observeSql(base, (ok) => reports.push(ok));
+    const q = observed`SELECT 1`;
+    assert.notEqual(q, inner);
+    await observed.transaction([q]);
+    assert.equal(received.length, 1);
+    assert.equal(received[0], inner);
+    assert.deepEqual(reports, [true]);
+  });
+
+  await check('oncePerDatabase runs setup once per database across request-scoped handles', async () => {
+    dbOnce.resetOncePerDatabase();
+    const handle = (key) => {
+      const f = () => undefined;
+      if (key) Object.defineProperty(f, dbOnce.SQL_DB_KEY, { value: key });
+      return f;
+    };
+    let same = 0;
+    await dbOnce.oncePerDatabase(handle('pg\0db1'), async () => {
+      same += 1;
+    });
+    await dbOnce.oncePerDatabase(handle('pg\0db1'), async () => {
+      same += 1;
+    });
+    assert.equal(same, 1, 'same database → setup once even for new handles');
+    let other = 0;
+    await dbOnce.oncePerDatabase(handle('pg\0db2'), async () => {
+      other += 1;
+    });
+    assert.equal(other, 1, 'different database → runs its own setup');
+    let retried = 0;
+    const flaky = handle('pg\0db3');
+    await assert.rejects(() =>
+      dbOnce.oncePerDatabase(flaky, async () => {
+        retried += 1;
+        throw new Error('boom');
+      }),
+    );
+    await dbOnce.oncePerDatabase(flaky, async () => {
+      retried += 1;
+    });
+    assert.equal(retried, 2, 'failed setup is retried');
+    let untagged = 0;
+    const fake = () => undefined;
+    await dbOnce.oncePerDatabase(fake, async () => {
+      untagged += 1;
+    });
+    await dbOnce.oncePerDatabase(fake, async () => {
+      untagged += 1;
+    });
+    assert.equal(untagged, 1, 'untagged handles fall back to object identity');
+  });
+
+  await check('postgres.js skips the per-connection type catalog query', async () => {
+    const client = pgSql.createPgClient('postgres://u:p@db.example.com/db');
+    try {
+      assert.equal(client.options.fetch_types, false);
+    } finally {
+      await client.end();
+    }
+    for (const rel of ['scripts/migrate.mjs', 'scripts/seed.mjs', 'scripts/rotate-master-key.mjs']) {
+      assert.ok(read(rel).includes('fetch_types: false'), rel);
+    }
+  });
+
+  await check('scheduled cron runs inside a request PG scope', () => {
+    const idx = read('src/index.ts');
+    assert.ok(idx.includes('async function runInPgScope<T>'));
+    assert.ok(idx.includes('await runInPgScope(async () => {'));
+    assert.ok(idx.includes('await closePgScope(scope)'));
+  });
+
+  await check('audit domain falls back to primary on availability errors', () => {
+    const audit = read('src/db/audit.ts');
+    assert.ok(audit.includes("noteDomainFailure('audit')"));
+    assert.ok(audit.includes('isAvailabilityError(err)'));
+    assert.ok(audit.includes('this.fallback'));
+  });
+
+  await check('db-status probes the real domain env names', () => {
+    const site = read('src/routes/site.ts');
+    assert.ok(site.includes("['audit', 'audit_logs', 'AUDIT_DB']"));
+    assert.ok(site.includes("['metadata', 'metadata', 'METADATA_DB']"));
+    assert.ok(!site.includes("['audit', 'audit_logs', 'DATABASE_URL_2']"));
   });
 } finally {
   rmSync(outDir, { recursive: true, force: true });

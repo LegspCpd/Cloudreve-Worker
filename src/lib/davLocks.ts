@@ -12,6 +12,7 @@
  * （低频，可接受），避免死锁行无限累积。
  */
 import type { Sql } from '../db';
+import { oncePerDatabase } from '../db/dbOnce';
 
 const PREFIX = 'dav_lock:';
 /** PROPFIND 展示用的锁列表缓存（秒）。写操作校验永远读 DB。 */
@@ -42,24 +43,17 @@ export interface DavLockRow {
   expiresAt: number;
 }
 
-let ready: Promise<void> | null = null;
-async function ensureTable(sql: Sql): Promise<void> {
-  if (!ready) {
-    ready = (async () => {
-      await sql`
-        CREATE TABLE IF NOT EXISTS key_values (
-          key TEXT PRIMARY KEY,
-          value TEXT NOT NULL,
-          metadata TEXT,
-          expire_at TIMESTAMPTZ
-        )
-      `;
-    })().catch((e) => {
-      ready = null;
-      throw e;
-    });
-  }
-  await ready;
+function ensureTable(sql: Sql): Promise<void> {
+  return oncePerDatabase(sql, async () => {
+    await sql`
+      CREATE TABLE IF NOT EXISTS key_values (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        metadata TEXT,
+        expire_at TIMESTAMPTZ
+      )
+    `;
+  });
 }
 
 function lockKey(token: string): string {

@@ -16,6 +16,7 @@ import { URI } from './uri';
 import { MetadataSharedOwner, MetadataSharedRedirect } from '../lib/sysmeta';
 import { avatarContentType, avatarExtension, storedAvatarContentType } from '../lib/avatarType';
 import type { GroupRow, StoragePolicyRow, UserRow, UserWithGroup } from '../db/types';
+import { toBytes } from '../db';
 import { BooleanSet, FileType, GroupPermission } from '../lib/boolset';
 import {
   AppError,
@@ -397,9 +398,7 @@ export class UserService {
     }
 
     if (g) {
-      const perms = g.permissions instanceof Uint8Array
-        ? new BooleanSet(g.permissions)
-        : BooleanSet.fromBase64(g.permissions as unknown as string);
+      const perms = new BooleanSet(toBytes(g.permissions));
       res.group = {
         id: this.ctx.codec.encodeGroupID(g.id),
         name: g.name,

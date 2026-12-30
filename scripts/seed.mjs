@@ -61,7 +61,8 @@ function loadProvider(url) {
   const explicit = (process.env.DB_PROVIDER || loadDevVars().DB_PROVIDER || '')
     .trim()
     .toLowerCase();
-  if (explicit === 'neon' || explicit === 'postgres') return explicit;
+  if (explicit === 'neon') return 'neon';
+  if (explicit === 'postgres' || explicit === 'postgresql' || explicit === 'pg') return 'postgres';
   return /neon\.tech|neon\.build/i.test(url) ? 'neon' : 'postgres';
 }
 
@@ -82,7 +83,7 @@ function makeSql(url, provider) {
     sql.end = async () => {};
     return sql;
   }
-  const options = { max: 1, idle_timeout: 20, connect_timeout: 15, prepare: false, onnotice: () => {} };
+  const options = { max: 1, idle_timeout: 20, connect_timeout: 15, prepare: false, fetch_types: false, onnotice: () => {} };
   try {
     const u = new URL(url);
     const local = ['localhost', '127.0.0.1', '::1', '0.0.0.0', '[::1]'].includes(u.hostname);

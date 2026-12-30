@@ -496,7 +496,7 @@ adminContentRoutes.post('/file', async (c) => {
   const orderCol = orderColumn(body.order_by, ['id', 'name', 'size', 'created_at', 'updated_at']);
   const orderDir = orderDirection(body.order_direction);
 
-  // 「按元数据筛选」：metadata 在分域库（DATABASE_URL_3）时不能跨库
+  // 「按元数据筛选」：metadata 在分域库（METADATA_DB）时不能跨库
   // EXISTS 子查询 —— 先在元数据域里解析出命中的 file_id 集合，再以
   // `f.id = ANY(...)` 参与主库查询。域不可用/未启用时该条件按空集处理。
   let metadataFileIds: number[] | null = null;

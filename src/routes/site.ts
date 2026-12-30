@@ -253,7 +253,7 @@ function listKvBindings(env: unknown): string[] {
  * 这里同时读取 `env` 上的**绑定**。关键区别（很多人在这里踩坑）：
  *   - Cloudflare 面板「变量和机密」= **运行时**，Worker 这里能读到；
  *   - GitHub Secrets / Workers Builds 构建环境变量 = **构建期**，
- *     只有构建脚本（db:sync / deploy）能读，Worker 运行时读不到。
+ *     只有构建脚本（deploy / migrate / seed）能读，Worker 运行时读不到。
  *   要让运行时看到 N 个库，必须在**面板**里配齐 DATABASE_URL_2..5
  *   （或走 deploy.mjs 的 `wrangler secret put`，它写的也是运行时机密）。
  */
@@ -300,13 +300,13 @@ siteRoutes.get('/db-status', async (c) => {
       urls.length <= 1
         ? 'Worker 运行时只看到 1 个数据库。面板「变量和机密」里需要同时配 DATABASE_URL_2..5（构建期变量运行时读不到）。'
         : failover
-          ? `运行时看到 ${urls.length} 个库（1 主 + ${backups.length} 备），已开启故障切换。备库平时不接流量，每次构建由 CI 全量同步。`
-          : `运行时看到 ${urls.length} 个库（1 主 + ${backups.length} 备）。备库平时不接流量，每次构建由 CI 全量同步；主库挂了要临时接管需设 DB_FAILOVER=1。`,
+          ? `运行时看到 ${urls.length} 个库（1 主 + ${backups.length} 备），已开启故障切换：主库出现可用性错误并进入 30s 降级窗口时切到第一个备库（备库数据需自行保持同步）。`
+          : `运行时看到 ${urls.length} 个库（1 主 + ${backups.length} 备）。备库平时不接流量（本版本不内置主备自动同步）；主库挂了要临时接管需设 DB_FAILOVER=1。`,
   });
 });
 
 /**
- * 探测两个分域库（_2=审计日志、_3=元数据）的运行时状态。
+ * 探测两个分域库（AUDIT_DB=审计日志、METADATA_DB=元数据）的运行时状态。
  *
  * 每个 domain 报告：解析到的句柄指向哪个库、是否已降级回主库、表是否存在、
  * 行数、以及建表/搬迁的 KV 标记。任一步出错只把错误字符串写进结果，
@@ -316,9 +316,12 @@ async function domainStatus(env: import('../env').Env): Promise<unknown[]> {
   const { resolveDomainHandle } = await import('../db/shard');
   const out: unknown[] = [];
   // 表名来自这份固定清单（不是用户输入），直接拼进 SQL 是安全的。
+  // 环境变量名与 db/shard.ts 的 DOMAIN_SOURCE 一致（早期文档写过 _2/_3，
+  // 但分域库实际读的是 AUDIT_DB / METADATA_DB；这里曾漏改，导致配了
+  // 分域库也显示 configured:false）。
   for (const [domain, table, source] of [
-    ['audit', 'audit_logs', 'DATABASE_URL_2'],
-    ['metadata', 'metadata', 'DATABASE_URL_3'],
+    ['audit', 'audit_logs', 'AUDIT_DB'],
+    ['metadata', 'metadata', 'METADATA_DB'],
   ] as const) {
     const raw = (env as unknown as Record<string, string | undefined>)[source]?.trim();
     if (!raw) {

@@ -24,6 +24,7 @@
  *   await writeCache(data);
  */
 import type { Sql } from '../db';
+import { oncePerDatabase } from '../db/dbOnce';
 
 const generations = new Map<string, number>();
 
@@ -45,27 +46,20 @@ function dbRowName(domain: string): string {
   return `cache_gen:${domain}`;
 }
 
-let tableReady: Promise<void> | null = null;
 /**
  * 防御性建表。`site_state` 由 0013 迁移创建，但已部署的库可能没重跑迁移；
- * 少一张表就让缓存失效 500 不值得。只在首次调用时执行一次。
+ * 少一张表就让缓存失效 500 不值得。每个数据库每个 isolate 只执行一次。
  */
-async function ensureSiteState(sql: Sql): Promise<void> {
-  if (!tableReady) {
-    tableReady = (async () => {
-      await sql`
-        CREATE TABLE IF NOT EXISTS site_state (
-          name TEXT PRIMARY KEY,
-          value TEXT NOT NULL DEFAULT '',
-          updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-        )
-      `;
-    })().catch((e) => {
-      tableReady = null;
-      throw e;
-    });
-  }
-  await tableReady;
+function ensureSiteState(sql: Sql): Promise<void> {
+  return oncePerDatabase(sql, async () => {
+    await sql`
+      CREATE TABLE IF NOT EXISTS site_state (
+        name TEXT PRIMARY KEY,
+        value TEXT NOT NULL DEFAULT '',
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )
+    `;
+  });
 }
 
 /** 读 DB 版本号；行不存在视为 0（与进程内初值一致）。 */

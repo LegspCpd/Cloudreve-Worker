@@ -208,6 +208,10 @@ export function createPgClient(url: string, options: PgClientOptions = {}): PgCl
     // Supabase 事务池化（6543）、Prisma pooled、PgBouncer 等不支持
     // 命名预处理语句，必须关掉。
     prepare: false,
+    // 本库只用内置类型（无 enum / domain / 自定义复合类型），不需要 postgres.js
+    // 在建连时多跑一次 pg_type 目录查询来发现自定义类型 —— Workers 上句柄是
+    // 每请求新建的，这一次往返会摊到每个请求上；Node 池下也省掉建连开销。
+    fetch_types: false,
     ...(ssl ? { ssl } : {}),
     // JSON 参数沿用 Neon 的约定，在仓库层已经序列化为文本。
     // postgres.js 对推断出的 json/jsonb 参数默认再次 stringify，

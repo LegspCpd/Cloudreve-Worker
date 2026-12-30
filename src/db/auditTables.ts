@@ -12,8 +12,7 @@
  * 迁移照常负责索引/回填，这里只保证表壳存在，让核心路径不因缺表而整体失效。
  */
 import type { Sql } from './index';
-
-let readyPromise: Promise<void> | null = null;
+import { oncePerDatabase } from './dbOnce';
 
 async function createAll(sql: Sql): Promise<void> {
   await sql`
@@ -39,15 +38,9 @@ async function createAll(sql: Sql): Promise<void> {
   `;
 }
 
-/** 首次调用时建表（幂等、按 isolate 记忆）；失败会重置以便下次重试。 */
+/** 首次调用时建表（幂等、按数据库目标记忆）；失败会重置以便下次重试。 */
 export function ensureAuditTables(sql: Sql): Promise<void> {
-  if (!readyPromise) {
-    readyPromise = createAll(sql).catch((err) => {
-      readyPromise = null;
-      throw err;
-    });
-  }
-  return readyPromise;
+  return oncePerDatabase(sql, () => createAll(sql));
 }
 
 /** 是否为「表不存在」类错误（Postgres 42P01 undefined_table）。 */

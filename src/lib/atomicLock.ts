@@ -16,27 +16,21 @@
  * 这里显式建一次，保证 CF 上没用过 KV 兜底时也能用。
  */
 import type { Sql } from '../db';
+import { oncePerDatabase } from '../db/dbOnce';
 
 const LOCK_TTL_SEC = 1800;
 
-let ready: Promise<void> | null = null;
-async function ensureTable(sql: Sql): Promise<void> {
-  if (!ready) {
-    ready = (async () => {
-      await sql`
-        CREATE TABLE IF NOT EXISTS key_values (
-          key TEXT PRIMARY KEY,
-          value TEXT NOT NULL,
-          metadata TEXT,
-          expire_at TIMESTAMPTZ
-        )
-      `;
-    })().catch((e) => {
-      ready = null;
-      throw e;
-    });
-  }
-  await ready;
+function ensureTable(sql: Sql): Promise<void> {
+  return oncePerDatabase(sql, async () => {
+    await sql`
+      CREATE TABLE IF NOT EXISTS key_values (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        metadata TEXT,
+        expire_at TIMESTAMPTZ
+      )
+    `;
+  });
 }
 
 /** 读当前锁持有者；已过期的锁视为无锁。 */
@@ -58,7 +52,7 @@ export async function acquireLock(sql: Sql, key: string, token: string): Promise
   await ensureTable(sql);
   const rows = (await sql`
     INSERT INTO key_values (key, value, expire_at)
-    VALUES (${key}, ${token}, now() + (${LOCK_TTL_SEC} || ' seconds')::interval)
+    VALUES (${key}, ${token}, now() + make_interval(secs => ${LOCK_TTL_SEC}))
     ON CONFLICT (key) DO UPDATE SET
       value = EXCLUDED.value,
       expire_at = EXCLUDED.expire_at

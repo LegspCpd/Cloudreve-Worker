@@ -11,17 +11,19 @@ export interface Env {
    */
   DATABASE_URL: string;
   /**
-   * 备库连接串（可选，你自己在 Neon 建好后填）。取值形如
+   * 备库连接串（可选，自己建好后填）。取值形如
    * `postgresql://...:...@ep-yyy.aws.neon.tech/cloudreve?sslmode=require`。
    *
-   * 语义见 `db/replicate.ts`：
-   *   - 请求**只打主库**，备库绝不承接业务流量；
-   *   - 「每次构建全量同步」= CI 里的 `npm run db:sync` 逐表
-   *     `COPY TO/FROM STDOUT`，把主库整库灌进全部备库；
-   *   - 主库不可用时（可用 `DB_FAILOVER=1` 打开）自动切到第一个能连上的备库。
+   * 语义：
+   *   - 正常情况下请求**只打主库**，备库不接业务流量；
+   *   - 本版本**不再内置构建期全量同步**（`scripts/db-sync.mjs` 已移除），
+   *     备库数据需自行用 pg_dump / 逻辑复制等工具维护；日常配置备份走 Worker
+   *     每日快照（`services/backup.ts` → R2）；
+   *   - 主库发生可用性错误且设了 `DB_FAILOVER=1` 时，30s 降级窗口内切到
+   *     第一个备库（最后一个备库只作冷备，不参与切换）。
    *
-   * ⚠️ **不要**把备库配成可写并同时打开故障切换：切换期间写到备库的数据
-   * 会在下次全量同步时被主库内容覆盖掉。备库是**冷备**，不是双活。
+   * ⚠️ 备库是**冷备**，不是双活：切换期间写到备库的数据不会自动回到主库，
+   * 主库恢复后需要人工核对同步。
    */
   DATABASE_URL_2?: string;
   DATABASE_URL_3?: string;
@@ -56,8 +58,8 @@ export interface Env {
    */
   HYPERDRIVE?: { connectionString: string };
   /**
-   * 全量同步时是否跳过这些表（逗号分隔）。缺省用 `replicate.ts` 的内置
-   * 默认值。一般不需要配。
+   * 全量同步（`db/replicate.ts` 的 `syncDatabases`，需自行调用）时跳过这些表
+   * （逗号分隔）。缺省用 `replicate.ts` 的内置默认值。一般不需要配。
    */
   DB_SYNC_SKIP?: string;
   /**

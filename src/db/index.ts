@@ -10,7 +10,7 @@
  *
  * 驱动返回格式有差异，读取路径统一过 `toNum()` / `toBytes()`：
  *   1. BIGINT 可能以 **字符串** 返回（避免 JSON 精度丢失）；
- *   2. BYTEA 可能是十六进制字符串（`\x0102`）或 Uint8Array。
+ *   2. BYTEA 返回的是 Buffer（或其 JSON 化形状），统一归一成普通 Uint8Array。
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { neon, neonConfig } from '@neondatabase/serverless';
@@ -23,8 +23,8 @@ import type { Env } from '../env';
  *   - `neon`：`@neondatabase/serverless` 的 HTTP 驱动，一次查询一次 fetch，
  *     无需连接池，是 Neon 上最快的路径（也是本项目原本的行为）。
  *   - `postgres`：postgres.js（有专门的 `workerd` 构建），走标准 PostgreSQL
- *     线协议。Supabase / CockroachDB / Xata（Postgres）/ Prisma Postgres /
- *     Railway / Render / 自建 Postgres 都用它。
+ *     线协议。Supabase / Xata（Postgres）/ Prisma Postgres / PlanetScale
+ *     Postgres / Railway / Render / 自建 Postgres 都用它。
  *
  * 两者共用同一套 SQL 与迁移 —— 整个数据层是 PostgreSQL 方言，换驱动不改查询。
  */
@@ -201,7 +201,7 @@ export const MAX_DATABASES = 5;
  * 长连接客户端缓存（**仅**给 Neon 与 Worker 之外的 CLI 用）。
  *
  * `neon()` 是无状态的 HTTP 驱动，每次查询一次 fetch，缓存它只为少建对象；
- * `migrate` / `seed` / `db-sync` 这类脚本没有「请求」概念，缓存 TCP 连接也安全。
+ * `migrate` / `seed` / `db:rotate-key` 这类脚本没有「请求」概念，缓存 TCP 连接也安全。
  *
  * ⚠️ **postgres.js 在 Worker 请求内绝不能进这个缓存**：它用的是
  * `cloudflare:sockets` 的 TCP socket，socket 绑定创建它的那个请求的 I/O 上下文，
@@ -211,6 +211,27 @@ export const MAX_DATABASES = 5;
  * 下面的 `pgScope`，随请求创建、随请求关闭。
  */
 const clients = new Map<string, Sql>();
+
+/**
+ * 隐藏属性：记录这个 `Sql` 句柄连的是哪个数据库（驱动 + 归一化连接串）。
+ *
+ * 运行期 DDL 兜底（`key_values` / `site_state` / 审计状态表）需要「每个库
+ * 每个 isolate 只准备一次」：只按对象身份记（WeakMap）会在 Workers 上失效
+ * —— postgres.js 的请求级句柄每请求新建，导致每个请求都重跑一遍
+ * `CREATE TABLE IF NOT EXISTS`；只按模块级标记记又会漏掉主备切换后的新库。
+ * 以连接目标为键同时满足两者。
+ */
+export const SQL_DB_KEY = Symbol('cloudreve.sql.dbKey');
+
+/** 取 `Sql` 句柄的连接目标键；手工构造的假句柄（测试）返回 null。 */
+export function sqlDbKey(sql: Sql): string | null {
+  const v = (sql as unknown as { [SQL_DB_KEY]?: unknown })[SQL_DB_KEY];
+  return typeof v === 'string' && v.length > 0 ? v : null;
+}
+
+function tagSqlHandle(sql: Sql, key: string): void {
+  Object.defineProperty(sql, SQL_DB_KEY, { value: key, enumerable: false, configurable: true });
+}
 
 // ---------------------------------------------------------------------------
 // 请求级 PG 作用域
@@ -327,6 +348,7 @@ export function sqlForUrl(url: string, provider?: DbProvider): Sql {
     sql.copyInText = async (query, data) => {
       await raw.query(`${query}\n${data}\\.\n`, []);
     };
+    tagSqlHandle(sql, key);
     clients.set(key, sql);
     return sql;
   }
@@ -338,6 +360,7 @@ export function sqlForUrl(url: string, provider?: DbProvider): Sql {
     if (hit) return hit.sql;
     const client = createPgClient(normalized, { max: 1 });
     const sql = buildPgSql(client);
+    tagSqlHandle(sql, key);
     scope.conns.set(key, { client, sql });
     return sql;
   }
@@ -347,6 +370,7 @@ export function sqlForUrl(url: string, provider?: DbProvider): Sql {
   if (cached) return cached;
   const max = needsRequestPgScope() ? 1 : 5;
   const sql = buildPgSql(createPgClient(normalized, { max }));
+  tagSqlHandle(sql, key);
   clients.set(key, sql);
   return sql;
 }
@@ -370,8 +394,16 @@ export function databaseUrls(env: Env): string[] {
   return out;
 }
 
+/**
+ * 主库连接串（只看 `DATABASE_URL` 槽位）。
+ *
+ * 不能取「第一个非空槽位」：只配 Hyperdrive 不配 DATABASE_URL 时，第一个
+ * 非空槽位其实是 `DATABASE_URL_2`（备库），会被误当成主库、同时让备库
+ * 列表把 `_2` 当成「与主库重复」吞掉。
+ */
 export function primaryDatabaseUrl(env: Env): string | undefined {
-  return databaseUrls(env)[0];
+  const v = normalizeDbUrl((env as unknown as Record<string, string | undefined>).DATABASE_URL ?? '');
+  return v || undefined;
 }
 
 /** 分域库连接串（按环境变量名取，不做压缩对齐——_2 就是日志域，_3 就是元数据域）。 */
@@ -410,29 +442,280 @@ export interface BackupDb {
  * 冷备库列表（不含主库），按 `DATABASE_URL_2..5` 顺序。
  *
  * **除最后一个外都可作 failover 目标**（shard 负责跳过最后一个）；
- * 同步目标是全部 —— 最后一个也保持整库拷贝，只是平时不接流量。
+ * 逐个槽位读取而不是对 `databaseUrls()` 做 slice：主库槽位为空（只配
+ * Hyperdrive）时 `_2` 仍然是备库，且名称与归一化后的连接串保持一致
+ * （之前先 trim 建表、再拿归一化串去查，带引号/ORM 参数的库会丢名字）。
  */
 export function backupDatabaseUrls(env: Env): BackupDb[] {
-  const names = new Map<string, string>();
+  const primary = primaryDatabaseUrl(env);
+  const seen = new Set<string>(primary ? [primary] : []);
+  const raw = env as unknown as Record<string, string | undefined>;
+  const out: BackupDb[] = [];
   for (const name of DB_SECRET_NAMES.slice(1)) {
-    const v = (env as unknown as Record<string, string | undefined>)[name]?.trim();
-    if (v) names.set(v, name);
+    const url = normalizeDbUrl(raw[name] ?? '');
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    out.push({ url, name });
   }
-  return databaseUrls(env)
-    .slice(1)
-    .map((u) => ({ url: u, name: names.get(u) ?? 'DATABASE_URL_?' }));
+  return out;
 }
 
 /**
  * 故障切换是否开启。`DB_FAILOVER=1` / `true` / `yes` 视为开启。
- * 缺省关闭 —— 主库挂了直接报错，比「静默写到备库、下次同步被覆盖」安全。
+ * 缺省关闭 —— 主库挂了直接报错，比「静默写到备库」安全。
  */
 export function failoverEnabled(env: Env): boolean {
   return /^(1|true|yes)$/i.test(env.DB_FAILOVER?.trim() ?? '');
 }
 
+// ---------------------------------------------------------------------------
+// 主库健康 / 故障切换
+//
+// 之前 noteDbFailure / noteDbSuccess 只定义、从未被调用：切到备库的前提
+// `primaryDownUntil` 永远为 0，`DB_FAILOVER=1` 实际上从不生效。现在由每个
+// 查询的结果统一上报（见 observeSqlForSlot）：只有「可用性错误」（连不上 /
+// 网关 5xx / 连接被池化器回收）才算主库挂了；SQL 语法/约束/缺表等业务错误
+// 不会触发切换，且下一次成功的查询会立刻取消降级窗口。
+// ---------------------------------------------------------------------------
+
+const HEALTH_TTL_MS = 30_000;
+let primaryDownUntil = 0;
+
+/** 测试 / 手动恢复用：清掉主库降级状态。 */
+export function resetPrimaryHealth(): void {
+  primaryDownUntil = 0;
+}
+
+/** 记录一次数据库失败：只有主库（index 0）的可用性失败才进入降级窗口。 */
+export function noteDbFailure(index: number): void {
+  if (index !== 0) return;
+  primaryDownUntil = Date.now() + HEALTH_TTL_MS;
+}
+
+/** 记录一次数据库成功：主库恢复 → 立刻取消降级窗口。 */
+export function noteDbSuccess(index: number): void {
+  if (index !== 0) return;
+  primaryDownUntil = 0;
+}
+
+/** 当前是否处于降级状态（诊断 / 健康检查端点用）。 */
+export function isDegraded(): boolean {
+  return Date.now() < primaryDownUntil;
+}
+
 /**
- * 取当前 env 对应的 SQL 客户端（主库）。
+ * 是否是「数据库不可用」类错误（值得触发故障切换）。
+ *
+ * 与 `isTransientError` 的区别：不包含 429（限流时切到另一个库只会把限流
+ * 压力转移过去）、不包含任意 `TypeError`（可能是代码 bug）。只认连接层失败：
+ *   - Neon 网关 5xx（`Server error (HTTP status 520)`）与 fetch 网络异常；
+ *   - PostgreSQL SQLSTATE：08xxx 连接异常、53xxx 资源耗尽（连接数满）、
+ *     57P01-57P03 管理员关停 / 启动中、40001 串行化失败、40P01 死锁；
+ *   - postgres.js 连接错误码（CONNECTION_CLOSED / CONNECT_TIMEOUT / TLS…）；
+ *   - 跨边界序列化后丢原型、但 message 里带网络/连接字样的错误。
+ */
+export function isAvailabilityError(err: unknown): boolean {
+  if (!err) return false;
+  if (isUpstream5xxError(err)) return true;
+  const obj = err as { code?: unknown; errno?: unknown; cause?: { code?: unknown } };
+  const rawCode = obj.code ?? obj.errno ?? obj.cause?.code;
+  const code = typeof rawCode === 'string' ? rawCode.toUpperCase() : '';
+  if (code) {
+    if (/^(?:08|53)/.test(code)) return true;
+    if (/^(?:40001|40P01|57P0[123])$/.test(code)) return true;
+    if (
+      /^(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|ENOTFOUND|EHOSTUNREACH|EAI_AGAIN|CONNECTION_CLOSED|CONNECTION_ENDED|CONNECTION_DESTROYED|CONNECT_TIMEOUT|CONNECTION_TIMEOUT|CONNECTION_FAILED|TLS_HANDSHAKE_FAILED)$/.test(
+        code,
+      )
+    ) {
+      return true;
+    }
+  }
+  const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  if (!msg) return false;
+  if (/HTTP status 5\d\d/i.test(msg)) return true;
+  return /fetch failed|ECONNRESET|ECONNREFUSED|ETIMEDOUT|socket hang up|CONNECTION_CLOSED|CONNECTION_ENDED|CONNECT_TIMEOUT|TLS handshake|i\/o timeout/i.test(
+    msg,
+  );
+}
+
+/** 解析结果（原始句柄，未经 observeSql 包装）。 */
+export interface ResolvedDbHandle {
+  sql: Sql;
+  /** 0 = 主库；1 = 第一个备库（仅 failover 时）。 */
+  index: number;
+  /** 环境变量名（诊断用）。 */
+  source: string;
+  /** 是否处于降级（已切到备库）。 */
+  degraded: boolean;
+}
+
+/**
+ * 解析本次请求该用哪个库的原始句柄。
+ *
+ * 正常路径只做一次 URL 归一化 + 缓存查表；备库列表只在「已处于降级窗口
+ * 且开了 DB_FAILOVER」时才解析 —— 单库部署的热路径不会多扫 `_2.._5`。
+ */
+export function resolveActiveDb(env: Env): ResolvedDbHandle {
+  const primaryUrl = primaryRuntimeUrl(env);
+  if (!primaryUrl) throw new Error('DATABASE_URL is not configured');
+  if (Date.now() < primaryDownUntil && failoverEnabled(env)) {
+    // 候选：除最后一个以外的备库（最后一个只作冷备，不接流量）。
+    const candidates = backupDatabaseUrls(env).slice(0, -1);
+    if (candidates.length > 0) {
+      const backup = candidates[0]!;
+      return {
+        // 驱动按备库 URL 单独解析：主库 Neon + 备库标准 PG（或反之）都能用。
+        sql: sqlForUrl(backup.url),
+        index: 1,
+        source: backup.name,
+        degraded: true,
+      };
+    }
+  }
+  return {
+    sql: sqlForUrl(primaryUrl, resolveProvider(env)),
+    index: 0,
+    source: 'DATABASE_URL',
+    degraded: false,
+  };
+}
+
+/** 查询结果上报回调：ok=false 时带原始错误。 */
+export type SqlOutcomeReporter = (ok: boolean, err?: unknown) => void;
+
+const OBSERVED_INNER = Symbol('cloudreve.sql.innerQuery');
+
+/**
+ * 包在真实查询外面的可等待对象：只观察 settle 结果，不改惰性语义。
+ *
+ * 不能简单地对 NeonQueryPromise / PgQuery 调用 `.then()` 去挂观察——那会
+ * 立刻触发执行，破坏 `sql.transaction([...])` 的批处理语义。
+ */
+class ObservedQuery<T> implements SqlQuery<T> {
+  readonly [OBSERVED_INNER]: SqlQuery<T>;
+
+  constructor(inner: SqlQuery<T>, private readonly report: SqlOutcomeReporter) {
+    this[OBSERVED_INNER] = inner;
+  }
+
+  get text(): string | undefined {
+    return this[OBSERVED_INNER].text;
+  }
+
+  get values(): readonly unknown[] | undefined {
+    return this[OBSERVED_INNER].values;
+  }
+
+  private settled(): Promise<T[]> {
+    return this[OBSERVED_INNER].then(
+      (rows) => {
+        this.report(true);
+        return rows;
+      },
+      (err) => {
+        this.report(false, err);
+        throw err;
+      },
+    );
+  }
+
+  then<TResult1 = T[], TResult2 = never>(
+    onfulfilled?: ((value: T[]) => TResult1 | PromiseLike<TResult1>) | null,
+    onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+  ): Promise<TResult1 | TResult2> {
+    return this.settled().then(onfulfilled, onrejected);
+  }
+
+  catch<TResult = never>(
+    onrejected?: ((reason: unknown) => TResult | PromiseLike<TResult>) | null,
+  ): Promise<T[] | TResult> {
+    return this.settled().catch(onrejected);
+  }
+
+  finally(onfinally?: (() => void) | null): Promise<T[]> {
+    return this.settled().finally(onfinally);
+  }
+
+  get [Symbol.toStringTag](): string {
+    return 'Promise';
+  }
+}
+
+/**
+ * 给 `Sql` 句柄套一层结果观察（保持所有查询/事务的返回值与惰性不变）。
+ *
+ * - 单条查询：按 settle 结果上报；
+ * - `transaction(queries)`：先把本包装生成的查询解包回驱动原始查询对象
+ *   （Postgres 驱动要 `instanceof PgQuery`、Neon 要 `NeonQueryPromise`），
+ *   整批成功/失败只上报一次；
+ * - `copyOutText` / `copyInText` 同样上报。
+ */
+export function observeSql(base: Sql, report: SqlOutcomeReporter): Sql {
+  const callBase = base as unknown as (
+    first: TemplateStringsArray | string,
+    ...rest: unknown[]
+  ) => SqlQuery;
+  const observed = ((first: TemplateStringsArray | string, ...rest: unknown[]) =>
+    new ObservedQuery(callBase(first, ...rest), report)) as unknown as Sql;
+  const key = sqlDbKey(base);
+  if (key) tagSqlHandle(observed, key);
+
+  observed.transaction = async <T = Record<string, unknown>>(
+    queries: readonly SqlQuery<T>[],
+  ): Promise<T[][]> => {
+    const inner = queries.map((q) => {
+      const unwrapped = (q as unknown as { [OBSERVED_INNER]?: SqlQuery<T> })[OBSERVED_INNER];
+      return unwrapped ?? q;
+    });
+    try {
+      const out = await base.transaction(inner);
+      report(true);
+      return out as T[][];
+    } catch (err) {
+      report(false, err);
+      throw err;
+    }
+  };
+
+  if (base.copyOutText) {
+    const copyOut = base.copyOutText.bind(base);
+    observed.copyOutText = async (query) => {
+      try {
+        const text = await copyOut(query);
+        report(true);
+        return text;
+      } catch (err) {
+        report(false, err);
+        throw err;
+      }
+    };
+  }
+  if (base.copyInText) {
+    const copyIn = base.copyInText.bind(base);
+    observed.copyInText = async (query, data) => {
+      try {
+        await copyIn(query, data);
+        report(true);
+      } catch (err) {
+        report(false, err);
+        throw err;
+      }
+    };
+  }
+  return observed;
+}
+
+/** 按库槽位（0=主库）生成上报回调并包装句柄。 */
+export function observeSqlForSlot(base: Sql, index: number): Sql {
+  return observeSql(base, (ok, err) => {
+    if (ok) noteDbSuccess(index);
+    else if (isAvailabilityError(err)) noteDbFailure(index);
+  });
+}
+
+/**
+ * 取当前 env 对应的 SQL 客户端（主库，已带故障切换与健康上报）。
  *
  * 免费档 Neon 在并发突发时会回 5xx（实测并发 6 路 x 24 请求有 14 个失败，
  * 状态码 520 / 522 / 525 混杂，最长一次耗了 122 秒），用户侧表现为
@@ -453,11 +736,9 @@ export function failoverEnabled(env: Env): boolean {
  * 不需要按库分别安装。
  */
 export function getSql(env: Env): Sql {
-  const provider = resolveProvider(env);
-  const url = primaryRuntimeUrl(env);
-  if (!url) throw new Error('DATABASE_URL is not configured');
-  setDefaultProvider(provider);
-  return sqlForUrl(url, provider);
+  const active = resolveActiveDb(env);
+  setDefaultProvider(resolveProvider(env));
+  return observeSqlForSlot(active.sql, active.index);
 }
 
 /**
@@ -645,10 +926,25 @@ export function toNumOrNull(v: unknown): number | null {
   return toNum(v);
 }
 
-/** 把 bytea 列归一化成 Uint8Array。 */
+/**
+ * 把 bytea 列归一化成**普通 Uint8Array**。
+ *
+ * ⚠️ 两个驱动的 bytea 解析器返回的都是 `Buffer`（继承自 Uint8Array，但重写了
+ * `toJSON`，`JSON.stringify` 出来是 `{"type":"Buffer","data":[...]}` 而不是
+ * `{"0":..,"1":..}`）。此前直接原样返回 Buffer，结果写进 KV / colo / Runtime
+ * Cache 的用户组行在 JSON 往返后 `permissions` 变成 Buffer 对象，复活时按
+ * 「数字键对象」解析得到空字节集 —— 权限位静默清空。这里统一复制成普通
+ * Uint8Array（JSON 序列化就是数字键），并兼容旧缓存里 `{type:'Buffer',data}`
+ * 的形状，读到旧缓存也能自愈。
+ */
 export function toBytes(v: unknown): Uint8Array {
   if (!v) return new Uint8Array(0);
-  if (v instanceof Uint8Array) return v;
+  if (v instanceof Uint8Array) {
+    // Plain Uint8Array (incl. cross-realm ones whose prototype differs) is
+    // safe to use as-is once we know it is not a Buffer-like subclass.
+    if (Object.getPrototypeOf(v) === Uint8Array.prototype) return v;
+    return Uint8Array.from(v);
+  }
   if (typeof v === 'string') {
     let hex = v;
     if (hex.startsWith('\\x')) hex = hex.slice(2);
@@ -662,15 +958,19 @@ export function toBytes(v: unknown): Uint8Array {
     }
     return out;
   }
-  if (Array.isArray(v)) return Uint8Array.from(v as number[]);
-  // KV 缓存复活：JSON.stringify(Uint8Array) 会把字节序列变成 {"0":1,"1":2} 的
-  // 普通对象（数字键）。按数字键序还原字节；其余对象视为空。
+  if (Array.isArray(v)) return Uint8Array.from(v as number[], (b) => Number(b) & 0xff);
   if (typeof v === 'object') {
-    const keys = Object.keys(v)
+    const src = v as Record<string, unknown>;
+    // `JSON.stringify(Buffer.from(...))` → {"type":"Buffer","data":[...]}
+    if (src.type === 'Buffer' && Array.isArray(src.data)) {
+      return Uint8Array.from(src.data as number[], (b) => Number(b) & 0xff);
+    }
+    // KV 缓存复活：JSON.stringify(Uint8Array) 会把字节序列变成 {"0":1,"1":2} 的
+    // 普通对象（数字键）。按数字键序还原字节；其余对象视为空。
+    const keys = Object.keys(src)
       .filter((k) => /^\d+$/.test(k))
       .map(Number)
       .sort((a, b) => a - b);
-    const src = v as Record<string, unknown>;
     const out = new Uint8Array(keys.length);
     for (let i = 0; i < keys.length; i++) {
       out[i] = Number(src[String(keys[i])]) & 0xff;

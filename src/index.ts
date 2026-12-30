@@ -81,8 +81,8 @@ import { isSocialMediaBot, renderSharePreview } from './services/share-preview';
  * v10：0011 真正注册进 MIGRATIONS 清单后重新触发自举。
  * v11：新增迁移 0012（file_viewers 脏形态兜底回填——存量值非空但解析为
  *     空集且不等于 '[]'，躲过 0011；读取层 parseFileViewers 同步兜底）。
- * v12：新增分域自举 ensureDomainShards（DATABASE_URL_2=审计日志域、
- *     _3=元数据域：建表 + 搬迁存量；未配置的域自动跳过）。
+ * v12：新增分域自举 ensureDomainShards（AUDIT_DB=审计日志域、METADATA_DB=
+ *     元数据域：建表 + 搬迁存量；未配置的域自动跳过）。
  * v13：分域失败防御补全——建表/搬迁失败落 KV 长 TTL 降级（跨 isolate）、
  *     自举时装回内存、运行时查询失败自动 30s 短降级、搬迁改两阶段
  *     （先复制到空再清主库，杜绝数据劈半）。
@@ -206,7 +206,7 @@ app.use('*', async (c, next) => {
             const db = resolveDb(c.env);
             await provision(c.env, db);
             await ensureSettings(c.env, db);
-            // 分域自举：配了 DATABASE_URL_2/_3 时在对应库建表并搬迁存量
+            // 分域自举：配了 AUDIT_DB / METADATA_DB 时在对应库建表并搬迁存量
             // 审计/元数据（幂等，KV 标记短路）；失败不阻断自举，cron 兜底重试。
             // （域降级状态已在上面与自举标记并行装回内存，这里直接用。）
             await ensureDomainShards(c.env);
@@ -710,19 +710,41 @@ async function fetchWithFallback(
  * ⚠️ 刻意不做「清空 KV」：逐键删会烧光免费档 50 subrequests 预算；
  * 「清空再重填」在构建期由 scripts/kv-purge-refill.mjs 完成。这里只负责刷新。
  */
+/**
+ * 在一个请求级 PG 作用域里执行任务（scheduled / cron 路径用）。
+ *
+ * Workers 上 postgres.js 的 socket 绑定创建它的那次调用的 I/O 上下文：
+ * `scheduled()` 没有 fetch 中间件那层 `pgScope`，若直接走 `sqlForUrl` 的
+ * 模块级缓存，第一次 cron 建的 socket 会被下一次 cron/fetch 复用，报
+ * `Cannot perform I/O on behalf of a different request`。这里与 fetch 中间件
+ * 一样按次建作用域、结束时关闭。Node 运行时（EdgeOne / Vercel）复用连接池，
+ * 不建作用域。
+ */
+async function runInPgScope<T>(fn: () => Promise<T>): Promise<T> {
+  if (!needsRequestPgScope()) return fn();
+  const scope = createPgScope();
+  try {
+    return await enterPgScope(scope, fn);
+  } finally {
+    await closePgScope(scope);
+  }
+}
+
 export default {
   fetch: fetchWithFallback,
   async scheduled(event: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
-    // 每 2 分钟：支付履行重试（钱已收、货没发的恢复路径）
-    if (event.cron === '*/2 * * * *') {
-      try {
-        const { retryPaymentFulfillments } = await import('./services/paymentRetry');
-        await retryPaymentFulfillments(env);
-      } catch (e) {
-        console.error('payment fulfillment retry failed:', e instanceof Error ? e.message : e);
+    await runInPgScope(async () => {
+      // 每 2 分钟：支付履行重试（钱已收、货没发的恢复路径）
+      if (event.cron === '*/2 * * * *') {
+        try {
+          const { retryPaymentFulfillments } = await import('./services/paymentRetry');
+          await retryPaymentFulfillments(env);
+        } catch (e) {
+          console.error('payment fulfillment retry failed:', e instanceof Error ? e.message : e);
+        }
+        return;
       }
-      return;
-    }
-    await runCronTasks(env);
+      await runCronTasks(env);
+    });
   },
 };

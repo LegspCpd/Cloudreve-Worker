@@ -9,9 +9,9 @@
  *
  * ## 语义
  *
- *   - `DATABASE_URL_2`（日志域）：建 `audit_logs`，搬主库存量行，之后
+ *   - `AUDIT_DB`（日志域）：建 `audit_logs`，搬主库存量行，之后
  *     新写入经 AuditRepo 直打域库；
- *   - `DATABASE_URL_3`（元数据域）：建 `metadata`（含唯一索引），搬存量；
+ *   - `METADATA_DB`（元数据域）：建 `metadata`（含唯一索引），搬存量；
  *   - **没配对应环境变量 → 该域整体跳过**，一行都不会往主库之外的库写；
  *   - 主库上对应表的 schema 永远保留（迁移只搬数据不删表）：域库故障时
  *     resolveDomainHandle 会回退主库（空表 = 功能降级但站点存活）。

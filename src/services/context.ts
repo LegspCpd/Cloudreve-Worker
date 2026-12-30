@@ -25,6 +25,7 @@ import {
 } from '../db/repo';
 import { resolveDb, resolveDomainHandle, noteDomainFailure, type DbHandle } from '../db/shard';
 import type { Sql } from '../db/index';
+import { toBytes } from '../db/index';
 import { defaultKvBundle, type KvBundle } from '../lib/kvRouter';
 import type { GroupRow, StoragePolicyRow, UserRow, UserWithGroup } from '../db/types';
 import { AppError, CodeGroupNotAllowed, CodeNoPermissionErr } from '../lib/errors';
@@ -42,11 +43,9 @@ import type { StorageDriver } from '../storage/types';
  */
 export const AnonymousGroupID = 3;
 
-/** 把用户组的 `permissions` 列（bytea，驱动可能给 Uint8Array 或 base64 串）转成位集。 */
+/** 把用户组的 `permissions` 列（bytea：Buffer / Uint8Array / 缓存 JSON 形态）转成位集。 */
 export function permissionsOf(group: GroupRow): BooleanSet {
-  const raw = group.permissions;
-  if (raw instanceof Uint8Array) return new BooleanSet(raw);
-  return BooleanSet.fromBase64(raw as unknown as string);
+  return new BooleanSet(toBytes(group.permissions));
 }
 
 export class AppContext {
