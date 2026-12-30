@@ -1,14 +1,19 @@
 /**
  * 登录态只读接口的边缘缓存中间件（CF Cache API，跨 isolate 共享）。
  *
- * 用法：在 `appContext()` **之前**注册。命中即短路返回，跳过整个
- * `appContext`（省 KV + DB 往返）。
+ * 用法：在 `appContext()` **之后**注册。命中时跳过业务路由与数据库查询，
+ * 但 appContext 仍先跑一遍（验 JWT、解析用户状态 —— 封禁/删号/过期 token
+ * 不能靠旧缓存续命）。
  *
  * 覆盖三类请求：
  *  1. 缓存命中（读）：`GET` 且命中允许列表 → 直接返回缓存响应。
  *  2. 缓存写入（读 miss）：`GET` 允许列表且 `code === 0` 的 200 响应 → 写回。
  *  3. 失效（写）：任何**成功**（200 + `code === 0`）的非 GET 登录态请求 →
  *     bump 该用户的 epoch，使旧缓存下一读即失效。
+ *
+ * 只在有 `caches.default` 的运行时（Cloudflare Workers）生效；Vercel /
+ * EdgeOne 的 Node 运行时没有 Cache API，直接放行（否则每次 GET 都要多付
+ * 一次 epoch 的 KV 读 —— 在那两个平台上 KV 是 Postgres，就是一次 SQL）。
  *
  * 允许列表与 TTL（见 `AUTH_CACHEABLE`）：
  *  - `/api/v4/user/me`      用户资料，30s（资料极少变，写即失效）。
@@ -26,7 +31,7 @@ import {
   edgeAuthCachePut,
   getAuthEpoch,
 } from '../lib/edgeCacheAuth';
-import { withHeaders } from '../lib/edgeCache';
+import { edgeCacheAvailable, withHeaders } from '../lib/edgeCache';
 
 
 type Bindings = { Bindings: import('../env').Env };
@@ -73,6 +78,11 @@ async function envelopeCode(c: Context<Bindings>): Promise<number | null> {
 
 export function cacheAuthed(): MiddlewareHandler<Bindings> {
   return async (c, next) => {
+    // Node 平台（EdgeOne / Vercel）没有 Cache API：这条中间件永远命中不了，
+    // 直接放行，省掉 authHash、epoch 的 KV 读与响应体 clone/JSON 解析。
+    if (!edgeCacheAvailable()) {
+      return next();
+    }
     const rule = matchCacheable(c);
 
     // 前置准备：命中读列表且带登录态时，算 hash/epoch 并尝试命中。

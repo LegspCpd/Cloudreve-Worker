@@ -168,7 +168,12 @@ check('R17 cron tick 未配密钥直接拒绝', siteSrc.includes('CRON_SECRET is
 check('R17 cron tick 并发由 DB 租约兜底（注释在案）', siteSrc.includes('DB 租约挡住'));
 check('R17 从节点未配 allowed_users 默认拒绝', read('src/routes/slave.ts').includes('Default-deny') && !read('src/routes/slave.ts').includes('warnUnscopedNode'));
 check('R17 DAV 锁上限 1 小时', /const LOCK_MAX_TTL = 3600;/.test(read('src/routes/dav.ts')));
-check('R17 cron 清理过期 DAV 锁', read('src/services/cron.ts').includes("key LIKE 'dav_lock:%'"));
+check(
+  'R17 cron 清理过期 key_values（覆盖 DAV 锁等全部过期键）',
+  read('src/services/cron.ts').includes(
+    'DELETE FROM key_values WHERE expire_at IS NOT NULL AND expire_at <= now()',
+  ),
+);
 check('R17 收尾失败登记可回收实体', read('src/services/upload.ts').includes('markRecyclable') && read('src/db/repo.ts').includes('recyclable'));
 check('R17 OIDC 未验签模式留审计', read('src/services/oidc.ts').includes('oidc_unsigned_mode'));
 

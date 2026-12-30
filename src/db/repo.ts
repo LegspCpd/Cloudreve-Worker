@@ -24,7 +24,14 @@ import { uuidv4 } from '../lib/crypto';
 import { verifyDavPassword, type DavPasswordKey } from '../lib/davPassword';
 import { escapeLike, type MetaFilter, type SearchFilters } from '../lib/searchQuery';
 import { coloCacheDelete, coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
+import { bumpDbGeneration } from '../lib/cacheFence';
 import { normalizeNodeRow } from './nodes';import { MetadataExpectedCollectTime } from '../lib/sysmeta';
+
+/**
+ * 组→策略视图（`grouppol:<gid>` colo 缓存）的栅栏域名。
+ * 与 `AppContext.groupPolicies` 的 `beginRefill(sql, GROUP_POLICY_FENCE)` 必须一致。
+ */
+const GROUP_POLICY_FENCE = 'group-policy';
 
 // ---------------------------------------------------------------------------
 // 归一化
@@ -755,6 +762,13 @@ export class GroupRepo {
     try {
       const { evictUsersByGroup } = await import('../services/userCache');
       await evictUsersByGroup(this.sql, groupId);
+      // 先抬 DB 代际再删缓存：在途的 grouppol 回填会因此自我否决，
+      // 不会把旧视图写回跨 isolate 共享的 colo 缓存（Vercel Runtime Cache）。
+      try {
+        await bumpDbGeneration(this.sql, GROUP_POLICY_FENCE);
+      } catch {
+        /* 跨节点靠删除 + TTL 兜底 */
+      }
       const { coloCacheDelete } = await import('../lib/coloCache');
       await coloCacheDelete(`grouppol:${groupId}`);
     } catch {
@@ -922,6 +936,12 @@ export class GroupRepo {
   /** 整体替换组的策略集；空数组 = 清空全部绑定。 */
   async setPolicyIds(id: number, policyIds: number[]): Promise<void> {
     groupPolicyIdCache.delete(id);
+    // 先抬 DB 代际：在途的 grouppol 回填（context.groupPolicies）会丢弃旧快照。
+    try {
+      await bumpDbGeneration(this.sql, GROUP_POLICY_FENCE);
+    } catch {
+      /* 跨节点靠删除 + TTL 兜底 */
+    }
     await coloCacheDelete(`grouppol:${id}`);
     // 用户缓存行里嵌了这个组的 storage_policy_id，也要失效
     try {
@@ -954,6 +974,16 @@ export class GroupRepo {
 // ---------------------------------------------------------------------------
 // 存储策略
 // ---------------------------------------------------------------------------
+
+/**
+ * 默认策略的进程内短缓存（60s）。
+ *
+ * 只靠 coloCache 时，EO（无 Cache API / Runtime Cache）上 `defaultPolicy()`
+ * 每个请求都要打一次 SQL；CF / Vercel 上也要一次 colo 往返。这里加一层与
+ * 策略 L1 同思路的进程内 memo，由 `touchPolicyCache` 在策略增删改时清掉。
+ */
+const DEFAULT_POLICY_MEMO_TTL_MS = 60_000;
+let defaultPolicyMemo: { at: number; row: StoragePolicyRow | null } | null = null;
 
 export class PolicyRepo {
   private sql: Sql;
@@ -999,13 +1029,22 @@ export class PolicyRepo {
     // 列目录、上传、头像迁移每个请求都要问一次。原来是裸查询，跨区一次
     // 往返 ≈250ms，正好落在「组没绑策略」的部署上，表现为整个网盘慢一拍。
     // 60s 足够（策略 CRUD 会经 touchPolicyCache 主动清）。
+    // 进程内 memo 先行：EO 没有 colo 层，这一层让热路径不再每请求打库。
+    if (defaultPolicyMemo && Date.now() - defaultPolicyMemo.at < DEFAULT_POLICY_MEMO_TTL_MS) {
+      return defaultPolicyMemo.row;
+    }
     const cached = await coloCacheGetJson<Record<string, unknown>>('policy:default', 60);
-    if (cached) return normalizePolicy(cached);
+    if (cached) {
+      const row = normalizePolicy(cached);
+      defaultPolicyMemo = { at: Date.now(), row };
+      return row;
+    }
     const rows = (await this.sql`
       SELECT * FROM storage_policies WHERE deleted_at IS NULL ORDER BY id ASC LIMIT 1
     `) as Record<string, unknown>[];
     const out = rows[0] ? normalizePolicy(rows[0]) : null;
     if (out) await coloCachePutJson('policy:default', out, 120);
+    defaultPolicyMemo = { at: Date.now(), row: out };
     return out;
   }
 
@@ -1034,7 +1073,11 @@ export class PolicyRepo {
               ${JSON.stringify(args.settings ?? {})}::jsonb, ${args.nodeId ?? null})
       RETURNING *
     `) as Record<string, unknown>[];
-    return normalizePolicy(rows[0]!);
+    const row = normalizePolicy(rows[0]!);
+    // 新建的第一条策略会成为默认策略：清掉默认策略的 memo/colo（以及
+    // 绑定到它的组视图），否则 defaultPolicy() 最长 60s 还返回 null。
+    await this.touchPolicyCache(row.id);
+    return row;
   }
 
   /**
@@ -1053,14 +1096,23 @@ export class PolicyRepo {
     // 密钥 / 上传限制）后这份也是旧的。查出引用它的组并清掉，否则用户侧
     // 列目录/上传仍用老策略，最长 300s。
     try {
+      // 先抬 grouppol 的 DB 代际，避免在途回填把旧视图写回共享 colo 缓存。
+      try {
+        await bumpDbGeneration(this.sql, GROUP_POLICY_FENCE);
+      } catch {
+        /* 跨节点靠删除 + TTL 兜底 */
+      }
       const rows = (await this.sql`
         SELECT group_id FROM group_storage_policies WHERE policy_id = ${id}
         UNION
         SELECT id AS group_id FROM groups WHERE storage_policy_id = ${id}
       `) as Array<{ group_id: number | string }>;
       const { coloCacheDelete } = await import('../lib/coloCache');
-      // 默认策略（id 最小的那条）可能正是被改的这条。
+      // 默认策略（id 最小的那条）可能正是被改的这条；进程内 memo 一并清掉。
+      defaultPolicyMemo = null;
       await coloCacheDelete('policy:default');
+      // 缩略图能力集合是按策略汇总出来的，策略一改这份 colo 副本也过时了。
+      await coloCacheDelete('site:thumb_exts');
       for (const r of rows) {
         const gid = Number(r.group_id);
         if (!Number.isFinite(gid)) continue;

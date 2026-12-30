@@ -30,6 +30,18 @@ function defaultCache(): CacheLike | null {
 }
 
 /**
+ * 当前运行时是否有可用的响应级边缘缓存（Workers 的 `caches.default`）。
+ *
+ * Vercel Node 运行时与 EdgeOne Node 云函数都没有这个全局对象 —— 调用方
+ * （cachePublic / cacheAuthed）在不可用时应直接跳过期验：否则每个可缓存
+ * 请求仍要付一次 epoch KV 读（EO/Vercel 上 KV 落 Postgres，就是一次 SQL）
+ * 和一次响应体 clone/JSON 解析，却永远不可能命中。
+ */
+export function edgeCacheAvailable(): boolean {
+  return defaultCache() !== null;
+}
+
+/**
  * 规范化缓存键 Request。Cache API 的 match/put 以 Request 为键，
  * 用固定的规范化 URL（与浏览器实际请求的 query 无关）保证键稳定。
  */

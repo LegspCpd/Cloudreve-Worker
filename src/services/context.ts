@@ -33,7 +33,7 @@ import { getStorageDriver, isPolicyTypeSupported } from '../storage';
 import { isLoadBalancePolicy, pickSlavePolicy } from '../storage/loadBalance';
 import { normalizePolicy } from '../db/repo';
 import { coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
-import { beginLocalRefill } from '../lib/cacheFence';
+import { beginRefill } from '../lib/cacheFence';
 import type { StorageDriver } from '../storage/types';
 
 /**
@@ -303,7 +303,10 @@ export class AppContext {
     const cached = await coloCacheGetJson<Record<string, unknown>[]>(`grouppol:${u.group_users}`, 300);
     if (cached) return cached.map((r) => normalizePolicy(r));
     // 回填栅栏：拼装期间若有人改了组绑定或策略并失效，别把旧视图写回 colo。
-    const fence = beginLocalRefill('group-policy');
+    // 用 DB 代际栅栏（不只是进程内）：Vercel Runtime Cache 是区域内跨实例
+    // 共享的，别的实例的失效只有 DB 版本号能让本实例的在途回填自我否决。
+    // 域名必须与 repo.ts 的 GROUP_POLICY_FENCE 一致。
+    const fence = await beginRefill(this.sql, 'group-policy');
     const ids = await this.groups.listPolicyIds(u.group_users);
     const rows = (await this.policies.byIds(ids)) as StoragePolicyRow[];
     // 负载均衡虚拟策略不下发：展开成 slave 并集（去重、过滤无驱动的类型），
@@ -328,7 +331,10 @@ export class AppContext {
     // 存原始行 JSON，读出来重新 normalize（Date 字段要从字符串复原）。
     if (policies.length > 0) {
       // await：void 的写会与紧随其后的失效删除竞争，谁后落地谁赢。
-      if (fence.valid()) await coloCachePutJson(`grouppol:${u.group_users}`, policies, 600);
+      // 跨实例栅栏在写前再确认一次（读库期间别的节点可能刚改过绑定/策略）。
+      if (fence.valid() && (await fence.validDb(this.sql))) {
+        await coloCachePutJson(`grouppol:${u.group_users}`, policies, 600);
+      }
       return policies;
     }
     // 组没绑任何策略（或绑的全被删了）。这里要和 resolvePolicy 的默认链保持

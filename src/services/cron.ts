@@ -154,13 +154,16 @@ async function runCronTasksInner(env: Env): Promise<void> {
     console.error('refresh/upload session state cleanup failed', describeError(e));
   }
 
-  // 3b. 过期 WebDAV 锁。原来只在 LOCK/UNLOCK 时顺手清一次，没人再碰那个
-  // 目录的锁就一直躺着；定时清一遍，key_values 不会随历史锁无限长大。
+  // 3b. 清掉 key_values 里所有过期键（WebDAV 锁 / 验证码 / OAuth code /
+  //     一次性会话 / 过期 auth epoch / 短命上传会话等）。CF 的 KV 绑定会
+  //     自动让过期键消失，但 EdgeOne / Vercel 没有 KV 绑定，兜底落在
+  //     Postgres 的 key_values 表 —— 过期行不删只增不减（原来只清了
+  //     dav_lock，其余键会一直堆着）。
   try {
     const sql = getSql(env);
-    await sql(`DELETE FROM key_values WHERE key LIKE 'dav_lock:%' AND expire_at <= now()`);
+    await sql('DELETE FROM key_values WHERE expire_at IS NOT NULL AND expire_at <= now()');
   } catch (e) {
-    console.error('dav lock cleanup failed', describeError(e));
+    console.error('key_values expired cleanup failed', describeError(e));
   }
 
   // 3c. P2-4：LOCK 无人认领的空占位文件（异常退出的 Office/Explorer 留下的）。

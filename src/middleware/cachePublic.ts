@@ -15,10 +15,14 @@
  * 都要求请求不带 Authorization，所以不存在跨用户串号。TTL 60s。
  * 分享列表额外把「分享版本号」并进缓存键：撤销分享时 bump 一次，旧缓存立刻
  * 失效，不会出现「撤销后 60 秒内还能看到目录并签出直链」。
+ *
+ * 只在有 `caches.default` 的运行时（Cloudflare Workers）生效。Vercel /
+ * EdgeOne 的 Node 运行时没有 Cache API：前置不再算键 / 读分享版本号，
+ * 后置仍给站点配置与页脚加浏览器缓存头，但不再写缓存（写了也永远不命中）。
  */
 import type { Context, MiddlewareHandler } from 'hono';
 import type { Env } from '../env';
-import { edgeCacheMatch, edgeCachePutAwait, withHeaders } from '../lib/edgeCache';
+import { edgeCacheAvailable, edgeCacheMatch, edgeCachePutAwait, withHeaders } from '../lib/edgeCache';
 import { getShareEpoch } from '../lib/edgeCacheAuth';
 import { sha256Hex } from '../lib/crypto';
 
@@ -100,6 +104,9 @@ async function shareEpochFor(c: Context<Bindings>): Promise<string> {
 /** 前置：命中边缘缓存则直接返回，跳过 appContext（省 KV / 冷启动）。 */
 export function cachePublicAnon(): MiddlewareHandler<Bindings> {
   return async (c, next) => {
+    // No response-level cache on this runtime (EdgeOne / Vercel Node): skip
+    // key computation and the share-epoch KV read entirely.
+    if (!edgeCacheAvailable()) return next();
     if (!isCacheable(c)) return next();
     const origin = new URL(c.req.url).origin;
     const hit = await edgeCacheMatch(origin, await cacheKeyOf(c, await shareEpochFor(c)));
@@ -126,7 +133,6 @@ export function cachePublicAnonStore(): MiddlewareHandler<Bindings> {
     } catch {
       return;
     }
-    const origin = new URL(c.req.url).origin;
     // 先把「要发给浏览器的那一份」组装好，再拿它的副本去写缓存。
     // 反过来（先写缓存再改头）会把 jsonResponse 的 no-store 一起写进边缘副本，
     // 于是每个命中都是 no-store，浏览器每次导航都要重发一次。
@@ -134,9 +140,16 @@ export function cachePublicAnonStore(): MiddlewareHandler<Bindings> {
     // 匿名站点配置与页脚脚本：内容跟具体用户无关，边缘已经存了一份，浏览器
     // 也存一份能省掉每次导航的一个请求。30s 内改站点标题/图标不会立刻出现在
     // 新标签页。分享目录列表不在此列：撤销分享要立刻生效。
-    if (CONFIG_RE.test(c.req.path) || c.req.path === FOOTER_PATH) {
+    const browserCacheable = CONFIG_RE.test(c.req.path) || c.req.path === FOOTER_PATH;
+    if (browserCacheable) {
       headers.set('Cache-Control', 'public, max-age=30, stale-while-revalidate=120');
     }
+    if (!edgeCacheAvailable()) {
+      // 没有响应级边缘缓存：只保留浏览器缓存头，不再尝试写一个不存在的缓存。
+      if (browserCacheable) c.res = new Response(res.body, { status: res.status, headers });
+      return;
+    }
+    const origin = new URL(c.req.url).origin;
     const out = new Response(res.body, { status: res.status, headers });
     // 这里刻意 await 而不是丢给 waitUntil：写缓存只多 1~3ms，而 waitUntil 一旦
     // 拿不到绑定好的方法就会静默丢写（缓存命中率恒 0，外部毫无迹象）。

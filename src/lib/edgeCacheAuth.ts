@@ -47,6 +47,19 @@ export async function authHash(header: string): Promise<string> {
 
 const EPOCH_MEMO = new Map<string, { v: string; t: number }>();
 const EPOCH_MEMO_TTL_MS = 2000;
+/** memo 条数上限：否则长驻 isolate 见过多少用户就留多少条（只进不出）。 */
+const EPOCH_MEMO_MAX = 500;
+
+function memoSet(key: string, v: string, now: number): void {
+  if (EPOCH_MEMO.size >= EPOCH_MEMO_MAX && !EPOCH_MEMO.has(key)) {
+    for (const [k, e] of EPOCH_MEMO) {
+      if (now - e.t >= EPOCH_MEMO_TTL_MS) EPOCH_MEMO.delete(k);
+    }
+    // 还满就整体清空：memo 只是 2s 的加速层，清空只多一次 colo/KV 读。
+    if (EPOCH_MEMO.size >= EPOCH_MEMO_MAX) EPOCH_MEMO.clear();
+  }
+  EPOCH_MEMO.set(key, { v, t: now });
+}
 /**
  * epoch 的 colo 层：与用户缓存同理，低流量站点每请求都是新 isolate，2s 的
  * 进程内 memo 几乎不命中 → 每个首页 GET 都打一次远端 KV。这里加一层同 colo
@@ -84,7 +97,7 @@ export async function getAuthEpoch(env: Env, uid: string): Promise<string> {
 
   const coloHit = await coloCacheGetJson<string>(epochColoKey(env, uid), EPOCH_COLO_TTL_S);
   if (coloHit) {
-    EPOCH_MEMO.set(memoKey, { v: coloHit, t: now });
+    memoSet(memoKey, coloHit, now);
     return coloHit;
   }
 
@@ -98,7 +111,7 @@ export async function getAuthEpoch(env: Env, uid: string): Promise<string> {
   } catch {
     /* KV 不可用时退化为不失效（靠 TTL 兜底） */
   }
-  EPOCH_MEMO.set(memoKey, { v, t: now });
+  memoSet(memoKey, v, now);
   void coloCachePutJson(epochColoKey(env, uid), v, EPOCH_COLO_TTL_S);
   return v;
 }

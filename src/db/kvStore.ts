@@ -114,10 +114,12 @@ export function createDbKv(sql: Sql): KvLike {
       // 「翻页能取完 + list_complete」这两个行为。
       const cursor = opts.cursor ?? '';
       const prefix = opts.prefix ?? '';
+      // 前缀匹配用 starts_with() 而不是 LIKE：前缀里可能带 `_` / `%`
+      // （如 `user_reset_`），LIKE 会把它们当通配符，多扫出别的角色的键。
       const rows = (await sql`
         SELECT key, metadata, expire_at FROM key_values
         WHERE key > ${cursor}
-          AND (${prefix} = '' OR key LIKE ${prefix + '%'})
+          AND (${prefix} = '' OR starts_with(key, ${prefix}))
           AND (expire_at IS NULL OR expire_at > now())
         ORDER BY key ASC
         LIMIT ${limit + 1}

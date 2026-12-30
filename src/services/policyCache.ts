@@ -45,7 +45,10 @@ import { getSql } from '../db';
 
 const FENCE_DOMAIN = 'policy';
 
-const L1_TTL_MS = 300_000;
+// 10s：跨 isolate 的策略改动（换密钥 / 改上限）最长这么久生效。L2(KV) 仍是
+// 300s —— L1 命中后不回 KV，所以 L1 的时长才是「别的节点多久看到改动」的
+// 实际上限，不能和 L2 一样长（曾误调到 300s，与注释承诺的 10s 不符）。
+const L1_TTL_MS = 10_000;
 const L2_TTL_S = 300;
 const L1_MAX = 100;
 
