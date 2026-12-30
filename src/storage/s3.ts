@@ -636,7 +636,12 @@ export class S3CompatibleDriver implements StorageDriver {
             'content-md5': bytesToBase64(fromHex(md5(xml))),
           },
         });
-        if (response.status !== 204) failed.push(...failedDeleteKeys(await response.text(), batch));
+        if (response.status === 204) continue;
+        const body = await response.text();
+        // Some compatible providers omit DeleteResult entirely for a quiet
+        // success. A malformed nonempty response is still unconfirmed.
+        if (response.status === 200 && !body.trim()) continue;
+        failed.push(...failedDeleteKeys(body, batch));
       } catch {
         failed.push(...batch);
       }

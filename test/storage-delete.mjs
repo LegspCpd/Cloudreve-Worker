@@ -40,6 +40,17 @@ test('S3 quiet deletes report individual failures even when HTTP status is 200',
   assert.deepEqual(await driver.delete(['ok', 'a&b\r文', '&lt;']), ['a&b\r文', '&lt;']);
 });
 
+test('S3 quiet deletes accept empty 200 and 204 responses but keep ambiguous results', async () => {
+  const driver = new S3CompatibleDriver(policy);
+  for (const [status, body, failed] of [
+    [200, '', []], [200, ' \r\n', []], [204, null, []],
+    [202, '', ['a']], [200, '<?xml version="1.0"?>', ['a']], [200, '<html/>', ['a']],
+  ]) {
+    driver.signedFetch = async () => new Response(body, { status });
+    assert.deepEqual(await driver.delete(['a']), failed);
+  }
+});
+
 test('S3 keeps unconfirmed batches for retry without losing earlier successes', async () => {
   const driver = new S3CompatibleDriver({ ...policy, settings: { s3_delete_batch_size: 2 } });
   for (const body of ['<Error/>', '<DeleteResult><Error>', '<DeleteResult><Error/></DeleteResult>',
