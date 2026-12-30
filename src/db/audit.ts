@@ -21,7 +21,7 @@ import {
   toNumOrNull,
   type Sql,
 } from './index';
-import { noteDomainFailure, resolveDomainHandle } from './shard';
+import { noteDomainFailure, noteDomainSuccess, resolveDomainHandle } from './shard';
 import type { AuditLogRow } from './types';
 
 function normalizeAuditLog(r: Record<string, unknown>): AuditLogRow {
@@ -48,7 +48,10 @@ export class AuditRepo {
   /** 在域库上执行；遇到可用性错误就降级回主库重跑一次。 */
   private async run<T>(fn: (sql: Sql) => Promise<T>): Promise<T> {
     try {
-      return await fn(this.sql);
+      const out = await fn(this.sql);
+      // Clear a previous 30s degrade window as soon as the domain answers again.
+      if (this.fallback) noteDomainSuccess('audit');
+      return out;
     } catch (err) {
       if (!this.fallback || !isAvailabilityError(err)) throw err;
       noteDomainFailure('audit');

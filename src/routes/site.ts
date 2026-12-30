@@ -22,7 +22,7 @@ import { publicQqInfo } from '../services/social';
 import { AnonymousGroupID, type AppContext } from '../services/context';
 import { kvFor } from '../lib/kvRouter';
 import { BACKEND_VERSION } from '../lib/version';
-import { backupDatabaseUrls, databaseUrls, failoverEnabled } from '../db';
+import { backupDatabaseUrls, databaseUrls, failoverEnabled, primaryDatabaseSource } from '../db';
 import { archiveCount, archiveEnabled } from '../services/archive';
 import { walUnfinished } from '../services/wal';
 import { runCronTasks, CRON_TICK_THROTTLE_MS } from '../services/cron';
@@ -263,7 +263,15 @@ siteRoutes.get('/db-status', async (c) => {
   if (!ctx.user || !ctx.isAdmin) return fail(c, Err.adminRequired());
   c.header('Cache-Control', 'no-cache');
   const env = c.env as unknown as Record<string, string | undefined>;
-  const names = ['DATABASE_URL', 'DATABASE_URL_2', 'DATABASE_URL_3', 'DATABASE_URL_4', 'DATABASE_URL_5'] as const;
+  const names = [
+    'DATABASE_URL',
+    'POSTGRES_URL',
+    'POSTGRES_URL_NON_POOLING',
+    'DATABASE_URL_2',
+    'DATABASE_URL_3',
+    'DATABASE_URL_4',
+    'DATABASE_URL_5',
+  ] as const;
 
   const configured = names
     .map((name) => {
@@ -282,15 +290,27 @@ siteRoutes.get('/db-status', async (c) => {
   const urls = databaseUrls(c.env as never);
   const backups = backupDatabaseUrls(c.env as never);
   const failover = failoverEnabled(c.env as never);
+  const hyperdriveBound = Boolean(c.env.HYPERDRIVE?.connectionString);
 
   return ok(c, {
     present: configured,
+    // Which env variable supplied the primary connection string
+    // (DATABASE_URL normally; POSTGRES_URL for Supabase on Vercel Marketplace).
+    primary_source: primaryDatabaseSource(c.env as never),
     database_count: urls.length,
     backup_count: backups.length,
     failover_enabled: failover,
     // 主库是不是唯一可写：这里是恒定 true（设计如此），写出来是为了让人
     // 一眼看懂「备库不接流量」不是配置错误。
     single_writer: true,
+    hyperdrive: hyperdriveBound
+      ? {
+          bound: true,
+          // Hyperdrive 的查询缓存默认开启且写后不失效，务必用 --caching-disabled
+          // 创建；连接池与预处理语句缓存（prepare）不受影响。
+          query_caching: 'Hyperdrive query caching is ON by default and is not invalidated on writes; recreate/update the configuration with --caching-disabled for read-after-write correctness.',
+        }
+      : { bound: false },
     // 分域库的真实状态：运行时实际在用哪个库、表建没建好、数据搬没搬完。
     // 这一段专门用来回答「配了 _2/_3 但页面还报数据库操作失败」的排查 ——
     // 分域自举只在 BOOTSTRAP_FLAG 变更时跑一次，建表/搬迁失败后从外面

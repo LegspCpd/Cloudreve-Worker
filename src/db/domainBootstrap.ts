@@ -27,7 +27,14 @@
  */
 import type { Env } from '../env';
 import { kvFor } from '../lib/kvRouter';
-import { auditDomainUrl, metadataDomainUrl, primaryRuntimeUrl, resolveProviderForUrl, sqlForUrl } from './index';
+import {
+  auditDomainUrl,
+  isHyperdriveRuntimeUrl,
+  metadataDomainUrl,
+  primaryRuntimeUrl,
+  resolveProviderForUrl,
+  sqlForUrl,
+} from './index';
 import { clearDomainDown, persistDomainDown } from './shard';
 import type { Sql } from './index';
 
@@ -61,8 +68,23 @@ const METADATA_DDL = [
 
 const BATCH = 500;
 
+/**
+ * Short fingerprint of the domain connection string. The KV flags must be
+ * per-target: switching AUDIT_DB / METADATA_DB to a new database (or provider)
+ * with the old global flag in place would skip DDL/migration on the new target
+ * and leave its tables missing.
+ */
+function urlFingerprint(url: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < url.length; i++) {
+    h ^= url.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
 async function ensureDomainDdl(env: Env, domain: 'audit' | 'metadata', url: string): Promise<void> {
-  const flag = `shard:ddl:${domain}`;
+  const flag = `shard:ddl:${domain}:${urlFingerprint(url)}`;
   const kv = kvFor(env, 'flag');
   if (await kv.get(flag)) return;
   const sql = sqlForUrl(url);
@@ -116,7 +138,7 @@ async function ensureDomain(
   url: string,
 ): Promise<void> {
   const kv = kvFor(env, 'flag');
-  const migratedFlag = `shard:migrated:${domain}`;
+  const migratedFlag = `shard:migrated:${domain}:${urlFingerprint(url)}`;
   if (await kv.get(migratedFlag)) {
     await clearDomainDown(env, domain);
     return;
@@ -128,7 +150,9 @@ async function ensureDomain(
 
     // 主库句柄：域迁移只读/删主库侧的这两张表
     const primaryUrl = primaryUrlOf(env);
-    const primary = sqlForUrl(primaryUrl, resolveProviderForUrl(env, primaryUrl));
+    const primary = sqlForUrl(primaryUrl, resolveProviderForUrl(env, primaryUrl), {
+      prepare: isHyperdriveRuntimeUrl(env, primaryUrl),
+    });
 
     if (domain === 'audit') {
       await copyAndPurge(primary, domainSql, 'audit_logs', async (rows) => {

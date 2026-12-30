@@ -17,6 +17,12 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { neon } from '@neondatabase/serverless';
 import postgres from 'postgres';
+import {
+  defaultPgSsl,
+  explicitProvider,
+  normalizeDbUrl,
+  providerOfUrl,
+} from '../src/lib/db-url.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = resolve(__dirname, '..');
@@ -45,25 +51,14 @@ function loadDevVars() {
 }
 
 function loadDatabaseUrl() {
-  let v = String(process.env.DATABASE_URL || loadDevVars().DATABASE_URL || '').trim();
-  if (
-    (v.startsWith('"') && v.endsWith('"')) ||
-    (v.startsWith("'") && v.endsWith("'"))
-  ) {
-    v = v.slice(1, -1).trim();
-  }
-  if (v && !/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) v = `postgres://${v}`;
-  return v || null;
+  const dev = loadDevVars();
+  return normalizeDbUrl(process.env.DATABASE_URL || process.env.POSTGRES_URL || dev.DATABASE_URL || dev.POSTGRES_URL || '') || null;
 }
 
 /** 与 Worker 同一套规则：显式 DB_PROVIDER > 连接串域名。 */
 function loadProvider(url) {
-  const explicit = (process.env.DB_PROVIDER || loadDevVars().DB_PROVIDER || '')
-    .trim()
-    .toLowerCase();
-  if (explicit === 'neon') return 'neon';
-  if (explicit === 'postgres' || explicit === 'postgresql' || explicit === 'pg') return 'postgres';
-  return /neon\.tech|neon\.build/i.test(url) ? 'neon' : 'postgres';
+  const dev = loadDevVars();
+  return explicitProvider(process.env.DB_PROVIDER || dev.DB_PROVIDER) ?? providerOfUrl(url);
 }
 
 /**
@@ -83,14 +78,8 @@ function makeSql(url, provider) {
     sql.end = async () => {};
     return sql;
   }
-  const options = { max: 1, idle_timeout: 20, connect_timeout: 15, prepare: false, fetch_types: false, onnotice: () => {} };
-  try {
-    const u = new URL(url);
-    const local = ['localhost', '127.0.0.1', '::1', '0.0.0.0', '[::1]'].includes(u.hostname);
-    if (!/(?:^|[?&])(?:sslmode|ssl)=/i.test(url) && !local) options.ssl = 'prefer';
-  } catch {
-    // Let postgres.js surface malformed URLs.
-  }
+  const ssl = defaultPgSsl(url);
+  const options = { max: 1, idle_timeout: 20, connect_timeout: 15, prepare: false, fetch_types: false, ...(ssl ? { ssl } : {}), onnotice: () => {} };
   const pg = postgres(url, options);
   const sql = (strings, ...values) => {
     if (typeof strings === 'string') {

@@ -41,6 +41,12 @@ import { fileURLToPath } from 'node:url';
 import { webcrypto } from 'node:crypto';
 import { neon } from '@neondatabase/serverless';
 import postgres from 'postgres';
+import {
+  defaultPgSsl,
+  explicitProvider,
+  normalizeDbUrl,
+  providerOfUrl,
+} from '../src/lib/db-url.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = resolve(__dirname, '..');
@@ -127,28 +133,17 @@ function loadDevVars() {
 }
 
 function loadDatabaseUrl() {
-  let v = String(args['db-url'] || process.env.DATABASE_URL || loadDevVars().DATABASE_URL || '').trim();
-  if (
-    (v.startsWith('"') && v.endsWith('"')) ||
-    (v.startsWith("'") && v.endsWith("'"))
-  ) {
-    v = v.slice(1, -1).trim();
-  }
-  if (v && !/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) v = `postgres://${v}`;
-  return v || null;
+  const dev = loadDevVars();
+  return (
+    normalizeDbUrl(
+      args['db-url'] || process.env.DATABASE_URL || process.env.POSTGRES_URL || dev.DATABASE_URL || dev.POSTGRES_URL || '',
+    ) || null
+  );
 }
 
 function loadProvider(url) {
-  const explicit = (
-    process.env.DB_PROVIDER ||
-    loadDevVars().DB_PROVIDER ||
-    ''
-  )
-    .trim()
-    .toLowerCase();
-  if (explicit === 'neon') return 'neon';
-  if (explicit === 'postgres' || explicit === 'postgresql' || explicit === 'pg') return 'postgres';
-  return /neon\.tech|neon\.build/i.test(url) ? 'neon' : 'postgres';
+  const dev = loadDevVars();
+  return explicitProvider(process.env.DB_PROVIDER || dev.DB_PROVIDER) ?? providerOfUrl(url);
 }
 
 function makeExecutor(url, provider) {
@@ -159,14 +154,8 @@ function makeExecutor(url, provider) {
     run.end = async () => {};
     return run;
   }
-  const options = { max: 1, idle_timeout: 20, connect_timeout: 15, prepare: false, fetch_types: false, onnotice: () => {} };
-  try {
-    const u = new URL(url);
-    const local = ['localhost', '127.0.0.1', '::1', '0.0.0.0', '[::1]'].includes(u.hostname);
-    if (!/(?:^|[?&])(?:sslmode|ssl)=/i.test(url) && !local) options.ssl = 'prefer';
-  } catch {
-    // Let postgres.js surface malformed URLs.
-  }
+  const ssl = defaultPgSsl(url);
+  const options = { max: 1, idle_timeout: 20, connect_timeout: 15, prepare: false, fetch_types: false, ...(ssl ? { ssl } : {}), onnotice: () => {} };
   const pg = postgres(url, options);
   const run = (text, params = []) => pg.unsafe(text, params);
   run.end = () => pg.end({ timeout: 5 });

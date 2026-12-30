@@ -123,13 +123,22 @@ export function createDbKv(sql: Sql): KvLike {
       const hasMore = rows.length > limit;
       const page = hasMore ? rows.slice(0, limit) : rows;
       return {
-        keys: page.map((r) => ({
-          name: r.key,
-          metadata: r.metadata ? JSON.parse(r.metadata) : undefined,
-          expiration: r.expire_at
-            ? Math.floor(new Date(r.expire_at).getTime() / 1000)
-            : undefined,
-        })),
+        keys: page.map((r) => {
+          let metadata: unknown;
+          if (r.metadata) {
+            try {
+              metadata = JSON.parse(r.metadata);
+            } catch {
+              metadata = undefined;
+            }
+          }
+          const expires = r.expire_at ? new Date(r.expire_at).getTime() : NaN;
+          return {
+            name: r.key,
+            metadata,
+            expiration: Number.isFinite(expires) ? Math.floor(expires / 1000) : undefined,
+          };
+        }),
         list_complete: !hasMore,
         ...(hasMore ? { cursor: page[page.length - 1]!.key } : {}),
       };

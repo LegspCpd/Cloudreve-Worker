@@ -121,18 +121,18 @@ async function queryLocks(sql: Sql, scope: number | string | undefined): Promise
   const rows = (scope === undefined
     ? await sql`
         SELECT value FROM key_values
-        WHERE key LIKE 'dav_lock:%' AND expire_at > now()
+        WHERE starts_with(key, 'dav_lock:') AND expire_at > now()
       `
     : typeof scope === 'string'
       ? await sql`
           SELECT value FROM key_values
-          WHERE key LIKE 'dav_lock:%'
+          WHERE starts_with(key, 'dav_lock:')
             AND expire_at > now()
             AND COALESCE(metadata::jsonb->>'realm', '') = ${scope}
         `
       : await sql`
           SELECT value FROM key_values
-          WHERE key LIKE 'dav_lock:%'
+          WHERE starts_with(key, 'dav_lock:')
             AND expire_at > now()
             AND (metadata::jsonb->>'principal')::int = ${scope}
         `) as Array<{ value: string }>;
@@ -183,7 +183,7 @@ export async function acquireDavLock(sql: Sql, lock: DavLockRow): Promise<boolea
      SELECT $1, $2, $3, $4::timestamptz
      WHERE NOT EXISTS (
        SELECT 1 FROM key_values
-       WHERE key LIKE 'dav_lock:%'
+       WHERE starts_with(key, 'dav_lock:')
          AND expire_at > now()
          AND COALESCE(metadata::jsonb->>'realm', '') = $8
          AND (
@@ -211,7 +211,7 @@ export async function acquireDavLock(sql: Sql, lock: DavLockRow): Promise<boolea
   // Hash collisions merely serialize unrelated realms.
   const [, , rows] = await sql.transaction([
     sql`SELECT pg_advisory_xact_lock(hashtext('cloudreve:dav_lock'), hashtext(${lock.realm ?? ''}))`,
-    sql`DELETE FROM key_values WHERE key LIKE 'dav_lock:%' AND expire_at <= now()`,
+    sql`DELETE FROM key_values WHERE starts_with(key, 'dav_lock:') AND expire_at <= now()`,
     insert,
   ]);
   return rows!.length > 0;
@@ -228,7 +228,7 @@ const EMPTY_PLACEHOLDER = `
   AND NOT EXISTS (SELECT 1 FROM shares WHERE file_shares = f.id AND deleted_at IS NULL)
   AND NOT EXISTS (
     SELECT 1 FROM key_values k WHERE k.expire_at > now()
-      AND CASE WHEN k.key LIKE 'dav_lock:%' THEN k.value::jsonb->>'createdFileId' END = f.id::text
+      AND CASE WHEN starts_with(k.key, 'dav_lock:') THEN k.value::jsonb->>'createdFileId' END = f.id::text
   )`;
 
 export async function staleDavPlaceholders(sql: Sql): Promise<number[]> {

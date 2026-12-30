@@ -23,7 +23,7 @@ import {
   DavAccountRepo,
   PasskeyRepo,
 } from '../db/repo';
-import { resolveDb, resolveDomainHandle, noteDomainFailure, type DbHandle } from '../db/shard';
+import { resolveDb, resolveDomainHandle, noteDomainFailure, noteDomainSuccess, type DbHandle } from '../db/shard';
 import type { Sql } from '../db/index';
 import { toBytes } from '../db/index';
 import { defaultKvBundle, type KvBundle } from '../lib/kvRouter';
@@ -121,7 +121,10 @@ export class AppContext {
         if (typeof value !== 'function' || metaHandle.degraded) return value;
         return async (...args: unknown[]) => {
           try {
-            return await (value as (...a: unknown[]) => unknown).apply(target, args);
+            const out = await (value as (...a: unknown[]) => unknown).apply(target, args);
+            // Clear a previous 30s degrade window as soon as the domain answers again.
+            noteDomainSuccess('metadata');
+            return out;
           } catch (e) {
             noteDomainFailure('metadata');
             console.error('metadata domain query failed, falling back to primary:', e instanceof Error ? e.message : String(e));

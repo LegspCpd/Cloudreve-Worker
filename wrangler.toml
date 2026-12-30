@@ -35,7 +35,14 @@ fallthrough = true
 # CockroachDB 不支持（迁移 0010 依赖 PL/pgSQL 触发器与序列语义）。
 #
 # 非 Neon 的 Postgres 建议再绑一个 Hyperdrive（边缘连接池），否则每个
-# isolate 只有 1 条连接、新连接要重新付 TCP+TLS+认证：
+# isolate 只有 1 条连接、新连接要重新付 TCP+TLS+认证。
+#
+# ⚠️ 创建/更新 Hyperdrive 时务必加 --caching-disabled：Hyperdrive 的查询
+# 缓存默认开启（max_age 60s + SWR 15s）且写库后不会失效，登录态 / 权限 /
+# 容量 / 订单这类读己之写的路径会读到旧数据。连接池与预处理语句缓存不受影响。
+#
+#   npx wrangler hyperdrive create cloudreve --connection-string="postgres://..." --caching-disabled
+#   npx wrangler hyperdrive update <ID> --caching-disabled
 #
 # [[hyperdrive]]
 # binding = "HYPERDRIVE"

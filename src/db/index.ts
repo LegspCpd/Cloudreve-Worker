@@ -15,7 +15,18 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { neon, neonConfig } from '@neondatabase/serverless';
 import { buildPgSql, createPgClient, type PgClient } from './pgSql';
+import {
+  assertPostgresUrl,
+  explicitProvider,
+  normalizeDbUrl,
+  providerOfUrl,
+  sameDatabaseTarget,
+} from '../lib/db-url.mjs';
 import type { Env } from '../env';
+
+// Re-exported for the platform contract tests and callers that historically
+// imported these helpers from the db module.
+export { normalizeDbUrl, providerOfUrl };
 
 /**
  * 支持的数据库驱动。
@@ -76,82 +87,6 @@ export function setDefaultProvider(_provider: DbProvider): void {
   // A process-wide default would pick the wrong transport for those URLs.
 }
 
-function explicitProvider(value: string | undefined): DbProvider | null {
-  const v = (value ?? '').trim().replace(/^['"]|['"]$/g, '').toLowerCase();
-  if (v === 'neon') return 'neon';
-  if (v === 'postgres' || v === 'postgresql' || v === 'pg') return 'postgres';
-  return null;
-}
-
-const ORM_ONLY_PARAMS = new Set([
-  'schema',
-  'pgbouncer',
-  'supabase',
-  'connection_limit',
-  'pool_timeout',
-  'statement_cache_size',
-  'directconnection',
-  'relationmode',
-  'uselibpqcompat',
-]);
-
-/**
- * Normalize a connection string coming from env / dashboards.
- *
- * - trims whitespace and accidental wrapping quotes;
- * - adds `postgres://` when the scheme was omitted;
- * - strips ORM-only query parameters (Prisma/Supabase copy-paste) that
- *   postgres.js would forward to the server as unknown startup parameters;
- * - maps libpq-only sslmode values postgres.js does not special-case
- *   (`no-verify`, `verify-ca`) to a supported mode.
- *
- * Returns the original trimmed string when nothing needs to change, so
- * existing equality checks and logs keep their exact value.
- */
-export function normalizeDbUrl(raw: string): string {
-  let value = (raw ?? '').trim();
-  if (!value) return '';
-  if (
-    (value.startsWith('"') && value.endsWith('"')) ||
-    (value.startsWith("'") && value.endsWith("'"))
-  ) {
-    value = value.slice(1, -1).trim();
-  }
-  let addedScheme = false;
-  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
-    value = `postgres://${value}`;
-    addedScheme = true;
-  }
-  let u: URL;
-  try {
-    u = new URL(value);
-  } catch {
-    return value;
-  }
-  if (!/^postgres(?:ql)?:$/i.test(u.protocol)) return value;
-  let changed = addedScheme;
-  for (const key of [...u.searchParams.keys()]) {
-    if (ORM_ONLY_PARAMS.has(key.toLowerCase())) {
-      u.searchParams.delete(key);
-      changed = true;
-    }
-  }
-  const sslmode = u.searchParams.get('sslmode');
-  if (sslmode) {
-    const lower = sslmode.toLowerCase();
-    if (lower === 'no-verify' || lower === 'verify-ca') {
-      u.searchParams.set('sslmode', 'require');
-      changed = true;
-    }
-  }
-  return changed ? u.toString() : value;
-}
-
-/** 按 URL 猜测驱动：Neon 的域名走 HTTP，其余一律走标准 PG 协议。 */
-export function providerOfUrl(url: string): DbProvider {
-  return /neon\.tech|neon\.build/i.test(url) ? 'neon' : 'postgres';
-}
-
 /**
  * 给定 URL 的驱动：显式 DB_PROVIDER 优先，否则按域名识别。
  * 用于主库、备库、分域库各自独立的选型（混用不同供应商时不会串驱动）。
@@ -173,13 +108,24 @@ export function resolveProvider(env: Env): DbProvider {
   return providerOfUrl(primaryDatabaseUrl(env) ?? '');
 }
 
+/** Normalized Hyperdrive connection string when the deployment binds one. */
+export function hyperdriveRuntimeUrl(env: Env): string | null {
+  const hyper = normalizeDbUrl(env.HYPERDRIVE?.connectionString ?? '');
+  return hyper || null;
+}
+
+export function isHyperdriveRuntimeUrl(env: Env, url: string): boolean {
+  const hyper = hyperdriveRuntimeUrl(env);
+  return Boolean(hyper) && url === hyper;
+}
+
 /**
  * 运行时主库连接串：绑了 Hyperdrive 就用它的本地地址（边缘连接池），
- * 否则用 `DATABASE_URL`。迁移/种子脚本仍然读 `DATABASE_URL`。
+ * 否则用 `DATABASE_URL` / `POSTGRES_URL`。迁移/种子脚本仍然优先读 `DATABASE_URL`。
  */
 export function primaryRuntimeUrl(env: Env): string | undefined {
   if (resolveProvider(env) === 'postgres') {
-    const hyper = normalizeDbUrl(env.HYPERDRIVE?.connectionString ?? '');
+    const hyper = hyperdriveRuntimeUrl(env);
     if (hyper) return hyper;
   }
   return primaryDatabaseUrl(env);
@@ -312,12 +258,29 @@ function copyTextOf(value: unknown): string {
   return '';
 }
 
+/**
+ * Optional per-client options for `sqlForUrl`.
+ *
+ * `prepare` enables named prepared statements (postgres.js `.unsafe()` disables
+ * them by default). Cloudflare Hyperdrive requires prepared statements for its
+ * statement cache and recommends them to avoid pool exhaustion; transaction
+ * poolers such as Supabase Supavisor / Prisma pooled do NOT support them, so
+ * this is opt-in and only enabled for Hyperdrive connections.
+ */
+export interface SqlUrlOptions {
+  prepare?: boolean;
+}
+
 /** 取指定连接串的客户端。不做任何可用性判断。 */
-export function sqlForUrl(url: string, provider?: DbProvider): Sql {
+export function sqlForUrl(url: string, provider?: DbProvider, options: SqlUrlOptions = {}): Sql {
   const normalized = normalizeDbUrl(url);
   if (!normalized) throw new Error('数据库连接串为空');
+  // Validate the scheme before handing the URL to a driver: `prisma+postgres://`
+  // or `mysql://` would otherwise fail later with a confusing driver error.
+  assertPostgresUrl(normalized);
   const p = provider ?? providerOfUrl(normalized);
-  const key = `${p}\u0000${normalized}`;
+  const prepare = p === 'postgres' && options.prepare === true;
+  const key = `${p}\u0000${normalized}${prepare ? '\u0000prepare' : ''}`;
 
   if (p === 'neon') {
     // HTTP 驱动，无状态，跨请求复用安全
@@ -358,8 +321,8 @@ export function sqlForUrl(url: string, provider?: DbProvider): Sql {
   if (scope) {
     const hit = scope.conns.get(key);
     if (hit) return hit.sql;
-    const client = createPgClient(normalized, { max: 1 });
-    const sql = buildPgSql(client);
+    const client = createPgClient(normalized, { max: 1, prepare });
+    const sql = buildPgSql(client, { prepare });
     tagSqlHandle(sql, key);
     scope.conns.set(key, { client, sql });
     return sql;
@@ -369,7 +332,7 @@ export function sqlForUrl(url: string, provider?: DbProvider): Sql {
   const cached = clients.get(key);
   if (cached) return cached;
   const max = needsRequestPgScope() ? 1 : 5;
-  const sql = buildPgSql(createPgClient(normalized, { max }));
+  const sql = buildPgSql(createPgClient(normalized, { max, prepare }), { prepare });
   tagSqlHandle(sql, key);
   clients.set(key, sql);
   return sql;
@@ -378,32 +341,56 @@ export function sqlForUrl(url: string, provider?: DbProvider): Sql {
 /**
  * 收集 env 上全部已配置的连接串，主库在前。
  *
- * 主库（`DATABASE_URL`）为必需；备库按 _2.._5 顺序收集，空字符串与
- * 重复项会被剔除（同一连接串配两遍没有意义，还会让同步任务自己覆盖自己）。
+ * 主库（`DATABASE_URL`，缺省回落 `POSTGRES_URL`）为必需；备库按 _2.._5 顺序
+ * 收集，空字符串与重复项会被剔除（同一连接串配两遍没有意义，还会让同步任务
+ * 自己覆盖自己）。
  */
 export function databaseUrls(env: Env): string[] {
-  const raw = env as unknown as Record<string, string | undefined>;
   const out: string[] = [];
   const seen = new Set<string>();
-  for (const name of DB_SECRET_NAMES) {
-    const v = normalizeDbUrl(raw[name] ?? '');
-    if (!v || seen.has(v)) continue;
-    seen.add(v);
-    out.push(v);
+  const primary = primaryDatabaseUrl(env);
+  if (primary) {
+    seen.add(primary);
+    out.push(primary);
+  }
+  for (const url of backupDatabaseUrls(env).map((b) => b.url)) {
+    if (seen.has(url)) continue;
+    seen.add(url);
+    out.push(url);
   }
   return out;
 }
 
+/** Env variables checked for the primary connection string, in order. */
+const PRIMARY_DB_ENV_NAMES = ['DATABASE_URL', 'POSTGRES_URL', 'POSTGRES_URL_NON_POOLING'] as const;
+
+/** Env variable that supplied the primary connection string (diagnostics). */
+export function primaryDatabaseSource(env: Env): string {
+  const raw = env as unknown as Record<string, string | undefined>;
+  for (const name of PRIMARY_DB_ENV_NAMES) {
+    if (normalizeDbUrl(raw[name] ?? '')) return name;
+  }
+  return 'DATABASE_URL';
+}
+
 /**
- * 主库连接串（只看 `DATABASE_URL` 槽位）。
+ * 主库连接串（只看主库槽位，不回落到 `_2.._5`）。
  *
  * 不能取「第一个非空槽位」：只配 Hyperdrive 不配 DATABASE_URL 时，第一个
  * 非空槽位其实是 `DATABASE_URL_2`（备库），会被误当成主库、同时让备库
  * 列表把 `_2` 当成「与主库重复」吞掉。
+ *
+ * 兼容 Vercel Marketplace 的 Supabase 集成：它注入的是 `POSTGRES_URL`
+ * （连接池）/ `POSTGRES_URL_NON_POOLING`（直连），不叫 `DATABASE_URL`。
+ * 有 `DATABASE_URL` 时它的优先级不变。
  */
 export function primaryDatabaseUrl(env: Env): string | undefined {
-  const v = normalizeDbUrl((env as unknown as Record<string, string | undefined>).DATABASE_URL ?? '');
-  return v || undefined;
+  const raw = env as unknown as Record<string, string | undefined>;
+  for (const name of PRIMARY_DB_ENV_NAMES) {
+    const v = normalizeDbUrl(raw[name] ?? '');
+    if (v) return v;
+  }
+  return undefined;
 }
 
 /** 分域库连接串（按环境变量名取，不做压缩对齐——_2 就是日志域，_3 就是元数据域）。 */
@@ -418,8 +405,11 @@ function domainUrlByName(env: Env, name: string): string | null {
   } catch {
     return null;
   }
-  // 与主库相同连接串 → 不算独立域（避免同库自同步/自引用）
-  return v === primaryDatabaseUrl(env) ? null : v;
+  // 与主库是同一个库（含 pooled/direct 两种写法）→ 不算独立域。
+  // 只比字符串不够：Neon 的 -pooler 主机 / Supabase 的 pooler 与直连写法
+  // 不同，但指向同一个库，当成分域库会把迁移刚复制的数据又 DELETE 掉。
+  const primary = primaryDatabaseUrl(env);
+  return primary && sameDatabaseTarget(v, primary) ? null : v;
 }
 
 /** 日志域（audit_logs）。配了 `AUDIT_DB` 且不同于主库时返回其连接串。 */
@@ -448,13 +438,17 @@ export interface BackupDb {
  */
 export function backupDatabaseUrls(env: Env): BackupDb[] {
   const primary = primaryDatabaseUrl(env);
-  const seen = new Set<string>(primary ? [primary] : []);
   const raw = env as unknown as Record<string, string | undefined>;
   const out: BackupDb[] = [];
+  const known: string[] = primary ? [primary] : [];
   for (const name of DB_SECRET_NAMES.slice(1)) {
     const url = normalizeDbUrl(raw[name] ?? '');
-    if (!url || seen.has(url)) continue;
-    seen.add(url);
+    if (!url) continue;
+    // Skip exact duplicates and the same logical database under another
+    // spelling (pooled vs direct): replicating from a DB to itself would
+    // TRUNCATE it and then read zero rows from the source.
+    if (known.some((existing) => sameDatabaseTarget(url, existing))) continue;
+    known.push(url);
     out.push({ url, name });
   }
   return out;
@@ -548,6 +542,8 @@ export interface ResolvedDbHandle {
   source: string;
   /** 是否处于降级（已切到备库）。 */
   degraded: boolean;
+  /** 是否启用了命名预处理语句（仅 Hyperdrive 连接）。 */
+  prepared?: boolean;
 }
 
 /**
@@ -573,11 +569,17 @@ export function resolveActiveDb(env: Env): ResolvedDbHandle {
       };
     }
   }
+  // Hyperdrive requires prepared statements for its statement cache and
+  // documents prepare:false as a cause of pool-acquisition failures. Other
+  // providers (Supabase Supavisor 6543, Prisma pooled) reject prepared
+  // statements across transaction pooling, so the default stays false.
+  const prepared = isHyperdriveRuntimeUrl(env, primaryUrl);
   return {
-    sql: sqlForUrl(primaryUrl, resolveProvider(env)),
+    sql: sqlForUrl(primaryUrl, resolveProvider(env), { prepare: prepared }),
     index: 0,
-    source: 'DATABASE_URL',
+    source: prepared ? 'HYPERDRIVE' : primaryDatabaseSource(env),
     degraded: false,
+    prepared,
   };
 }
 
@@ -853,13 +855,16 @@ export function isUpstream5xxError(err: unknown): boolean {
   return false;
 }
 
-/** fetch 层自己抛出的网络异常（连不上、TLS、连接被重置），也值得重试。 */
+/**
+ * fetch 层自己抛出的网络异常（连不上、TLS、连接被重置），也值得重试。
+ *
+ * Only a `TypeError` produced by fetch ("fetch failed", "Failed to fetch")
+ * counts: a plain TypeError is a programming bug and retrying it just hides
+ * the stack and triples the latency.
+ */
 function isNetworkError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
-  return (
-    err.name === 'TypeError' ||
-    /network|fetch failed|ECONNRESET|ETIMEDOUT|socket hang up|connection/i.test(err.message)
-  );
+  return /network|fetch failed|failed to fetch|ECONNRESET|ETIMEDOUT|socket hang up|connection/i.test(err.message);
 }
 
 /**

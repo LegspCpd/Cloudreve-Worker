@@ -268,7 +268,7 @@ try {
     // 选库（含 failover）集中在 index.ts 的 resolveActiveDb，getSql 与 resolveDb 共用
     assert.ok(idx.includes('export function resolveActiveDb(env: Env)'));
     assert.ok(idx.includes('sql: sqlForUrl(backup.url)'));
-    assert.ok(idx.includes('sql: sqlForUrl(primaryUrl, resolveProvider(env))'));
+    assert.ok(idx.includes('sql: sqlForUrl(primaryUrl, resolveProvider(env), { prepare: prepared })'));
     assert.ok(!idx.includes('sqlForUrl(failoverCandidates[backupIndex]!.url, provider)'));
     assert.ok(shard.includes('resolveActiveDb(env)'));
     assert.ok(shard.includes('observeSqlForSlot(active.sql, active.index)'));
@@ -283,6 +283,9 @@ try {
     assert.ok(rep.includes('resolveProviderForUrl(env, primaryUrl)'));
     assert.ok(rep.includes("lines[lines.length - 1] === ''") && rep.includes('lines.pop()'));
     assert.ok(!rep.includes(".filter((l) => l.length > 0)"));
+    // Copied rows carry explicit ids, so target sequences must be re-aligned.
+    assert.ok(rep.includes('resetSequences(to, table)'));
+    assert.ok(rep.includes('pg_get_serial_sequence'));
   });
 
   await check('runtime DDL readiness is keyed per database target', () => {
@@ -301,11 +304,11 @@ try {
     }
   });
 
-  await check('CLI scripts use neon 1.x query() and close postgres clients', () => {
+  await check('CLI scripts use neon 1.x query(), shared URL helpers and close postgres clients', () => {
     const migrate = read('scripts/migrate.mjs');
     const rotate = read('scripts/rotate-master-key.mjs');
     const seed = read('scripts/seed.mjs');
-    assert.ok(migrate.includes('sql.query(text, [])'));
+    assert.ok(migrate.includes('sql.query(text, params)'));
     assert.ok(migrate.includes('await end()'));
     assert.ok(rotate.includes('sql.query(text, params)'));
     assert.ok(rotate.includes('await exec.end()'));
@@ -313,6 +316,16 @@ try {
     assert.ok(seed.includes('await sql.end()'));
     assert.ok(!rotate.includes('sql(text, params)'));
     assert.ok(!migrate.includes('return (text) => sql(text)'));
+    for (const rel of ['scripts/migrate.mjs', 'scripts/seed.mjs', 'scripts/rotate-master-key.mjs']) {
+      const src = read(rel);
+      assert.ok(src.includes("from '../src/lib/db-url.mjs'"), rel);
+      assert.ok(!/function normalizeUrl\b/.test(src), rel);
+    }
+    // migrate.mjs tracks applied migrations in schema_migrations (shared ledger
+    // with runtime provisioning) instead of replaying every file on each run.
+    assert.ok(migrate.includes('CREATE TABLE IF NOT EXISTS schema_migrations'));
+    assert.ok(migrate.includes('SELECT name FROM schema_migrations'));
+    assert.ok(migrate.includes('INSERT INTO schema_migrations (name)'));
   });
 
   await check('Vercel env sync maps standard DB variable names', () => {
@@ -530,6 +543,206 @@ try {
     assert.ok(audit.includes("noteDomainFailure('audit')"));
     assert.ok(audit.includes('isAvailabilityError(err)'));
     assert.ok(audit.includes('this.fallback'));
+  });
+
+  await check('normalizeDbUrl strips Supabase Vercel workaround and keeps channel_binding', () => {
+    assert.equal(
+      dbIndex.normalizeDbUrl(
+        'postgres://postgres.ref:pw@aws-0-us-east-1.pooler.supabase.com:6543/postgres?workaround=supabase-pooler.vercel',
+      ),
+      'postgres://postgres.ref:pw@aws-0-us-east-1.pooler.supabase.com:6543/postgres',
+    );
+    assert.equal(
+      dbIndex.normalizeDbUrl(
+        'postgres://u:p@ep-x-pooler.us-east-2.aws.neon.tech/db?sslmode=require&channel_binding=require',
+      ),
+      'postgres://u:p@ep-x-pooler.us-east-2.aws.neon.tech/db?sslmode=require&channel_binding=require',
+    );
+    assert.equal(dbIndex.providerOfUrl('postgres://u:p@db.neon.com/db'), 'neon');
+  });
+
+  await check('POSTGRES_URL falls back as the primary connection string', () => {
+    assert.equal(
+      dbIndex.primaryDatabaseUrl({ POSTGRES_URL: 'postgres://u:p@pooler.supabase.com:6543/postgres?pgbouncer=true' }),
+      'postgres://u:p@pooler.supabase.com:6543/postgres',
+    );
+    assert.equal(
+      dbIndex.primaryDatabaseUrl({
+        POSTGRES_URL: 'postgres://u:p@pooler.supabase.com:6543/postgres',
+        POSTGRES_URL_NON_POOLING: 'postgres://u:p@db.supabase.co:5432/postgres',
+      }),
+      'postgres://u:p@pooler.supabase.com:6543/postgres',
+    );
+    // DATABASE_URL still wins when both are set.
+    assert.equal(
+      dbIndex.primaryDatabaseUrl({
+        DATABASE_URL: 'postgres://u:p@primary.example/db',
+        POSTGRES_URL: 'postgres://u:p@fallback.example/db',
+      }),
+      'postgres://u:p@primary.example/db',
+    );
+    assert.equal(dbIndex.primaryDatabaseSource({ POSTGRES_URL: 'postgres://u:p@h/db' }), 'POSTGRES_URL');
+    assert.equal(dbIndex.primaryDatabaseSource({ DATABASE_URL: 'postgres://u:p@h/db' }), 'DATABASE_URL');
+    // backups stay separate from the POSTGRES_URL primary and dedupe works
+    assert.deepEqual(
+      dbIndex.databaseUrls({
+        POSTGRES_URL: 'postgres://u:p@h1/db',
+        DATABASE_URL_2: 'postgres://u:p@h2/db',
+        DATABASE_URL_3: 'postgres://u:p@h1/db',
+      }),
+      ['postgres://u:p@h1/db', 'postgres://u:p@h2/db'],
+    );
+  });
+
+  await check('sqlForUrl rejects non-postgres schemes with an actionable error', () => {
+    assert.throws(
+      () => dbIndex.sqlForUrl('prisma+postgres://accelerate.prisma-data.net/?api_key=x'),
+      /prisma\+postgres/,
+    );
+    assert.throws(() => dbIndex.sqlForUrl('mysql://u:p@h/db'), /postgresql/);
+  });
+
+  { const urlLib = await import(pathToFileURL(path.join(ROOT, 'src/lib/db-url.mjs')).href);
+  await check('runtime URL adaptation handles PlanetScale and Neon default strings', () => {
+    const planet =
+      'postgres://postgres.xxx|write-pool:pw@aws-us-east-1-3.pg.psdb.cloud:6432/postgres?sslmode=verify-full&sslrootcert=system&sslnegotiation=direct';
+    const workers = urlLib.adaptPgUrlForRuntime(planet, { workers: true });
+    assert.deepEqual(workers.adjustments, ['sslnegotiation']);
+    assert.ok(!workers.url.includes('sslnegotiation='), workers.url);
+    assert.ok(workers.url.includes('sslrootcert=system'), workers.url);
+    assert.ok(workers.url.includes('sslmode=verify-full'), workers.url);
+    const node = urlLib.adaptPgUrlForRuntime(planet, { workers: false });
+    assert.equal(node.url, planet);
+    assert.equal(node.adjustments.length, 0);
+    // Workers: client cert files cannot be read; only sslrootcert=system survives.
+    const certs = urlLib.adaptPgUrlForRuntime(
+      'postgres://u:p@db.example.com/db?sslmode=require&sslcert=/tmp/c.pem&sslkey=/tmp/k.pem&sslrootcert=/tmp/ca.pem',
+      { workers: true },
+    );
+    assert.deepEqual(certs.adjustments.sort(), ['sslcert', 'sslkey', 'sslrootcert']);
+    assert.ok(!/sslcert|sslkey|sslrootcert/.test(certs.url), certs.url);
+    // Neon's default channel_binding=require is reported for downgrade.
+    const neonUrl =
+      'postgres://u:p@ep-x-pooler.us-east-2.aws.neon.tech/db?sslmode=require&channel_binding=require';
+    assert.equal(urlLib.adaptPgUrlForRuntime(neonUrl, { workers: true }).channelBindingRequired, true);
+    assert.equal(urlLib.adaptPgUrlForRuntime(neonUrl, { workers: false }).channelBindingRequired, true);
+  });
+
+  await check('same-database detection dedupes pooled/direct spellings', () => {
+    // Neon: -pooler vs direct endpoint of the same compute.
+    assert.equal(
+      urlLib.sameDatabaseTarget(
+        'postgres://u:p@ep-x-pooler.us-east-2.aws.neon.tech/db',
+        'postgres://u:p@ep-x.us-east-2.aws.neon.tech/db',
+      ),
+      true,
+    );
+    // Supabase: direct db.<ref> vs shared pooler with postgres.<ref> user.
+    assert.equal(
+      urlLib.sameDatabaseTarget(
+        'postgres://postgres:secret@db.abcdefghijklmnop.supabase.co:5432/postgres',
+        'postgres://postgres.abcdefghijklmnop:pw@aws-0-us-east-1.pooler.supabase.com:6543/postgres',
+      ),
+      true,
+    );
+    // Different databases on one host stay distinct.
+    assert.equal(
+      urlLib.sameDatabaseTarget('postgres://u:p@h.example/db1', 'postgres://u:p@h.example/db2'),
+      false,
+    );
+    // A domain DB that is the primary in another spelling is ignored...
+    assert.equal(
+      dbIndex.metadataDomainUrl({
+        DATABASE_URL: 'postgres://u:p@ep-x.us-east-2.aws.neon.tech/db',
+        METADATA_DB: 'postgres://u:p@ep-x-pooler.us-east-2.aws.neon.tech/db',
+      }),
+      null,
+    );
+    // ...and a same-database backup does not survive dedupe.
+    assert.deepEqual(
+      dbIndex.backupDatabaseUrls({
+        DATABASE_URL: 'postgres://u:p@ep-x.aws.neon.tech/db',
+        DATABASE_URL_2: 'postgres://u:p@ep-x-pooler.aws.neon.tech/db',
+        DATABASE_URL_3: 'postgres://u:p@ep-y.aws.neon.tech/db',
+      }),
+      [{ url: 'postgres://u:p@ep-y.aws.neon.tech/db', name: 'DATABASE_URL_3' }],
+    );
+  }); }
+
+  await check('createPgClient downgrades channel_binding on Workers and keeps it elsewhere', async () => {
+    const original = globalThis.caches;
+    try {
+      delete globalThis.caches;
+      const node = pgSql.createPgClient(
+        'postgres://u:p@ep-x.aws.neon.tech/db?sslmode=require&channel_binding=require',
+      );
+      const planet = pgSql.createPgClient(
+        'postgres://p.xxx|pool:pw@aws-us-east-1-3.pg.psdb.cloud:6432/postgres?sslmode=verify-full&sslrootcert=system&sslnegotiation=direct',
+      );
+      try {
+        assert.equal(node.options.channel_binding, 'require');
+        assert.equal(planet.options.sslnegotiation, 'direct');
+      } finally {
+        await Promise.all([node.end(), planet.end()]);
+      }
+      globalThis.caches = { default: { match() {} } };
+      const workersCb = pgSql.createPgClient(
+        'postgres://u:p@ep-x.aws.neon.tech/db?sslmode=require&channel_binding=require',
+      );
+      const workersPlanet = pgSql.createPgClient(
+        'postgres://p.xxx|pool:pw@aws-us-east-1-3.pg.psdb.cloud:6432/postgres?sslmode=verify-full&sslrootcert=system&sslnegotiation=direct',
+      );
+      try {
+        assert.equal(workersCb.options.channel_binding, 'prefer');
+        assert.notEqual(workersPlanet.options.sslnegotiation, 'direct');
+        assert.equal(workersPlanet.options.ssl, 'verify-full');
+      } finally {
+        await Promise.all([workersCb.end(), workersPlanet.end()]);
+      }
+    } finally {
+      if (original === undefined) delete globalThis.caches;
+      else globalThis.caches = original;
+    }
+  });
+
+  await check('Hyperdrive connections enable prepared statements and are marked prepared', () => {
+    const env = {
+      DATABASE_URL: 'postgres://u:p@db.example.com/db',
+      HYPERDRIVE: { connectionString: 'postgres://user:pass@abcdef.hyperdrive.local:5432/db' },
+    };
+    assert.equal(dbIndex.resolveProvider(env), 'postgres');
+    assert.equal(
+      dbIndex.primaryRuntimeUrl(env),
+      'postgres://user:pass@abcdef.hyperdrive.local:5432/db',
+    );
+    const handle = dbIndex.resolveActiveDb(env);
+    assert.equal(handle.prepared, true);
+    assert.equal(handle.source, 'HYPERDRIVE');
+    const direct = dbIndex.resolveActiveDb({ DATABASE_URL: 'postgres://u:p@db.example.com/db' });
+    assert.equal(direct.prepared, false);
+    assert.equal(direct.source, 'DATABASE_URL');
+  });
+
+  await check('buildPgSql forwards prepare:true to unsafe() only when enabled', async () => {
+    const calls = [];
+    const client = {
+      unsafe: (...args) => {
+        calls.push(args);
+        return Promise.resolve([]);
+      },
+      begin: async () => [],
+    };
+    const plain = pgSql.buildPgSql(client);
+    await plain`SELECT ${1}`;
+    assert.equal(calls[0].length, 2);
+    const prepared = pgSql.buildPgSql(client, { prepare: true });
+    await prepared`SELECT ${2}`;
+    assert.deepEqual(calls[1][2], { prepare: true });
+  });
+
+  await check('domain failover clears its degrade window on a successful query', () => {
+    assert.ok(read('src/services/context.ts').includes("noteDomainSuccess('metadata')"));
+    assert.ok(read('src/db/audit.ts').includes('noteDomainSuccess('));
   });
 
   await check('db-status probes the real domain env names', () => {

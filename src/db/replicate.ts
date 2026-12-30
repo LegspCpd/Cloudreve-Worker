@@ -247,7 +247,43 @@ async function syncTable(
     offset += CHUNK_ROWS;
   }
 
+  await resetSequences(to, table);
+
   return { table, rows: total, chunks };
+}
+
+/**
+ * Re-align serial / identity sequences after copying rows with explicit ids.
+ *
+ * `TRUNCATE` without `RESTART IDENTITY` leaves the target sequence untouched and
+ * `COPY` does not advance it, so the first insert on a promoted backup would
+ * start at 1 and collide with the copied primary keys. Works on every provider
+ * (information_schema + pg_get_serial_sequence + setval are core Postgres).
+ */
+async function resetSequences(sql: Sql, table: string): Promise<void> {
+  const cols = (await sql`
+    SELECT column_name FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = ${table}
+      AND (is_identity = 'YES' OR column_default LIKE 'nextval(%')
+    ORDER BY ordinal_position
+  `) as Array<{ column_name: string }>;
+  for (const { column_name: col } of cols) {
+    const seqRows = (await sql`
+      SELECT pg_get_serial_sequence(${`public.${table}`}, ${col}) AS seq
+    `) as Array<{ seq: string | null }>;
+    const seq = seqRows[0]?.seq;
+    if (!seq) continue;
+    const identCol = ident(col);
+    const identTable = ident(table);
+    await withRetry(() =>
+      sql(
+        `SELECT setval($1::regclass,
+           GREATEST(COALESCE((SELECT MAX(${identCol}) FROM ${identTable}), 0), 1),
+           (SELECT MAX(${identCol}) FROM ${identTable}) IS NOT NULL)`, // static-audit:allow - ident() escaped identifiers
+        [seq],
+      ),
+    );
+  }
 }
 
 /**

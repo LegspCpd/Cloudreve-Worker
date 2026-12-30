@@ -11,6 +11,13 @@ export interface Env {
    */
   DATABASE_URL: string;
   /**
+   * Vercel Marketplace 的 Supabase 集成注入的主库连接串（连接池）。
+   * 没有 `DATABASE_URL` 时作为主库的回落（见 db/index.ts 的 primaryDatabaseUrl）。
+   */
+  POSTGRES_URL?: string;
+  /** Supabase 集成的直连串（迁移/管理工具用）；仅在 `POSTGRES_URL` 也没有时回落。 */
+  POSTGRES_URL_NON_POOLING?: string;
+  /**
    * 备库连接串（可选，自己建好后填）。取值形如
    * `postgresql://...:...@ep-yyy.aws.neon.tech/cloudreve?sslmode=require`。
    *

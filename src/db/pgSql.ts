@@ -8,6 +8,7 @@
  * 与 Neon HTTP 驱动的差异只在**传输层**：SQL 方言、schema、迁移完全一致。
  */
 import postgres from 'postgres';
+import { adaptPgUrlForRuntime, defaultPgSsl } from '../lib/db-url.mjs';
 import type { Sql, SqlQuery } from './index';
 
 export type PgClient = ReturnType<typeof postgres>;
@@ -24,12 +25,17 @@ class PgQuery<T = Record<string, unknown>> implements SqlQuery<T> {
     private readonly client: PgClient,
     readonly text: string,
     readonly values: readonly unknown[],
+    private readonly prepare = false,
   ) {}
 
   private run(): Promise<T[]> {
-    return this.client
-      .unsafe(this.text, this.values as never[])
-      .then((rows) => rows as unknown as T[]);
+    // postgres.js's `.unsafe()` forces `prepare: false`; pass it explicitly
+    // when this client was created for Hyperdrive (named prepared statements
+    // are required for Hyperdrive's statement cache).
+    const pending = this.prepare
+      ? this.client.unsafe(this.text, this.values as never[], { prepare: true } as never)
+      : this.client.unsafe(this.text, this.values as never[]);
+    return pending.then((rows) => rows as unknown as T[]);
   }
 
   then<TResult1 = T[], TResult2 = never>(
@@ -59,17 +65,18 @@ function pendingQuery<T>(
   client: PgClient,
   first: TemplateStringsArray | string,
   rest: unknown[],
+  prepare: boolean,
 ): PgQuery<T> {
   if (typeof first === 'string') {
     const values = Array.isArray(rest[0]) ? (rest[0] as unknown[]) : rest;
-    return new PgQuery<T>(client, first, values.map(nullIfUndefined));
+    return new PgQuery<T>(client, first, values.map(nullIfUndefined), prepare);
   }
   let text = '';
   for (let i = 0; i < first.length; i++) {
     text += first[i];
     if (i < rest.length) text += `$${i + 1}`;
   }
-  return new PgQuery<T>(client, text, rest.map(nullIfUndefined));
+  return new PgQuery<T>(client, text, rest.map(nullIfUndefined), prepare);
 }
 
 /** postgres.js rejects `undefined` parameters; Neon's HTTP JSON body treats it as null. */
@@ -103,17 +110,25 @@ interface CopyWritable {
   }>;
 }
 
+export interface PgSqlOptions {
+  /** Enable named prepared statements (Hyperdrive). Default false. */
+  prepare?: boolean;
+}
+
 /** 用给定客户端构造 `Sql`（导出给单测用；业务代码走 `sqlForUrl`）。 */
-export function buildPgSql(client: PgClient): Sql {
+export function buildPgSql(client: PgClient, options: PgSqlOptions = {}): Sql {
+  const prepare = options.prepare === true;
   const sql = ((first: TemplateStringsArray | string, ...rest: unknown[]) =>
-    pendingQuery(client, first, rest)) as unknown as Sql;
+    pendingQuery(client, first, rest, prepare)) as unknown as Sql;
 
   sql.transaction = async <T = Record<string, unknown>>(queries: readonly SqlQuery<T>[]) => {
     return (await client.begin(async (tx) => {
       const out: T[][] = [];
       for (const q of queries) {
         if (q instanceof PgQuery) {
-          const rows = await tx.unsafe(q.text, q.values as never[]);
+          const rows = prepare
+            ? await tx.unsafe(q.text, q.values as never[], { prepare: true } as never)
+            : await tx.unsafe(q.text, q.values as never[]);
           out.push(rows as unknown as T[]);
         } else {
           // 不是本驱动创建的查询：在这里 `await` 会落到事务**之外**执行，
@@ -173,46 +188,61 @@ export function buildPgSql(client: PgClient): Sql {
 export interface PgClientOptions {
   /** Pool size. Workers request scopes use 1; Node runtime reuse uses a small pool. */
   max?: number;
+  /** Enable named prepared statements (Hyperdrive). Default false. */
+  prepare?: boolean;
 }
 
-function isLocalHost(hostname: string): boolean {
-  const h = hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '0.0.0.0' || h === '') return true;
-  // Hyperdrive / local-dev endpoints use internal hostnames where TLS
-  // negotiation may not be available.
-  return h.endsWith('.local') || h.includes('hyperdrive') || !h.includes('.');
+/** Cloudflare Workers runtime detection (same signal as needsRequestPgScope). */
+function isWorkersRuntime(): boolean {
+  const g = globalThis as unknown as {
+    caches?: { default?: { match?: unknown } };
+    navigator?: { userAgent?: string };
+  };
+  if (typeof g.caches?.default?.match === 'function') return true;
+  return /^Cloudflare-Workers\b/i.test(g.navigator?.userAgent ?? '');
 }
+
+let warnedChannelBinding = false;
 
 export function createPgClient(url: string, options: PgClientOptions = {}): PgClient {
+  // Cloudflare Workers sockets cannot negotiate ALPN, read certificate files,
+  // or expose the peer certificate for SCRAM channel binding. Strip/handle
+  // those params so provider default strings (PlanetScale's
+  // sslnegotiation=direct, Neon's channel_binding=require) still connect.
+  const adapted = adaptPgUrlForRuntime(url, { workers: isWorkersRuntime() });
+  const target = adapted.url;
+  const channelBinding =
+    adapted.channelBindingRequired && isWorkersRuntime() ? 'prefer' : undefined;
+  if (channelBinding && !warnedChannelBinding) {
+    warnedChannelBinding = true;
+    console.warn(
+      '[db] channel_binding=require downgraded to prefer on Workers: this runtime cannot hash the peer certificate. TLS is still used when sslmode requires it.',
+    );
+  }
   // Most managed providers require TLS even when the copied URL omits
   // sslmode. `prefer` negotiates TLS when available and falls back to
   // plaintext (e.g. self-hosted Postgres without TLS, local dev), while an
   // explicit sslmode/ssl in the URL always wins. SecureTransport in
   // postgres.js keeps the same semantics on Workers and Node.
-  let ssl: 'prefer' | undefined;
-  try {
-    const parsed = new URL(url);
-    if (!/(?:^|[?&])(?:sslmode|ssl)=/i.test(url) && !isLocalHost(parsed.hostname)) {
-      ssl = 'prefer';
-    }
-  } catch {
-    // Let postgres.js report malformed URLs.
-  }
-  return postgres(url, {
+  const ssl = defaultPgSsl(target);
+  return postgres(target, {
     // Workers 里连接不能跨请求共享；每个请求作用域保留 1 条连接。
     // Node 运行时（EdgeOne / Vercel）跨请求复用连接池，省掉每次握手的
     // TCP+TLS+认证开销；高并发场景在 Cloudflare 侧建议配 Hyperdrive。
     max: options.max ?? 1,
     idle_timeout: 20,
     connect_timeout: 15,
-    // Supabase 事务池化（6543）、Prisma pooled、PgBouncer 等不支持
-    // 命名预处理语句，必须关掉。
-    prepare: false,
+    // Named prepared statements are disabled by default: Supabase Supavisor
+    // (6543), Prisma pooled and PgBouncer transaction pools reject them across
+    // back-end connections. Hyperdrive explicitly requires them (see
+    // SqlUrlOptions.prepare in db/index.ts), so it opts in per connection.
+    prepare: options.prepare === true,
     // 本库只用内置类型（无 enum / domain / 自定义复合类型），不需要 postgres.js
     // 在建连时多跑一次 pg_type 目录查询来发现自定义类型 —— Workers 上句柄是
     // 每请求新建的，这一次往返会摊到每个请求上；Node 池下也省掉建连开销。
     fetch_types: false,
     ...(ssl ? { ssl } : {}),
+    ...(channelBinding ? { channel_binding: channelBinding } : {}),
     // JSON 参数沿用 Neon 的约定，在仓库层已经序列化为文本。
     // postgres.js 对推断出的 json/jsonb 参数默认再次 stringify，
     // 结果 jsonb 字段访问失效，合并设置时还会把对象变成数组。
