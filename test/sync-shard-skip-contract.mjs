@@ -59,9 +59,10 @@ check('分域表并入 skipSet', /for \(const t of shardedTables\) skipSet\.add\
 // 6) 事实前提：domainBootstrap 确实会清空主库侧（否则这个修复无意义）
 {
   const db = readFileSync(path.join(ROOT, 'src/db/domainBootstrap.ts'), 'utf8');
-  check('搬迁后会 DELETE FROM audit_logs', /primary`DELETE FROM audit_logs`/.test(db));
-  check('搬迁后会 DELETE FROM metadata', /primary`DELETE FROM metadata`/.test(db));
-  check('确认是主库侧被清（primary 别名）', /delete|DELETE/.test(db) && /primary/.test(db));
+  check('只对审计和元数据表执行搬迁', db.includes("domain === 'audit' ? 'audit_logs' : 'metadata'"));
+  check('主库在写锁内核对数据版本后才清理', db.includes('await primary.transaction([') &&
+    db.includes('LOCK TABLE ${name} IN SHARE ROW EXCLUSIVE MODE') &&
+    db.includes('DELETE FROM ${name} WHERE (SELECT ok FROM verified)'));
 }
 
 console.log('');

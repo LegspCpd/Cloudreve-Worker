@@ -19,11 +19,9 @@
  * ## 幂等与并发
  *
  *   - DDL 全部 IF NOT EXISTS，天然幂等；
- *   - 数据搬迁用 KV 标记（`shard:migrated:<domain>`）只做一次；
- *   - 两个 isolate 并发迁移的竞态：metadata 有唯一索引（file_id,name），
- *     用 ON CONFLICT DO NOTHING 吞掉重复；audit_logs 无唯一键，并发窗口
- *     内可能出少量重复行（管理端日志展示层面的瑕疵，无害），KV 最终一致
- *     后窗口关闭。搬迁期间请求被自举闸门串行化，正常部署不会并发。
+ *   - 数据搬迁用 KV 标记（`shard:migrated:<domain>:<fingerprint>`）按目标库记录；
+ *   - 按主键重试时只接受完全一致的记录。写入目标库并校准序列后，
+ *     在主库锁内核对每一批的行版本，发现源数据变化则保留主库并停止迁移。
  */
 import type { Env } from '../env';
 import { kvFor } from '../lib/kvRouter';
@@ -94,41 +92,93 @@ async function ensureDomainDdl(env: Env, domain: 'audit' | 'metadata', url: stri
   await kv.put(flag, '1');
 }
 
-/**
- * 把主库一张表复制到域库（幂等，可断点续跑），全部复制完成后才清空主库侧。
- *
- * 两阶段的原因（v1 的教训）：「插一批删一批」中途失败会把数据劈成两半，
- * 任何一侧都不完整。改成「先复制到空、再统一清空」：复制用显式 id +
- * ON CONFLICT 幂等，失败重跑自动续；清空只在复制完成（SELECT 已为空）后
- * 执行。清空后又有新写入主库（降级窗口内的请求）也没关系——下次重跑
- * 会把这些行补搬过去。
- */
-async function copyAndPurge(
-  primary: Sql,
-  domain: Sql,
-  table: 'audit_logs' | 'metadata',
-  insertRows: (rows: Record<string, unknown>[]) => Promise<void>,
-): Promise<void> {
-  // phase 1：复制。按 id 游标推进；失败重跑从主库剩余行继续（幂等）。
-  let lastId = 0;
-  for (let round = 0; round < 10000; round++) {
-    const rows =
-      table === 'audit_logs'
-        ? ((await primary`SELECT id, created_at, user_id, type, meta FROM audit_logs WHERE id > ${lastId} ORDER BY id LIMIT ${BATCH}`) as Record<string, unknown>[])
-        : ((await primary`SELECT id, created_at, updated_at, deleted_at, name, value, file_id, is_public FROM metadata WHERE id > ${lastId} ORDER BY id LIMIT ${BATCH}`) as Record<string, unknown>[]);
-    if (rows.length === 0) break;
-    await insertRows(rows);
-    lastId = Math.max(...rows.map((r) => Number(r.id)));
+// Keep the wire payload as PostgreSQL text. Converting BIGSERIAL, JSON numbers
+// or timestamps through JS numbers and Date silently changes real records.
+// Each page needs only one small receipt in memory during the next page.
+const PAGE_STAMP = `encode(sha256(convert_to(
+  string_agg(id::text || ':' || version, ',' ORDER BY id), 'UTF8'
+)), 'hex')`;
+
+type DomainPage = { last_id: string | null; payload: string; stamp: string };
+
+async function copyAndPurge(primary: Sql, domain: Sql, table: 'audit_logs' | 'metadata'): Promise<void> {
+  // Only these literals are interpolated as identifiers. All data is bound.
+  const name = table === 'audit_logs' ? 'audit_logs' : 'metadata';
+  const stamps: string[] = [];
+  let cursor: string | null = null;
+  for (;;) {
+    const [page]: DomainPage[] = await primary(`
+      SELECT max(id)::text AS last_id, jsonb_agg(payload ORDER BY id)::text AS payload,
+             ${PAGE_STAMP} AS stamp
+      FROM (
+        SELECT t.id, t.xmin::text AS version, to_jsonb(t) AS payload
+        FROM ${name} t WHERE $1::bigint IS NULL OR t.id > $1::bigint
+        ORDER BY t.id LIMIT $2
+      ) batch
+    `, [cursor, BATCH]);
+    if (page.last_id === null) break;
+    if (stamps.length >= 10000) throw new Error('Domain migration exceeded its batch limit');
+
+    // A conflict is a successful retry only when every column matches.
+    // Rewriting an identical ID also changes xmin if two differently named
+    // connections actually point at the same table, making cleanup fail safe.
+    const [copied] = await domain<{ ok: boolean }>(`
+      WITH incoming AS (
+        SELECT * FROM jsonb_populate_recordset(NULL::${name}, $1::text::jsonb)
+      ), written AS (
+        INSERT INTO ${name} AS dest SELECT * FROM incoming
+        -- jsonb_populate_recordset silently ignores unknown fields. Every
+        -- row has the same source columns, so check the first one once.
+        WHERE (SELECT to_jsonb(i) FROM incoming i LIMIT 1)
+          ?& ARRAY(SELECT jsonb_object_keys($1::text::jsonb -> 0))
+        ON CONFLICT (id) DO UPDATE SET id = dest.id
+          WHERE dest IS NOT DISTINCT FROM EXCLUDED
+        RETURNING dest.*
+      )
+      SELECT NOT EXISTS (SELECT * FROM incoming EXCEPT SELECT * FROM written) AS ok
+    `, [page.payload]);
+    if (!copied.ok) throw new Error(`Conflicting rows or schema in domain table ${name}`);
+    stamps.push(page.stamp);
+    cursor = page.last_id;
   }
 
-  // phase 2：主库已无剩余行（或本品牌上轮已复制完）→ 清空主库侧并校准序列。
-  if (table === 'audit_logs') {
-    await primary`DELETE FROM audit_logs`;
-    await domain`SELECT setval(pg_get_serial_sequence('audit_logs','id'), GREATEST((SELECT COALESCE(MAX(id),1) FROM audit_logs), 1))`;
-  } else {
-    await primary`DELETE FROM metadata`;
-    await domain`SELECT setval(pg_get_serial_sequence('metadata','id'), GREATEST((SELECT COALESCE(MAX(id),1) FROM metadata), 1))`;
-  }
+  // Align the destination first, without winding an already advanced sequence
+  // backwards. A failed alignment must leave the primary intact.
+  const [, aligned] = await domain.transaction([
+    domain(`LOCK TABLE ${name} IN SHARE ROW EXCLUSIVE MODE`),
+    domain(`
+      WITH position AS (
+        SELECT pg_get_serial_sequence($1, 'id')::regclass AS seq, max(id) AS highest FROM ${name}
+      )
+      SELECT seq IS NOT NULL AS ok,
+        CASE WHEN highest > COALESCE(pg_sequence_last_value(seq), 0) THEN setval(seq, highest) END
+      FROM position
+    `, [name]),
+  ]);
+
+  if (!aligned[0]?.ok) throw new Error(`Missing sequence on domain table ${name}`);
+
+  // Take the snapshot AFTER the lock is acquired. Compare the ordered IDs and
+  // row versions of all pages, so even a new row behind the cursor, an edit
+  // or a concurrent deletion cancels the entire purge.
+  const [, result] = await primary.transaction([
+    primary(`LOCK TABLE ${name} IN SHARE ROW EXCLUSIVE MODE`),
+    primary(`
+      WITH pages AS (
+        SELECT part, ${PAGE_STAMP} AS stamp
+        FROM (
+          SELECT id, xmin::text AS version, (row_number() OVER (ORDER BY id) - 1) / $1::int AS part
+          FROM ${name}
+        ) numbered GROUP BY part
+      ), verified AS (
+        SELECT COALESCE(jsonb_agg(stamp ORDER BY part), '[]'::jsonb) = $2::text::jsonb AS ok FROM pages
+      ), removed AS (
+        DELETE FROM ${name} WHERE (SELECT ok FROM verified)
+      )
+      SELECT ok FROM verified
+    `, [BATCH, JSON.stringify(stamps)]),
+  ]);
+  if (!result[0]?.ok) throw new Error(`Source changed while migrating ${name}`);
 }
 
 /** 单域自举：DDL + 数据搬迁（KV 标记幂等）。 */
@@ -154,36 +204,20 @@ async function ensureDomain(
       prepare: isHyperdriveRuntimeUrl(env, primaryUrl),
     });
 
-    if (domain === 'audit') {
-      await copyAndPurge(primary, domainSql, 'audit_logs', async (rows) => {
-        for (const r of rows) {
-          await domainSql`
-            INSERT INTO audit_logs (id, created_at, user_id, type, meta)
-            VALUES (${Number(r.id)}, ${r.created_at}, ${r.user_id}, ${Number(r.type)}, ${JSON.stringify(r.meta ?? {})}::jsonb)
-            ON CONFLICT (id) DO NOTHING
-          `;
-        }
-      });
-    } else {
-      await copyAndPurge(primary, domainSql, 'metadata', async (rows) => {
-        for (const r of rows) {
-          await domainSql`
-            INSERT INTO metadata (id, created_at, updated_at, deleted_at, name, value, file_id, is_public)
-            VALUES (${Number(r.id)}, ${r.created_at}, ${r.updated_at}, ${r.deleted_at}, ${r.name}, ${r.value},
-                    ${Number(r.file_id)}, ${r.is_public === true})
-            ON CONFLICT (file_id, name) DO NOTHING
-          `;
-        }
-      });
-    }
-
-    await kv.put(migratedFlag, '1');
-    await clearDomainDown(env, domain);
+    await copyAndPurge(primary, domainSql, domain === 'audit' ? 'audit_logs' : 'metadata');
   } catch (e) {
     // 建表/搬迁失败：该域长 TTL 降级回主库（主库表 schema 永远在，搬迁
     // 语义保证主库侧数据完整直到全部复制成功），cron 每小时重试。
     await persistDomainDown(env, domain, 60 * 60);
     throw e;
+  }
+  // Cleanup committed. A failed KV write must not send reads back to the
+  // emptied primary. Without the flag bootstrap can safely run again.
+  await clearDomainDown(env, domain);
+  try {
+    await kv.put(migratedFlag, '1');
+  } catch {
+    console.warn(`Domain migration completed but its marker could not be saved for ${domain}`);
   }
 }
 
