@@ -99,13 +99,17 @@ export function assertPostgresUrl(url) {
   try {
     u = new URL(url);
   } catch {
-    throw new Error(`数据库连接串格式无效: ${String(url).slice(0, 40)}`);
+    // Static message on purpose: error messages are logged by callers, and a
+    // connection string (or part of one) must never end up in logs.
+    throw new Error('数据库连接串格式无效：需要 postgresql://user:pass@host:5432/db 形式');
   }
   if (!/^postgres(?:ql)?:$/i.test(u.protocol)) {
-    const hint = /prisma/i.test(u.protocol)
-      ? '（Prisma Accelerate 的 prisma+postgres:// 不支持，请改用 Prisma Postgres 控制台的 pooled.db.prisma.io / db.prisma.io 连接串）'
-      : '';
-    throw new Error(`不支持的数据库连接串协议 ${u.protocol}//：仅支持 postgresql://${hint}`);
+    if (/prisma/i.test(u.protocol)) {
+      throw new Error(
+        '不支持的数据库连接串协议：Prisma Accelerate 的 prisma+postgres:// 不支持，请改用 Prisma Postgres 控制台的 pooled.db.prisma.io / db.prisma.io 连接串',
+      );
+    }
+    throw new Error('不支持的数据库连接串协议：仅支持 postgresql://（或 postgres://）');
   }
   return u;
 }

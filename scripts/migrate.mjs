@@ -119,7 +119,7 @@ async function main() {
   }
   if (!/^postgres(?:ql)?:/i.test(databaseUrl)) {
     console.error(
-      `ERROR: unsupported database URL scheme in "${databaseUrl.slice(0, 12)}…". ` +
+      'ERROR: unsupported database URL scheme. ' +
         'Only postgresql:// (or postgres://) connection strings are supported; ' +
         'for Prisma Postgres use the pooled.db.prisma.io / db.prisma.io URL, not prisma+postgres://.',
     );
