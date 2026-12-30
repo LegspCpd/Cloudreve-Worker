@@ -200,7 +200,10 @@ export async function runSuite({ base, adminEmail, adminPassword, tag, log = () 
     );
     check(
       'admin login: identity matches the env admin',
-      login.json.data?.user?.email === adminEmail.toLowerCase() && login.json.data?.user?.anonymous === false,
+      login.json.data?.user?.email === adminEmail.toLowerCase() &&
+        login.json.data?.user?.anonymous !== true &&
+        typeof login.json.data?.user?.id === 'string' &&
+        login.json.data.user.id.length > 0,
       JSON.stringify(login.json.data?.user)?.slice(0, 140),
     );
     state.adminToken = adminToken;
@@ -214,10 +217,31 @@ export async function runSuite({ base, adminEmail, adminPassword, tag, log = () 
   if (envelope('user/me', me)) {
     check(
       'user/me: authenticated identity matches the login response',
-      me.json.data?.anonymous === false && me.json.data?.id === login.json.data?.user?.id,
+      me.json.data?.anonymous !== true &&
+        typeof me.json.data?.id === 'string' &&
+        me.json.data.id.length > 0 &&
+        me.json.data.id === login.json.data?.user?.id,
       JSON.stringify(me.json.data)?.slice(0, 140),
     );
   }
+
+  // A default storage policy is required even for folders: creating entries
+  // resolves a storage policy through the filesystem. Nothing here touches
+  // object storage; the rule only has to exist for the database-side file
+  // operations. The first policy created becomes the site default.
+  const policy = await req('PUT', '/api/v4/admin/policy', {
+    token: adminToken,
+    body: {
+      name: 'Sim S3',
+      type: 's3',
+      server: 'https://s3.sim.example.com',
+      bucket_name: 'sim',
+      access_key: 'sim-access-key',
+      secret_key: 'sim-secret-key',
+      is_private: true,
+    },
+  });
+  envelope('create default storage policy', policy, { needData: false });
 
   const listMy = async () => {
     const r = await req('GET', '/api/v4/file?uri=cloudreve%3A%2F%2Fmy%2F&page=0&page_size=100', {
@@ -345,7 +369,10 @@ export async function runSuite({ base, adminEmail, adminPassword, tag, log = () 
     if (envelope('second user me', userMe)) {
       check(
         'second user me: authenticated, distinct from admin',
-        userMe.json.data?.anonymous === false && userMe.json.data?.id !== login.json.data?.user?.id,
+        userMe.json.data?.anonymous !== true &&
+          typeof userMe.json.data?.id === 'string' &&
+          userMe.json.data.id.length > 0 &&
+          userMe.json.data.id !== login.json.data?.user?.id,
         JSON.stringify(userMe.json.data)?.slice(0, 140),
       );
     }
