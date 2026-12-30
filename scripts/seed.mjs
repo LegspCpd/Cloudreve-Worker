@@ -45,7 +45,15 @@ function loadDevVars() {
 }
 
 function loadDatabaseUrl() {
-  return process.env.DATABASE_URL || loadDevVars().DATABASE_URL || null;
+  let v = String(process.env.DATABASE_URL || loadDevVars().DATABASE_URL || '').trim();
+  if (
+    (v.startsWith('"') && v.endsWith('"')) ||
+    (v.startsWith("'") && v.endsWith("'"))
+  ) {
+    v = v.slice(1, -1).trim();
+  }
+  if (v && !/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) v = `postgres://${v}`;
+  return v || null;
 }
 
 /** 与 Worker 同一套规则：显式 DB_PROVIDER > 连接串域名。 */
@@ -62,15 +70,28 @@ function loadProvider(url) {
  * seed 只用标签模板与字符串调用，不需要事务，所以这里不做惰性封装。
  */
 function makeSql(url, provider) {
-  if (provider === 'neon') return neon(url);
-  const pg = postgres(url, {
-    max: 1,
-    idle_timeout: 20,
-    connect_timeout: 15,
-    prepare: false,
-    onnotice: () => {},
-  });
-  return (strings, ...values) => {
+  if (provider === 'neon') {
+    const raw = neon(url);
+    const sql = (strings, ...values) => {
+      if (typeof strings === 'string') {
+        const params = Array.isArray(values[0]) ? values[0] : values;
+        return raw.query(strings, params);
+      }
+      return raw(strings, ...values);
+    };
+    sql.end = async () => {};
+    return sql;
+  }
+  const options = { max: 1, idle_timeout: 20, connect_timeout: 15, prepare: false, onnotice: () => {} };
+  try {
+    const u = new URL(url);
+    const local = ['localhost', '127.0.0.1', '::1', '0.0.0.0', '[::1]'].includes(u.hostname);
+    if (!/(?:^|[?&])(?:sslmode|ssl)=/i.test(url) && !local) options.ssl = 'prefer';
+  } catch {
+    // Let postgres.js surface malformed URLs.
+  }
+  const pg = postgres(url, options);
+  const sql = (strings, ...values) => {
     if (typeof strings === 'string') {
       const params = Array.isArray(values[0]) ? values[0] : values;
       return pg.unsafe(strings, params);
@@ -82,6 +103,8 @@ function makeSql(url, provider) {
     }
     return pg.unsafe(text, values);
   };
+  sql.end = () => pg.end({ timeout: 5 });
+  return sql;
 }
 
 /**
@@ -253,6 +276,7 @@ async function main() {
   }
 
   await sql`SELECT setval(pg_get_serial_sequence('users', 'id'), (SELECT MAX(id) FROM users))`;
+  await sql.end().catch(() => {});
 
   console.log('\nSeed completed.');
   console.log('提示：用户根目录会在首次登录时自动创建。');

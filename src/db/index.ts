@@ -4,8 +4,9 @@
  *
  * 两套驱动、同一套 SQL 与迁移：
  *   - Neon：`@neondatabase/serverless` 的 HTTP 驱动，一次查询一次 fetch；
- *   - 其它 PostgreSQL（Supabase / CockroachDB / Xata / Prisma Postgres /
- *     Railway / Render / 自建）：postgres.js 的 `workerd` 构建，走线协议。
+ *   - 其它标准 PostgreSQL（Supabase / Xata / Prisma Postgres / PlanetScale
+ *     Postgres / Railway / Render / 自建）：postgres.js 的 `workerd` 构建，
+ *     走线协议。CockroachDB 的 PL/pgSQL 触发器与序列语义不兼容，未支持。
  *
  * 驱动返回格式有差异，读取路径统一过 `toNum()` / `toBytes()`：
  *   1. BIGINT 可能以 **字符串** 返回（避免 JSON 精度丢失）；
@@ -53,34 +54,110 @@ export interface Sql {
   ): SqlQuery<T>;
   <T = Record<string, unknown>>(text: string, values?: readonly unknown[]): SqlQuery<T>;
   transaction<T = Record<string, unknown>>(queries: readonly SqlQuery<T>[]): Promise<T[][]>;
+  /**
+   * Driver-neutral COPY helpers used by db/replicate.ts.
+   *
+   * Neon HTTP accepts inline `COPY ... FROM STDIN` text, while postgres.js
+   * exposes COPY as Node streams. Hiding that difference behind the driver
+   * keeps replication working on every supported PostgreSQL provider.
+   */
+  copyOutText?(query: string): Promise<string>;
+  copyInText?(query: string, data: string): Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
 // 驱动选择
 // ---------------------------------------------------------------------------
 
-let defaultProvider: DbProvider | null = null;
-
-/** 当前运行环境选定的驱动（由 getSql / resolveDb 设置）。 */
-export function setDefaultProvider(provider: DbProvider): void {
-  defaultProvider = provider;
+/** 当前运行环境选定的驱动（保留 API 兼容；驱动按连接串逐个解析）。 */
+export function setDefaultProvider(_provider: DbProvider): void {
+  // Provider selection is per URL now: a Neon primary can fail over to a
+  // standard PostgreSQL backup (or use a non-Neon audit/metadata domain).
+  // A process-wide default would pick the wrong transport for those URLs.
 }
 
-function providerFromEnv(): DbProvider | null {
-  const g = globalThis as unknown as { process?: { env?: Record<string, string | undefined> } };
-  const v = (g.process?.env?.DB_PROVIDER ?? '').trim().toLowerCase();
+function explicitProvider(value: string | undefined): DbProvider | null {
+  const v = (value ?? '').trim().replace(/^['"]|['"]$/g, '').toLowerCase();
   if (v === 'neon') return 'neon';
-  if (v === 'postgres') return 'postgres';
+  if (v === 'postgres' || v === 'postgresql' || v === 'pg') return 'postgres';
   return null;
+}
+
+const ORM_ONLY_PARAMS = new Set([
+  'schema',
+  'pgbouncer',
+  'supabase',
+  'connection_limit',
+  'pool_timeout',
+  'statement_cache_size',
+  'directconnection',
+  'relationmode',
+  'uselibpqcompat',
+]);
+
+/**
+ * Normalize a connection string coming from env / dashboards.
+ *
+ * - trims whitespace and accidental wrapping quotes;
+ * - adds `postgres://` when the scheme was omitted;
+ * - strips ORM-only query parameters (Prisma/Supabase copy-paste) that
+ *   postgres.js would forward to the server as unknown startup parameters;
+ * - maps libpq-only sslmode values postgres.js does not special-case
+ *   (`no-verify`, `verify-ca`) to a supported mode.
+ *
+ * Returns the original trimmed string when nothing needs to change, so
+ * existing equality checks and logs keep their exact value.
+ */
+export function normalizeDbUrl(raw: string): string {
+  let value = (raw ?? '').trim();
+  if (!value) return '';
+  if (
+    (value.startsWith('"') && value.endsWith('"')) ||
+    (value.startsWith("'") && value.endsWith("'"))
+  ) {
+    value = value.slice(1, -1).trim();
+  }
+  let addedScheme = false;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
+    value = `postgres://${value}`;
+    addedScheme = true;
+  }
+  let u: URL;
+  try {
+    u = new URL(value);
+  } catch {
+    return value;
+  }
+  if (!/^postgres(?:ql)?:$/i.test(u.protocol)) return value;
+  let changed = addedScheme;
+  for (const key of [...u.searchParams.keys()]) {
+    if (ORM_ONLY_PARAMS.has(key.toLowerCase())) {
+      u.searchParams.delete(key);
+      changed = true;
+    }
+  }
+  const sslmode = u.searchParams.get('sslmode');
+  if (sslmode) {
+    const lower = sslmode.toLowerCase();
+    if (lower === 'no-verify' || lower === 'verify-ca') {
+      u.searchParams.set('sslmode', 'require');
+      changed = true;
+    }
+  }
+  return changed ? u.toString() : value;
 }
 
 /** 按 URL 猜测驱动：Neon 的域名走 HTTP，其余一律走标准 PG 协议。 */
 export function providerOfUrl(url: string): DbProvider {
-  return (
-    defaultProvider ??
-    providerFromEnv() ??
-    (/neon\.tech|neon\.build/i.test(url) ? 'neon' : 'postgres')
-  );
+  return /neon\.tech|neon\.build/i.test(url) ? 'neon' : 'postgres';
+}
+
+/**
+ * 给定 URL 的驱动：显式 DB_PROVIDER 优先，否则按域名识别。
+ * 用于主库、备库、分域库各自独立的选型（混用不同供应商时不会串驱动）。
+ */
+export function resolveProviderForUrl(env: Env, url: string): DbProvider {
+  return explicitProvider(env.DB_PROVIDER) ?? providerOfUrl(url);
 }
 
 /**
@@ -90,12 +167,10 @@ export function providerOfUrl(url: string): DbProvider {
  * 现有 Neon 部署不配任何新变量，仍然走 neon，行为完全不变。
  */
 export function resolveProvider(env: Env): DbProvider {
-  const explicit = (env.DB_PROVIDER ?? '').trim().toLowerCase();
-  if (explicit === 'neon') return 'neon';
-  if (explicit === 'postgres') return 'postgres';
+  const explicit = explicitProvider(env.DB_PROVIDER);
+  if (explicit) return explicit;
   if (env.HYPERDRIVE?.connectionString) return 'postgres';
-  const url = primaryDatabaseUrl(env) ?? '';
-  return /neon\.tech|neon\.build/i.test(url) ? 'neon' : 'postgres';
+  return providerOfUrl(primaryDatabaseUrl(env) ?? '');
 }
 
 /**
@@ -104,7 +179,7 @@ export function resolveProvider(env: Env): DbProvider {
  */
 export function primaryRuntimeUrl(env: Env): string | undefined {
   if (resolveProvider(env) === 'postgres') {
-    const hyper = env.HYPERDRIVE?.connectionString?.trim();
+    const hyper = normalizeDbUrl(env.HYPERDRIVE?.connectionString ?? '');
     if (hyper) return hyper;
   }
   return primaryDatabaseUrl(env);
@@ -181,11 +256,47 @@ export async function closePgScope(scope: PgScope): Promise<void> {
 
 const pgScope = new AsyncLocalStorage<PgScope>();
 
+/**
+ * Whether the runtime needs per-request PG sockets.
+ *
+ * Cloudflare Workers sockets are bound to the request I/O context and cannot be
+ * reused across requests, so they must be opened and closed per request. Node
+ * runtimes (EdgeOne Pages / Vercel) have ordinary TCP sockets and can keep a
+ * small pool in module scope, avoiding a full TCP + TLS + auth handshake on
+ * every request (and connection-limit pressure on providers).
+ */
+export function needsRequestPgScope(): boolean {
+  const g = globalThis as unknown as {
+    caches?: { default?: { match?: unknown } };
+    navigator?: { userAgent?: string };
+  };
+  if (typeof g.caches?.default?.match === 'function') return true;
+  // Fallback for Workers runtimes where caches.default is hidden/renamed.
+  return /^Cloudflare-Workers\b/i.test(g.navigator?.userAgent ?? '');
+}
+
+/** `COPY ... TO STDOUT` result shape varies by driver: pull the first string. */
+function copyTextOf(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) {
+    for (const row of value) {
+      if (typeof row === 'string') return row;
+      if (row && typeof row === 'object') {
+        for (const v of Object.values(row as Record<string, unknown>)) {
+          if (typeof v === 'string' && v.length > 0) return v;
+        }
+      }
+    }
+  }
+  return '';
+}
+
 /** 取指定连接串的客户端。不做任何可用性判断。 */
 export function sqlForUrl(url: string, provider?: DbProvider): Sql {
-  if (!url) throw new Error('数据库连接串为空');
-  const p = provider ?? providerOfUrl(url);
-  const key = `${p}\u0000${url}`;
+  const normalized = normalizeDbUrl(url);
+  if (!normalized) throw new Error('数据库连接串为空');
+  const p = provider ?? providerOfUrl(normalized);
+  const key = `${p}\u0000${normalized}`;
 
   if (p === 'neon') {
     // HTTP 驱动，无状态，跨请求复用安全
@@ -198,16 +309,24 @@ export function sqlForUrl(url: string, provider?: DbProvider): Sql {
     // 业务代码里还有 23 处那种写法，这里补一层适配：字符串首参转发到
     // 驱动的 .query()（同样是 $1 占位 + 参数数组，参数化语义不变），
     // 模板调用原样透传 —— transaction 收的也是模板查询，不受影响。
-    const raw = neon(url) as unknown as {
+    const raw = neon(normalized) as unknown as {
       (strings: TemplateStringsArray, ...values: unknown[]): SqlQuery;
       query(text: string, values?: readonly unknown[]): SqlQuery;
       transaction<T = Record<string, unknown>>(queries: readonly SqlQuery<T>[]): Promise<T[][]>;
     };
+    const params = (values: readonly unknown[] | undefined) =>
+      (values ?? []).map((v) => (v === undefined ? null : v));
     const sql = ((first: TemplateStringsArray | string, ...rest: unknown[]) => {
-      if (typeof first === 'string') return raw.query(first, rest[0] as readonly unknown[]);
-      return raw(first, ...rest);
+      if (typeof first === 'string') {
+        return raw.query(first, params(Array.isArray(rest[0]) ? (rest[0] as unknown[]) : rest));
+      }
+      return raw(first, ...params(rest));
     }) as unknown as Sql;
     sql.transaction = (queries) => raw.transaction(queries);
+    sql.copyOutText = async (query) => copyTextOf(await raw.query(query, []));
+    sql.copyInText = async (query, data) => {
+      await raw.query(`${query}\n${data}\\.\n`, []);
+    };
     clients.set(key, sql);
     return sql;
   }
@@ -217,16 +336,17 @@ export function sqlForUrl(url: string, provider?: DbProvider): Sql {
   if (scope) {
     const hit = scope.conns.get(key);
     if (hit) return hit.sql;
-    const client = createPgClient(url);
+    const client = createPgClient(normalized, { max: 1 });
     const sql = buildPgSql(client);
     scope.conns.set(key, { client, sql });
     return sql;
   }
 
-  // Worker 之外（migrate / seed / db-sync 等 CLI）：无请求概念，可长连接复用
+  // 无请求作用域（Node 运行时 / CLI）：跨请求复用连接池
   const cached = clients.get(key);
   if (cached) return cached;
-  const sql = buildPgSql(createPgClient(url));
+  const max = needsRequestPgScope() ? 1 : 5;
+  const sql = buildPgSql(createPgClient(normalized, { max }));
   clients.set(key, sql);
   return sql;
 }
@@ -242,7 +362,7 @@ export function databaseUrls(env: Env): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const name of DB_SECRET_NAMES) {
-    const v = raw[name]?.trim();
+    const v = normalizeDbUrl(raw[name] ?? '');
     if (!v || seen.has(v)) continue;
     seen.add(v);
     out.push(v);
@@ -256,13 +376,13 @@ export function primaryDatabaseUrl(env: Env): string | undefined {
 
 /** 分域库连接串（按环境变量名取，不做压缩对齐——_2 就是日志域，_3 就是元数据域）。 */
 function domainUrlByName(env: Env, name: string): string | null {
-  const v = (env as unknown as Record<string, string | undefined>)[name]?.trim();
+  const v = normalizeDbUrl((env as unknown as Record<string, string | undefined>)[name] ?? '');
   if (!v) return null;
   // 连接串格式校验：管理后台手填容易带空格/引号/缺协议，坏串不能让它
-  // 流进 neon()（构造时同步抛异常会把整个 AppContext 打挂，全站 500）
+  // 流进 neon() / postgres()（构造时同步抛异常会把整个 AppContext 打挂，全站 500）
   try {
-    const u = new URL(v.includes('://') ? v : `postgres://${v}`);
-    if (!u.hostname) return null;
+    const u = new URL(v);
+    if (!u.hostname || !/^postgres(?:ql)?:$/i.test(u.protocol)) return null;
   } catch {
     return null;
   }
@@ -476,6 +596,13 @@ function isTransientError(err: unknown): boolean {
   if (isRateLimitError(err)) return true;
   if (isUpstream5xxError(err)) return true;
   if (isNetworkError(err)) return true;
+  // PostgreSQL SQLSTATE classes for transient failures: connection exceptions
+  // (08xxx), insufficient resources / too many connections (53xxx), admin
+  // shutdown / cannot connect now (57P01-57P03), serialization failure and
+  // deadlock (40001 / 40P01). Provider poolers evict idle connections, so a
+  // first attempt can fail on a dead socket and succeed on retry.
+  const code = (err as { code?: unknown })?.code;
+  if (typeof code === 'string' && /^(?:08|53|40001|40P01|57P01|57P02|57P03)/.test(code)) return true;
   const msg = err instanceof Error ? err.message : String(err);
   return msg.trim().length === 0;
 }

@@ -31,7 +31,7 @@ import { AppError, CodeNotFound, describeError } from './lib/errors';
 import { ensureSettings, loadSettings, prefetchSettings } from './settings/provider';
 import { provision } from './db/provision';
 import { resolveDb } from './db/shard';
-import { closePgScope, createPgScope, enterPgScope, getSql } from './db';
+import { closePgScope, createPgScope, enterPgScope, getSql, needsRequestPgScope } from './db';
 import { kvFor } from './lib/kvRouter';
 import { warmAllCaches } from './services/cacheWarmer';
 import { ensureDomainShards } from './db/domainBootstrap';
@@ -141,6 +141,10 @@ const app = new Hono<AppBindings>();
  * Neon 用的是 HTTP 驱动，没有连接，作用域对它恒为空。
  */
 app.use('*', async (c, next) => {
+  // Node runtimes (EdgeOne Pages / Vercel) have ordinary TCP sockets and reuse
+  // a module-level pool across requests; only Workers need request-scoped
+  // sockets and per-request teardown.
+  if (!needsRequestPgScope()) return next();
   const scope = createPgScope();
   try {
     await enterPgScope(scope, next);

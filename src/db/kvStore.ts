@@ -36,12 +36,16 @@ export interface KvLike {
   }>;
 }
 
-let readyPromise: Promise<void> | null = null;
+// Table readiness is per Sql handle, not process-wide: primary/backup/domain
+// databases are separate targets, and a process-level flag would skip creating
+// key_values on a backup target after the primary already succeeded.
+const readyBySql = new WeakMap<Sql, Promise<void>>();
 
 /** 首次使用时确保表存在（与 0018 迁移同构，幂等）。 */
 async function ensureTable(sql: Sql): Promise<void> {
-  if (!readyPromise) {
-    readyPromise = (async () => {
+  let ready = readyBySql.get(sql);
+  if (!ready) {
+    ready = (async () => {
       await sql`
         CREATE TABLE IF NOT EXISTS key_values (
             key       TEXT PRIMARY KEY,
@@ -55,11 +59,12 @@ async function ensureTable(sql: Sql): Promise<void> {
       `;
     })().catch((err) => {
       // 失败重置，下次调用重试（DB 暂时不可达时不能永久卡死）
-      readyPromise = null;
+      readyBySql.delete(sql);
       throw err;
     });
+    readyBySql.set(sql, ready);
   }
-  await readyPromise;
+  await ready;
 }
 
 export function createDbKv(sql: Sql): KvLike {

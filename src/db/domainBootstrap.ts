@@ -27,7 +27,7 @@
  */
 import type { Env } from '../env';
 import { kvFor } from '../lib/kvRouter';
-import { auditDomainUrl, metadataDomainUrl, primaryRuntimeUrl, sqlForUrl } from './index';
+import { auditDomainUrl, metadataDomainUrl, primaryRuntimeUrl, resolveProviderForUrl, sqlForUrl } from './index';
 import { clearDomainDown, persistDomainDown } from './shard';
 import type { Sql } from './index';
 
@@ -127,7 +127,8 @@ async function ensureDomain(
     const domainSql = sqlForUrl(url);
 
     // 主库句柄：域迁移只读/删主库侧的这两张表
-    const primary = sqlForUrl(primaryUrlOf(env));
+    const primaryUrl = primaryUrlOf(env);
+    const primary = sqlForUrl(primaryUrl, resolveProviderForUrl(env, primaryUrl));
 
     if (domain === 'audit') {
       await copyAndPurge(primary, domainSql, 'audit_logs', async (rows) => {

@@ -41,9 +41,10 @@ export interface Env {
    * 数据库驱动：`neon`（Neon HTTP）或 `postgres`（标准 PostgreSQL 线协议）。
    *
    * 不配时按连接串域名自动判断：`*.neon.tech` 走 neon，其余一律走 postgres。
-   * `postgres` 覆盖 Supabase / CockroachDB / Xata（Postgres）/ Prisma Postgres /
-   * Railway / Render / 自建 Postgres —— 它们都讲同一套 PG 协议，SQL 与迁移不用改。
-   * 用 Neon 的自定义域名时才需要显式写 `neon`。
+   * `postgres` 覆盖 Supabase / Xata（Postgres）/ Prisma Postgres / PlanetScale
+   * Postgres / Railway / Render / 自建 Postgres —— 它们都讲同一套 PG 协议，
+   * SQL 与迁移不用改。用 Neon 的自定义域名时才需要显式写 `neon`。
+   * 备库 / 分域库各自按 URL 识别驱动，不受该值影响。
    */
   DB_PROVIDER?: string;
   /**

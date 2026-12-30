@@ -24,12 +24,12 @@
  */
 import type { Env } from '../env';
 import {
+  auditDomainUrl,
   backupDatabaseUrls,
   failoverEnabled,
   getSql,
+  metadataDomainUrl,
   primaryDatabaseUrl,
-  resolveProvider,
-  setDefaultProvider,
   sqlForUrl,
   type Sql,
 } from './index';
@@ -94,9 +94,6 @@ export function resolveDb(env: Env): DbHandle {
     throw new Error('DATABASE_URL is not configured');
   }
 
-  const provider = resolveProvider(env);
-  setDefaultProvider(provider);
-
   const backups = backupDatabaseUrls(env);
   const now = Date.now();
 
@@ -116,8 +113,11 @@ export function resolveDb(env: Env): DbHandle {
   }
 
   const backupIndex = 0; // 候选按配置顺序取第一个
+  const backupUrl = failoverCandidates[backupIndex]!.url;
   return {
-    sql: sqlForUrl(failoverCandidates[backupIndex]!.url, provider),
+    // Resolve the driver per URL: the backup may be a different provider
+    // (e.g. a standard PostgreSQL backup for a Neon primary).
+    sql: sqlForUrl(backupUrl),
     index: backupIndex + 1,
     source: failoverCandidates[backupIndex]!.name,
     degraded: true,
@@ -248,22 +248,23 @@ export async function applyDomainDownFromKv(env: Env): Promise<void> {
   }
 }
 
-/** 解析分域库句柄：`DATABASE_URL_2`/`_3` 存在且健康 → 域库；否则回退主库。 */
+/** 解析分域库句柄：`AUDIT_DB` / `METADATA_DB` 存在且健康 → 域库；否则回退主库。 */
 export function resolveDomainHandle(env: Env, domain: DomainName): DbHandle {
-  const raw = (env as unknown as Record<string, string | undefined>)[DOMAIN_SOURCE[domain]]?.trim();
-  const primary = primaryDatabaseUrl(env);
-  const url = raw && raw !== primary ? raw : null;
+  // Reuse the validating/normalizing accessors (quotes, missing scheme, same
+  // DB as primary) so a malformed domain URL cannot reach a driver constructor.
+  const url = domain === 'audit' ? auditDomainUrl(env) : metadataDomainUrl(env);
 
   if (!url || Date.now() < (domainDownUntil.get(domain) ?? 0)) {
     return { sql: getSql(env), index: 0, source: SOURCE_NAMES[0], degraded: url !== null };
   }
 
-  // 域库客户端创建是同步的：连接串畸形时 neon() 直接抛异常，而本函数在
-  // AppContext 构造里 —— 不兜住就是「全站每个请求 500」。抛错即视为该域
-  // 短期不可用，回退主库（30s 后重试；连接串修好后自然恢复）。
+  // 域库客户端创建是同步的：连接串畸形时驱动构造函数可能同步抛异常，而
+  // 本函数在 AppContext 构造里 —— 不兜住就是「全站每个请求 500」。抛错即
+  // 视为该域短期不可用，回退主库（30s 后重试；连接串修好后自然恢复）。
   try {
     return {
-      sql: sqlForUrl(url, resolveProvider(env)),
+      // Domain databases may live on a different provider than the primary.
+      sql: sqlForUrl(url),
       index: domain === 'audit' ? 1 : 2,
       source: DOMAIN_SOURCE[domain],
       degraded: false,

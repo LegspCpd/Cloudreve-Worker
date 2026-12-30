@@ -31,7 +31,13 @@
 import type { Env } from '../env';
 import { encodeCopyText } from '../lib/pgCopy';
 import { sqlForUrl, withRetry, type Sql } from './index';
-import { auditDomainUrl, backupDatabaseUrls, metadataDomainUrl, primaryDatabaseUrl } from './index';
+import {
+  auditDomainUrl,
+  backupDatabaseUrls,
+  metadataDomainUrl,
+  primaryDatabaseUrl,
+  resolveProviderForUrl,
+} from './index';
 
 /**
  * 需要同步的表，按「被引用 → 引用者」顺序排列。
@@ -206,26 +212,33 @@ async function syncTable(
 
   for (;;) {
     // 分批导出：文本格式、显式列序，保证与目标表列序无关（只依赖列名）。
-    const copied = (await withRetry(
-      () =>
-        from(`COPY (SELECT ${colList} FROM ${ident(table)} ORDER BY 1 OFFSET ${offset} LIMIT ${CHUNK_ROWS}) TO STDOUT WITH (FORMAT text)`), // static-audit:allow - ident() escaped identifiers
-    )) as unknown;
-
-    const text = firstStringValue(copied);
+    // Drivers hide COPY behind copyOutText/copyInText: Neon HTTP accepts inline
+    // COPY text, postgres.js uses streams. Falling back to the Neon-style
+    // inline query keeps PGlite/fake clients working.
+    const copyOutSql = `COPY (SELECT ${colList} FROM ${ident(table)} ORDER BY 1 OFFSET ${offset} LIMIT ${CHUNK_ROWS}) TO STDOUT WITH (FORMAT text)`; // static-audit:allow - ident() escaped identifiers
+    const text = from.copyOutText
+      ? await withRetry(() => from.copyOutText!(copyOutSql))
+      : firstStringValue(await withRetry(() => from(copyOutSql)));
     if (!text) break;
 
     // ⚠️ `COPY ... TO STDOUT` **不输出表头**（列名走的是协议层的
     // RowDescription 字段，不是数据流）。已用本机 PostgreSQL 16.9
     // 在字节级验证：7 行数据 → 7 行输出，`cat -A` 看不到任何列名行。
     // 所以这里**不能**像 CSV 那样 slice(1)，否则每张表都会静默丢掉第一行。
-    const lines = text.split('\n').filter((l) => l.length > 0);
+    // Text format escapes embedded newlines, so '\n' is strictly the row
+    // separator. Drop only the trailing empty element of the final newline;
+    // an empty line can be a legitimate single-column empty-string row.
+    const lines = text.split('\n');
+    if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
     if (lines.length === 0) break;
 
-    await withRetry(() =>
-      to(
-        `COPY ${ident(table)} (${colList}) FROM STDIN WITH (FORMAT text)\n${lines.join('\n')}\n\\.\n`,
-      ),
-    );
+    const copyInSql = `COPY ${ident(table)} (${colList}) FROM STDIN WITH (FORMAT text)`;
+    const data = `${lines.join('\n')}\n`;
+    if (to.copyInText) {
+      await withRetry(() => to.copyInText!(copyInSql, data));
+    } else {
+      await withRetry(() => to(`${copyInSql}\n${data}\\.\n`));
+    }
 
     chunks += 1;
     total += lines.length;
@@ -341,10 +354,12 @@ export async function syncDatabases(env: Env, options: SyncOptions = {}): Promis
   if (!primaryUrl) throw new Error('DATABASE_URL 未配置，无法同步');
   if (backupUrls.length === 0) throw new Error('没有配置任何备库（DATABASE_URL_2..5），无需同步');
 
-  const primary = sqlForUrl(primaryUrl);
+  const primary = sqlForUrl(primaryUrl, resolveProviderForUrl(env, primaryUrl));
 
   for (const [i, backup] of backupUrls.entries()) {
     log(`→ 同步到备库 ${i + 1}/${backupUrls.length}（${backup.name}）：${describeUrl(backup.url)}`);
+    // Each backup is resolved independently: a Neon primary may replicate to
+    // a standard PostgreSQL backup (and vice versa).
     const backupSql = sqlForUrl(backup.url);
 
     if (options.verify !== false) {
@@ -395,7 +410,7 @@ export async function pullFromPrimary(
 ): Promise<SyncTableResult[]> {
   const primaryUrl = primaryDatabaseUrl(env);
   if (!primaryUrl) throw new Error('DATABASE_URL 未配置');
-  const primary = sqlForUrl(primaryUrl);
+  const primary = sqlForUrl(primaryUrl, resolveProviderForUrl(env, primaryUrl));
   const out: SyncTableResult[] = [];
   for (const t of tables) out.push(await syncTable(primary, target, t));
   return out;

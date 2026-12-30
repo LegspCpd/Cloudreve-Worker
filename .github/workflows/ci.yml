@@ -775,6 +775,10 @@ jobs:
           VERCEL_DATABASE_URL_4: ${{ secrets.VERCEL_DATABASE_URL_4 }}
           VERCEL_DATABASE_URL_5: ${{ secrets.VERCEL_DATABASE_URL_5 }}
           VERCEL_DB_FAILOVER: ${{ vars.VERCEL_DB_FAILOVER }}
+          VERCEL_DB_PROVIDER: ${{ vars.VERCEL_DB_PROVIDER }}
+          VERCEL_AUDIT_DB: ${{ secrets.VERCEL_AUDIT_DB }}
+          VERCEL_METADATA_DB: ${{ secrets.VERCEL_METADATA_DB }}
+          VERCEL_DB_SYNC_SKIP: ${{ vars.VERCEL_DB_SYNC_SKIP }}
           VERCEL_JWT_SECRET: ${{ secrets.VERCEL_JWT_SECRET }}
           VERCEL_SITE_URL: ${{ vars.VERCEL_SITE_URL }}
           VERCEL_RESEND_API_KEY: ${{ secrets.VERCEL_RESEND_API_KEY }}

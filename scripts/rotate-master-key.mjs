@@ -127,12 +127,15 @@ function loadDevVars() {
 }
 
 function loadDatabaseUrl() {
-  return (
-    args['db-url'] ||
-    process.env.DATABASE_URL ||
-    loadDevVars().DATABASE_URL ||
-    null
-  );
+  let v = String(args['db-url'] || process.env.DATABASE_URL || loadDevVars().DATABASE_URL || '').trim();
+  if (
+    (v.startsWith('"') && v.endsWith('"')) ||
+    (v.startsWith("'") && v.endsWith("'"))
+  ) {
+    v = v.slice(1, -1).trim();
+  }
+  if (v && !/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) v = `postgres://${v}`;
+  return v || null;
 }
 
 function loadProvider(url) {
@@ -150,16 +153,23 @@ function loadProvider(url) {
 function makeExecutor(url, provider) {
   if (provider === 'neon') {
     const sql = neon(url);
-    return (text, params = []) => sql(text, params);
+    // neon 1.x only accepts tagged-template calls on the function itself.
+    const run = (text, params = []) => sql.query(text, params);
+    run.end = async () => {};
+    return run;
   }
-  const pg = postgres(url, {
-    max: 1,
-    idle_timeout: 20,
-    connect_timeout: 15,
-    prepare: false,
-    onnotice: () => {},
-  });
-  return (text, params = []) => pg.unsafe(text, params);
+  const options = { max: 1, idle_timeout: 20, connect_timeout: 15, prepare: false, onnotice: () => {} };
+  try {
+    const u = new URL(url);
+    const local = ['localhost', '127.0.0.1', '::1', '0.0.0.0', '[::1]'].includes(u.hostname);
+    if (!/(?:^|[?&])(?:sslmode|ssl)=/i.test(url) && !local) options.ssl = 'prefer';
+  } catch {
+    // Let postgres.js surface malformed URLs.
+  }
+  const pg = postgres(url, options);
+  const run = (text, params = []) => pg.unsafe(text, params);
+  run.end = () => pg.end({ timeout: 5 });
+  return run;
 }
 
 // ---------------------------------------------------------------------------
@@ -374,6 +384,7 @@ async function main() {
   console.log(
     `\n完成：重加密 ${rotated} 行，历史明文重封 ${legacy} 行，已跳过(已轮换) ${skipped} 行，失败 ${errors} 行。`,
   );
+  await exec.end().catch(() => {});
   if (errors > 0) {
     console.error('存在失败记录，请检查上方 ✗ 行后再跑（脚本可重入）。');
     process.exit(1);

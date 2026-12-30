@@ -14,9 +14,9 @@
  * 的 PL/pgSQL 函数体拦腰截断（2026-09-21 生产事故），别再改回去。
  * 新增含 dollar-quote 的迁移时无需改这里，跑 test:db-schema 回归即可。
  *
- * 注意：`neon()` 返回的是**可调用对象**，**没有** `.query()` 方法
- * （@neondatabase/serverless 0.10.x 实测 typeof sql.query === 'undefined'）。
- * 直接以字符串调用即可：`await sql('SELECT 1')`。
+ * Neon 1.x: the returned function can only be used as a tagged template
+ * (`sql\`...\``); conventional calls throw. Use `sql.query(text, params)` for
+ * plain SQL strings (available since 1.x; the old 0.10.x note is obsolete).
  */
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -64,25 +64,54 @@ function loadProvider(url) {
   return /neon\.tech|neon\.build/i.test(url) ? 'neon' : 'postgres';
 }
 
-/** 按驱动创建 `exec(text)`：两边都是一次执行一条语句。 */
+/** Strip wrapping quotes/whitespace and add the scheme when omitted. */
+function normalizeUrl(raw) {
+  let v = String(raw || '').trim();
+  if (
+    (v.startsWith('"') && v.endsWith('"')) ||
+    (v.startsWith("'") && v.endsWith("'"))
+  ) {
+    v = v.slice(1, -1).trim();
+  }
+  if (v && !/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) v = `postgres://${v}`;
+  return v;
+}
+
+/** Use TLS when the URL omitted sslmode and the host is not local. */
+function pgOptions(url) {
+  const base = { max: 1, idle_timeout: 20, connect_timeout: 15, prepare: false, onnotice: () => {} };
+  try {
+    const u = new URL(url);
+    const local = ['localhost', '127.0.0.1', '::1', '0.0.0.0', '[::1]'].includes(u.hostname);
+    if (!/(?:^|[?&])(?:sslmode|ssl)=/i.test(url) && !local) base.ssl = 'prefer';
+  } catch {
+    // Let postgres.js surface malformed URLs.
+  }
+  return base;
+}
+
+/**
+ * 按驱动创建 `exec(text)` + `end()`：两边都是一次执行一条语句。
+ * `end()` 必须调用：postgres.js 的 socket 会让 Node 进程挂到 idle_timeout。
+ */
 function makeExec(url, provider) {
   if (provider === 'neon') {
     const sql = neon(url);
-    return (text) => sql(text);
+    return {
+      exec: (text) => sql.query(text, []),
+      end: async () => {},
+    };
   }
-  const pg = postgres(url, {
-    max: 1,
-    idle_timeout: 20,
-    connect_timeout: 15,
-    prepare: false,
-    onnotice: () => {},
-  });
-  return (text) => pg.unsafe(text, []);
+  const pg = postgres(url, pgOptions(url));
+  return {
+    exec: (text) => pg.unsafe(text, []),
+    end: () => pg.end({ timeout: 5 }),
+  };
 }
 
 
 async function main() {
-  const databaseUrl = loadDatabaseUrl();
+  const databaseUrl = normalizeUrl(loadDatabaseUrl());
   if (!databaseUrl) {
     console.error(
       'ERROR: DATABASE_URL is not set.\n' +
@@ -93,36 +122,38 @@ async function main() {
   }
 
   const provider = loadProvider(databaseUrl);
-  const exec = makeExec(databaseUrl, provider);
+  const { exec, end } = makeExec(databaseUrl, provider);
   console.log(`  驱动：${provider}`);
-  const migrationsDir = join(root, 'migrations');
-  const files = readdirSync(migrationsDir)
-    .filter((f) => f.endsWith('.sql'))
-    .sort();
+  try {
+    const migrationsDir = join(root, 'migrations');
+    const files = readdirSync(migrationsDir)
+      .filter((f) => f.endsWith('.sql'))
+      .sort();
 
-  if (files.length === 0) {
-    console.error('No .sql files found in migrations/');
-    process.exit(1);
-  }
+    if (files.length === 0) {
+      throw new Error('No .sql files found in migrations/');
+    }
 
-  for (const file of files) {
-    const content = readFileSync(join(migrationsDir, file), 'utf8');
-    const statements = splitStatements(content);
-    console.log(`\n>>> ${file} (${statements.length} statements)`);
+    for (const file of files) {
+      const content = readFileSync(join(migrationsDir, file), 'utf8');
+      const statements = splitStatements(content);
+      console.log(`\n>>> ${file} (${statements.length} statements)`);
 
-    let index = 0;
-    for (const statement of statements) {
-      index += 1;
-      const preview = statement.replace(/\s+/g, ' ').slice(0, 70);
-      try {
-        await exec(statement);
-        console.log(`    [${index}/${statements.length}] OK  ${preview}`);
-      } catch (err) {
-        console.error(`    [${index}/${statements.length}] FAIL ${preview}`);
-        console.error(`\n${err.message}\n`);
-        process.exit(1);
+      let index = 0;
+      for (const statement of statements) {
+        index += 1;
+        const preview = statement.replace(/\s+/g, ' ').slice(0, 70);
+        try {
+          await exec(statement);
+          console.log(`    [${index}/${statements.length}] OK  ${preview}`);
+        } catch (err) {
+          console.error(`    [${index}/${statements.length}] FAIL ${preview}`);
+          throw new Error(err instanceof Error ? err.message : String(err));
+        }
       }
     }
+  } finally {
+    await end().catch(() => {});
   }
 
   console.log('\nMigration completed.');

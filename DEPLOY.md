@@ -9,19 +9,22 @@
 | 供应商 | `DATABASE_URL` 用哪串 | 备注 |
 |---|---|---|
 | Neon | 控制台首页的 Connection string | 走 HTTP 驱动，不需要连接池 |
-| Supabase | Settings → Database → **Transaction pooler**（6543） | 直连 5432 也能用，serverless 下容易耗尽连接 |
-| CockroachDB | 集群的 `postgresql://...` | 带 `?sslmode=require` |
+| Supabase | Settings → Database → **Transaction pooler**（6543） | 直连 5432 也能用，serverless 下容易耗尽连接；粘贴时带的 `schema=` / `pgbouncer=` 参数会自动忽略 |
 | Xata（Postgres） | 数据库的 Postgres 连接串 | — |
-| Prisma Postgres | **Pooled** 连接串（`pooled.db.prisma.io`） | 直连串留给迁移 |
-| Railway / Render / 自建 | 你自己的 `postgresql://` | — |
+| Prisma Postgres | **Pooled** 连接串（`pooled.db.prisma.io`） | 直连串留给迁移；`connection_limit` / `pool_timeout` 等参数会自动忽略 |
+| PlanetScale Postgres | 集群的 `postgresql://...` | 协议兼容，`DB_PROVIDER` 可不填（自动走 postgres.js） |
+| Railway / Render / 自建 | 你自己的 `postgresql://` | 外网连接建议带 `?sslmode=require`；未写时远程主机默认先尝试 TLS（`prefer`），失败再回落明文 |
+| CockroachDB | — | **暂不支持**：迁移 0010 的归档只增不改依赖 PL/pgSQL 触发器与序列，CockroachDB 不兼容 |
 
 Neon 注册用 GitHub 登录，新建项目挑个近的区域，复制 Dashboard 首页那串 `postgresql://...` 就行，免费档够用。其它库大多强制 TLS，把 `sslmode=require` 带上。
 
-**不支持：PlanetScale 的 MySQL 版、Turso（SQLite）、MongoDB Atlas（文档库）。** 现有 schema 和几百条查询全是 PostgreSQL 方言，这三家不是同一个协议/模型，接不了——要用得另做一套数据层。PlanetScale 的 **Postgres** 版属于 PG 协议，填它的连接串、把 `DB_PROVIDER` 设成 `postgres` 即可。
+**不支持：PlanetScale 的 MySQL 版、Turso（SQLite）、MongoDB Atlas（文档库）。** 现有 schema 和几百条查询全是 PostgreSQL 方言，这三家不是同一个协议/模型，接不了——要用得另做一套数据层。
 
-`DB_PROVIDER` 一般不用填：连接串是 `*.neon.tech` 就走 Neon HTTP，其余自动走标准 PG 协议。只有 Neon 配了自定义域名时才需要写 `DB_PROVIDER=neon`。
+`DB_PROVIDER` 一般不用填：连接串是 `*.neon.tech` 就走 Neon HTTP，其余自动走标准 PG 协议（`postgres.js`）。只有**主库**是 Neon 自定义域名时才需要写 `DB_PROVIDER=neon`；备库（`DATABASE_URL_2..5`）与分域库（`AUDIT_DB` / `METADATA_DB`）各自按 URL 识别驱动，可以和主库用不同供应商。
 
-非 Neon 的库建议在 Cloudflare 控制台建一个 **Hyperdrive**，把绑定加到 `wrangler.toml`（见文件里的注释）。不配也能跑，但每个 isolate 只有 1 条连接、新连接要重做 TCP+TLS+认证，冷启动会慢一些。
+驱动差异已统一处理：Neon HTTP 与 `postgres.js` 共用同一套 SQL；`postgres.js` 关掉命名预处理语句（兼容 Supabase 6543 / PgBouncer / Prisma Pooled）、JSON/JSONB 参数只序列化一次、`undefined` 参数归一为 `NULL`，TLS 默认 `prefer`、连接串里的 `sslmode=no-verify/verify-ca` 归一为 `require`；全量同步的 `COPY` 在 Neon 上走内联文本、在 `postgres.js` 上走流式接口（两种驱动都能用）。迁移/种子/轮换密钥脚本（`db:migrate` / `db:seed` / `db:rotate-key`）对两种驱动都可用，postgres 路径结束时会主动关闭连接。
+
+非 Neon 的库建议在 Cloudflare 控制台建一个 **Hyperdrive**，把绑定加到 `wrangler.toml`（见文件里的注释）。不配也能跑，但 Cloudflare Workers 每个请求都要新建 1 条连接（EdgeOne / Vercel 的 Node 函数会跨请求复用一个小连接池），新连接要重做 TCP+TLS+认证，冷启动会慢一些。
 
 ## 2. 一键部署
 
@@ -381,7 +384,9 @@ CI 用 Vercel Build Output API v3 组装预构建目录（`vercel-publish/`）�
 
 函数跑在 Vercel Node.js Runtime（`nodejs22.x`），支持完整 TCP socket：数据库既可以填普通 `postgresql://user:pass@host:5432/db`（走 postgres.js），也可以填 Neon 连接串（自动走 Neon HTTP），由 `DATABASE_URL` 自动选择，不需要额外设置 `DB_PROVIDER`。发信推荐配 `RESEND_API_KEY` 走 Resend HTTPS（见「邮件」），后台 SMTP 直连也可用。
 
-业务环境变量**直接在 Vercel 项目 → Settings → Environment Variables 配标准名即可**，跟 Cloudflare 面板一样：`DATABASE_URL`、`DATABASE_URL_2`…`_5`、`JWT_SECRET`、`SITE_URL`、`DB_FAILOVER`、`RESEND_API_KEY`、`RESEND_FROM`、`OPEN_VIP`，不需要加 `VERCEL_` 前缀。GitHub 侧只放部署凭据（下面第一组）；如果希望在 GitHub 里统一管理，也可以另配带 `VERCEL_` 前缀的 Secrets/Variables 便于区分平台，CI 会自动映射成上述标准名写入 Vercel，不会影响平台已有变量。
+业务环境变量**直接在 Vercel 项目 → Settings → Environment Variables 配标准名即可**，跟 Cloudflare 面板一样：`DATABASE_URL`、`DATABASE_URL_2`…`_5`、`DB_FAILOVER`、`DB_PROVIDER`、`AUDIT_DB`、`METADATA_DB`、`JWT_SECRET`、`SITE_URL`、`RESEND_API_KEY`、`RESEND_FROM`、`OPEN_VIP`，不需要加 `VERCEL_` 前缀；普通 `postgresql://` 与 Neon 连接串都支持，按 URL 自动选驱动。GitHub 侧只放部署凭据（下面第一组）；如果希望在 GitHub 里统一管理，也可以另配带 `VERCEL_` 前缀的 Secrets/Variables 便于区分平台，CI 会自动映射成上述标准名写入 Vercel（含 `VERCEL_DB_PROVIDER` / `VERCEL_AUDIT_DB` / `VERCEL_METADATA_DB`），不会影响平台已有变量。
+
+Vercel Node 函数跨请求复用 `postgres.js` 连接池（不再每次请求重新 TCP+TLS+认证），数据库连接池上限建议按 Vercel 并发实例数预留；高并发建议用 Neon / Supabase Transaction pooler 一类带服务端池化的连接串。
 
 **缓存与 KV 在 Vercel 上的落点**（Vercel 没有 Workers 的 KV 绑定和 `caches.default`）：
 

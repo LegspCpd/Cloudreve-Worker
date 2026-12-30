@@ -1,8 +1,8 @@
 /**
  * postgres.js 适配层（Neon 之外的 PostgreSQL 供应商）。
  *
- * Supabase / CockroachDB / Xata（Postgres）/ Prisma Postgres / Railway /
- * Render / 自建 Postgres 都讲标准 PostgreSQL 线协议，用 postgres.js 连接；
+ * Supabase / Xata（Postgres）/ Prisma Postgres / PlanetScale Postgres /
+ * Railway / Render / 自建 Postgres 都讲标准 PostgreSQL 线协议，用 postgres.js 连接；
  * 它有专门的 `workerd` 构建，能在 Workers 里跑，且没有原生依赖。
  *
  * 与 Neon HTTP 驱动的差异只在**传输层**：SQL 方言、schema、迁移完全一致。
@@ -62,14 +62,45 @@ function pendingQuery<T>(
 ): PgQuery<T> {
   if (typeof first === 'string') {
     const values = Array.isArray(rest[0]) ? (rest[0] as unknown[]) : rest;
-    return new PgQuery<T>(client, first, values);
+    return new PgQuery<T>(client, first, values.map(nullIfUndefined));
   }
   let text = '';
   for (let i = 0; i < first.length; i++) {
     text += first[i];
     if (i < rest.length) text += `$${i + 1}`;
   }
-  return new PgQuery<T>(client, text, rest);
+  return new PgQuery<T>(client, text, rest.map(nullIfUndefined));
+}
+
+/** postgres.js rejects `undefined` parameters; Neon's HTTP JSON body treats it as null. */
+function nullIfUndefined(v: unknown): unknown {
+  return v === undefined ? null : v;
+}
+
+function copyTextOf(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) {
+    for (const row of value) {
+      if (typeof row === 'string') return row;
+      if (row && typeof row === 'object') {
+        for (const v of Object.values(row as Record<string, unknown>)) {
+          if (typeof v === 'string' && v.length > 0) return v;
+        }
+      }
+    }
+  }
+  return '';
+}
+
+interface CopyReadable {
+  readable?: () => Promise<AsyncIterable<unknown>>;
+}
+
+interface CopyWritable {
+  writable?: () => Promise<{
+    once(event: string, cb: (arg?: unknown) => void): unknown;
+    end(data?: string): void;
+  }>;
 }
 
 /** 用给定客户端构造 `Sql`（导出给单测用；业务代码走 `sqlForUrl`）。 */
@@ -94,19 +125,90 @@ export function buildPgSql(client: PgClient): Sql {
     })) as T[][];
   };
 
+  sql.copyOutText = async (query) => {
+    const pending = client.unsafe(query) as unknown as CopyReadable;
+    if (typeof pending.readable !== 'function') {
+      return copyTextOf(await client.unsafe(query, []));
+    }
+    const stream = await pending.readable();
+    const decoder = new TextDecoder();
+    let out = '';
+    for await (const chunk of stream) {
+      if (typeof chunk === 'string') out += chunk;
+      else out += decoder.decode(chunk as Uint8Array, { stream: true });
+    }
+    out += decoder.decode();
+    return out;
+  };
+
+  sql.copyInText = async (query, data) => {
+    const pending = client.unsafe(query) as unknown as CopyWritable;
+    if (typeof pending.writable !== 'function') {
+      // Fallback for fake/minimal clients: inline form understood by Neon.
+      await client.unsafe(`${query}\n${data}\\.\n`, []);
+      return;
+    }
+    const stream = await pending.writable();
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const done = (err?: unknown) => {
+        if (settled) return;
+        settled = true;
+        if (err) reject(err);
+        else resolve();
+      };
+      stream.once('error', (err) => done(err));
+      stream.once('finish', () => done());
+      try {
+        stream.end(data);
+      } catch (err) {
+        done(err);
+      }
+    });
+  };
+
   return sql;
 }
 
-export function createPgClient(url: string): PgClient {
+export interface PgClientOptions {
+  /** Pool size. Workers request scopes use 1; Node runtime reuse uses a small pool. */
+  max?: number;
+}
+
+function isLocalHost(hostname: string): boolean {
+  const h = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '0.0.0.0' || h === '') return true;
+  // Hyperdrive / local-dev endpoints use internal hostnames where TLS
+  // negotiation may not be available.
+  return h.endsWith('.local') || h.includes('hyperdrive') || !h.includes('.');
+}
+
+export function createPgClient(url: string, options: PgClientOptions = {}): PgClient {
+  // Most managed providers require TLS even when the copied URL omits
+  // sslmode. `prefer` negotiates TLS when available and falls back to
+  // plaintext (e.g. self-hosted Postgres without TLS, local dev), while an
+  // explicit sslmode/ssl in the URL always wins. SecureTransport in
+  // postgres.js keeps the same semantics on Workers and Node.
+  let ssl: 'prefer' | undefined;
+  try {
+    const parsed = new URL(url);
+    if (!/(?:^|[?&])(?:sslmode|ssl)=/i.test(url) && !isLocalHost(parsed.hostname)) {
+      ssl = 'prefer';
+    }
+  } catch {
+    // Let postgres.js report malformed URLs.
+  }
   return postgres(url, {
-    // Workers 里连接不能跨请求共享；每个 isolate 保留 1 条连接，空闲 20s 关闭。
-    // 高并发/低延迟场景建议在 Cloudflare 控制台配 Hyperdrive，把连接池交给边缘。
-    max: 1,
+    // Workers 里连接不能跨请求共享；每个请求作用域保留 1 条连接。
+    // Node 运行时（EdgeOne / Vercel）跨请求复用连接池，省掉每次握手的
+    // TCP+TLS+认证开销；高并发场景在 Cloudflare 侧建议配 Hyperdrive。
+    max: options.max ?? 1,
     idle_timeout: 20,
     connect_timeout: 15,
-    // Supabase 事务池化（6543）、Prisma pooled 等 PgBouncer 形态不支持
+    // Supabase 事务池化（6543）、Prisma pooled、PgBouncer 等不支持
     // 命名预处理语句，必须关掉。
     prepare: false,
+    ...(ssl ? { ssl } : {}),
     // JSON 参数沿用 Neon 的约定，在仓库层已经序列化为文本。
     // postgres.js 对推断出的 json/jsonb 参数默认再次 stringify，
     // 结果 jsonb 字段访问失效，合并设置时还会把对象变成数组。
