@@ -300,13 +300,22 @@ export function sqlForUrl(url: string, provider?: DbProvider, options: SqlUrlOpt
     };
     const params = (values: readonly unknown[] | undefined) =>
       (values ?? []).map((v) => (v === undefined ? null : v));
+    // Neon serializes the whole batch for the receiving connection. Preserve
+    // lazy query identity across observers, without retaining finished queries.
+    const ownQueries = new WeakSet<object>();
     const sql = ((first: TemplateStringsArray | string, ...rest: unknown[]) => {
-      if (typeof first === 'string') {
-        return raw.query(first, params(Array.isArray(rest[0]) ? (rest[0] as unknown[]) : rest));
-      }
-      return raw(first, ...params(rest));
+      const query = typeof first === 'string'
+        ? raw.query(first, params(Array.isArray(rest[0]) ? (rest[0] as unknown[]) : rest))
+        : raw(first, ...params(rest));
+      ownQueries.add(query);
+      return query;
     }) as unknown as Sql;
-    sql.transaction = (queries) => raw.transaction(queries);
+    sql.transaction = async (queries) => {
+      if (queries.some(q => !ownQueries.has(q))) {
+        throw new Error('sql.transaction() only accepts queries created by the same client');
+      }
+      return raw.transaction(queries);
+    };
     sql.copyOutText = async (query) => copyTextOf(await raw.query(query, []));
     sql.copyInText = async (query, data) => {
       await raw.query(`${query}\n${data}\\.\n`, []);

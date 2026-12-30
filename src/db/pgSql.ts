@@ -28,6 +28,10 @@ class PgQuery<T = Record<string, unknown>> implements SqlQuery<T> {
     private readonly prepare = false,
   ) {}
 
+  belongsTo(client: PgClient): boolean {
+    return this.client === client;
+  }
+
   private run(): Promise<T[]> {
     // postgres.js's `.unsafe()` forces `prepare: false`; pass it explicitly
     // when this client was created for Hyperdrive (named prepared statements
@@ -122,19 +126,22 @@ export function buildPgSql(client: PgClient, options: PgSqlOptions = {}): Sql {
     pendingQuery(client, first, rest, prepare)) as unknown as Sql;
 
   sql.transaction = async <T = Record<string, unknown>>(queries: readonly SqlQuery<T>[]) => {
+    // A query carries the client it was created for. Checking only its class
+    // sends another database's SQL to this transaction. Validate the whole
+    // batch before BEGIN, including statements with non-rollbackable effects.
+    const batch = queries.map(q => {
+      if (!(q instanceof PgQuery) || !q.belongsTo(client)) {
+        throw new Error('sql.transaction() only accepts queries created by the same client');
+      }
+      return q;
+    });
     return (await client.begin(async (tx) => {
       const out: T[][] = [];
-      for (const q of queries) {
-        if (q instanceof PgQuery) {
-          const rows = prepare
-            ? await tx.unsafe(q.text, q.values as never[], { prepare: true } as never)
-            : await tx.unsafe(q.text, q.values as never[]);
-          out.push(rows as unknown as T[]);
-        } else {
-          // 不是本驱动创建的查询：在这里 `await` 会落到事务**之外**执行，
-          // 静默丢掉原子性。宁可报错，也不要一个假装成功的回滚。
-          throw new Error('sql.transaction() only accepts queries created by the same driver');
-        }
+      for (const q of batch) {
+        const rows = prepare
+          ? await tx.unsafe(q.text, q.values as never[], { prepare: true } as never)
+          : await tx.unsafe(q.text, q.values as never[]);
+        out.push(rows as unknown as T[]);
       }
       return out;
     })) as T[][];

@@ -147,6 +147,73 @@ try {
     assert.equal(typeof b.copyInText, 'function');
   });
 
+  await check('Neon rejects a mixed-client transaction before sending any requests', async () => {
+    const original = globalThis.fetch;
+    const batches = [];
+    try {
+      globalThis.fetch = async (_, init) => {
+        const { queries } = JSON.parse(init.body);
+        batches.push(queries);
+        return Response.json({ results: queries.map(() => ({ fields: [], rows: [], command: 'SELECT' })) });
+      };
+      // Use a fresh module so the Neon fetch wrapper captures this local stub.
+      const db = await bundle('src/db/index.ts', 'neon-batches.mjs');
+      const primary = db.sqlForUrl('postgres://u:p@one.example.com/main', 'neon');
+      const other = db.sqlForUrl('postgres://u:p@two.example.com/other', 'neon');
+      const observed = db.observeSqlForSlot(primary, 0);
+      const foreign = db.observeSqlForSlot(other, 1);
+      const rejected = await Promise.allSettled([
+        observed.transaction([observed`SELECT 1`, foreign('SELECT $1::int', [2])]),
+        primary.transaction([other`SELECT 3`]),
+      ]);
+      assert.equal(batches.length, 0, 'foreign batches sent over HTTP');
+      assert.ok(rejected.every(r => r.status === 'rejected' && /same client/.test(r.reason.message)));
+      const peer = db.observeSqlForSlot(primary, 0);
+      assert.deepEqual(await observed.transaction([peer`SELECT 1`, primary('SELECT $1::int', [2])]), [[], []]);
+      assert.equal(batches.length, 1);
+      assert.equal(batches[0].length, 2);
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  await check('postgres.js checks the whole batch before starting a transaction', async () => {
+    let starts = 0;
+    const client = () => ({
+      begin: fn => { starts++; return fn({ unsafe: async () => [] }); },
+    });
+    const a = pgSql.buildPgSql(client());
+    const b = pgSql.buildPgSql(client());
+    const result = await Promise.allSettled([a.transaction([a`SELECT 1`, b('SELECT 2')])]);
+    assert.equal(starts, 0, 'transaction opened for queries from distinct clients');
+    assert.equal(result[0].status, 'rejected');
+    assert.match(result[0].reason.message, /same client/);
+    assert.deepEqual(await a.transaction([a('SELECT 1'), a`SELECT 2`]), [[], []]);
+    assert.equal(starts, 1);
+  });
+
+  if (process.env.INCLUDE_PG === '1') {
+    await check('statements from a second PostgreSQL database never run on the first', async () => {
+      const { withLocalDatabase } = await import('../scripts/fixtures/local-postgres.mjs');
+      await withLocalDatabase(one => withLocalDatabase(async two => {
+        for (const pg of [one, two]) await pg`CREATE TABLE events (id serial PRIMARY KEY, label text)`;
+        const a = dbIndex.observeSqlForSlot(pgSql.buildPgSql(one), 0);
+        const b = dbIndex.observeSqlForSlot(pgSql.buildPgSql(two), 1);
+        const result = await Promise.allSettled([a.transaction([
+          a`INSERT INTO events(label) VALUES ('local')`,
+          b('INSERT INTO events(label) VALUES ($1)', ['other']),
+        ])]);
+        const counts = await Promise.all([one, two].map(async pg =>
+          (await pg`SELECT count(*)::int AS n FROM events`)[0].n));
+        assert.deepEqual(counts, [0, 0]);
+        assert.equal(result[0].status, 'rejected');
+        const [rows] = await b.transaction([b`INSERT INTO events(label) VALUES ('ok') RETURNING id`]);
+        assert.equal(rows[0].id, 1);
+        assert.equal((await one`SELECT is_called FROM events_id_seq`)[0].is_called, false);
+      }));
+    });
+  }
+
   await check('postgres.js adapter normalizes undefined parameters to null', async () => {
     const calls = [];
     const client = {
