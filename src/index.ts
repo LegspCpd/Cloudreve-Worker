@@ -31,7 +31,7 @@ import { AppError, CodeNotFound, describeError } from './lib/errors';
 import { ensureSettings, loadSettings, prefetchSettings } from './settings/provider';
 import { provision } from './db/provision';
 import { resolveDb } from './db/shard';
-import { closePgScope, createPgScope, enterPgScope, getSql, needsRequestPgScope } from './db';
+import { closePgScope, createPgScope, enterPgScope, needsRequestPgScope } from './db';
 import { kvFor } from './lib/kvRouter';
 import { warmAllCaches } from './services/cacheWarmer';
 import { ensureDomainShards } from './db/domainBootstrap';
