@@ -12,6 +12,7 @@
  */
 import { AppContext } from './context';
 import { logAudit } from './audit';
+import { evictUserCache } from './userCache';
 import { FileSystemService, MetadataRestoreUri } from './fs';
 import { FileSystemType, URI } from './uri';
 import {
@@ -931,58 +932,28 @@ export class ShareService {
     const conflict = await this.ctx.files.childByName(dstFolder.id, file!.name);
     if (conflict) throw Err.objectExist();
 
-    // 转存会复制实体引用、实际占用目标用户容量，必须真记账。
-    // 用原子预占而不是 assertCapacity：后者读的是缓存里的 usedStorage，
-    // 并发转存能一起通过检查（和上传链路同款问题）。
-    // ⚠️ 预占必须放在所有「已知会失败」的检查之后 —— reserveStorage 直接
-    // 给 users.storage 加数，预占成功后再抛错（比如名字冲突）就没人退还，
-    // 用户容量凭空蒸发。名字冲突移到了预占之前；create 的唯一索引兜底
-    // 并发撞名，撞上也必须回冲（下面的 catch）。
-    let reserved = false;
-    let reservedDownload = false;
+    // A lost reply can mean the database already committed. Never issue a
+    // compensating refund here. Refresh both caches on ambiguous failures too.
+    let result;
     try {
-      // ⚠️ 下载配额也必须放进这个 try。它是「预占式」记账，预占成功后的任何
-      // 一条 throw 都要回冲 —— 之前它留在上面五处已知失败检查之前、且在 try
-      // 之外，非文件分享 / 自己的分享 / 目标类型不对 / 目标不是目录 / 名字冲突
-      // 这五种「什么都没保存」的请求会白白吃掉一次 remain_downloads。
-      // 与 reserveStorage 同理：预占必须排在所有「已知会失败」的检查之后。
-      reservedDownload = await this.ctx.shares.reserveShareDownload(share.id);
-      if (!reservedDownload) {
-        throw new AppError(CodeRateLimited, 'Download limit for this share has been reached');
+      result = await this.ctx.files.saveSharedFile(file, user.id, dstFolder.id, share, this.ctx.maxStorage);
+    } finally {
+      if (result === 'ok' || result === undefined) {
+        await Promise.allSettled([
+          evictUserCache(user.id),
+          this.fs.invalidateDirList(user.id, dstFolder.id),
+        ]);
       }
-      if (file!.type === FileType.File && file!.size > 0) {
-        const quotaLimit = this.ctx.maxStorage ?? 0;
-        reserved = await this.ctx.users.reserveStorage(
-          user.id,
-          Number(file!.size),
-          quotaLimit > 0 ? quotaLimit : null,
-        );
-        if (!reserved) {
-          throw new AppError(
-            CodeFeatureNotEnabled,
-            'Saving this file would exceed your storage quota',
-          );
-        }
-      }
-
-      if (!await this.ctx.files.saveSharedFile(file, user.id, dstFolder.id)) {
-        throw Err.param('Source file or destination changed while saving the share');
-      }
-    } catch (e) {
-      if (reserved) {
-        // 预占了容量但转存没完成：退还，别让用户凭空丢空间
-        await this.ctx.users.addStorage(user.id, -Number(file!.size)).catch(() => {});
-      }
-      // 下载配额同理：转存失败就不该扣掉分享的下载次数。
-      // ⚠️ 只在**真的预占成功**时退还 —— reservedDownload 为 false 表示
-      // reserveShareDownload 本身就失败了（限次分享已耗尽），那时没有可退的，
-      // 无条件退还会把 remain_downloads 凭空加回去，等于绕过限次。
-      if (reservedDownload) {
-        await this.ctx.shares.refundShareDownload(share.id).catch(() => undefined);
-      }
-      throw e;
     }
-    await this.fs.invalidateDirList(user.id, dstFolder.id);
+    if (result === 'limited') {
+      throw new AppError(CodeRateLimited, 'Download limit for this share has been reached');
+    }
+    if (result === 'quota') {
+      throw new AppError(CodeFeatureNotEnabled, 'Saving this file would exceed your storage quota');
+    }
+    if (result !== 'ok') {
+      throw Err.param('Source file or destination changed while saving the share');
+    }
   }
 
   // -------------------------------------------------------------------------

@@ -227,7 +227,9 @@ console.log('接线:');
   check('搜索子项 URI 清掉搜索参数', /withQuery\(\s*new URLSearchParams\(\)\s*,?\s*\)/.test(read('src/services/fs.ts')));
   check('回收站整体禁搜索', /fsType !== FileSystemType\.Trash/.test(fsSrc));
   check('目录分享转存明确拒绝', /Saving a shared folder is not supported/.test(read('src/services/share.ts')));
-  check('转存预占失败会回冲', /预占必须放在所有/.test(read('src/services/share.ts')));
+  const save = read('src/db/repo.ts').split('async saveSharedFile(')[1]?.split('  async ')[0] ?? '';
+  check('转存写入与两项扣减在同一条 SQL 内', (save.match(/this\.sql`/g) ?? []).length === 1 &&
+    save.includes('UPDATE users') && save.includes('UPDATE shares') && save.includes('INSERT INTO files'));
 
   // --- 转存（/share/save）必须与导航器同权限 ---
   // resolveShareSource 是 saveToMyFiles 取源文件的唯一入口，原来只判有效期和

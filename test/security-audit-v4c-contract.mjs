@@ -89,7 +89,9 @@ check('S4 永久删除、版本删除和裁剪均按实际移除的关联在同�
   detach.includes('RETURNING entity_id, quota_owner, quota_amount') &&
   detach.includes('u.storage - r.quota_amount') && detach.includes('u.id = r.quota_owner'));
 check('S4 转存只为主实体关联记账（B 不为历史版本多退）',
-  shareSrc.includes('files.saveSharedFile(file, user.id, dstFolder.id)') &&
+  shareSrc.includes('files.saveSharedFile(file, user.id, dstFolder.id, share, this.ctx.maxStorage)') &&
+  save.includes('UPDATE users u SET storage = u.storage + a.size') &&
+  save.includes('UPDATE shares sh SET downloads = sh.downloads + 1') &&
   save.includes('fe.entity_id = s.primary_entity') && save.includes(chargeLink) &&
   save.includes('SELECT id, primary_entity, owner_id, size FROM saved WHERE primary_entity IS NOT NULL'));
 check('S4 上传收尾在同一事务里写入关联记账',
