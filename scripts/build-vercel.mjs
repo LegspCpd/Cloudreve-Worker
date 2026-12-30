@@ -63,6 +63,12 @@ await esbuild.build({
   minify: true,
   outfile: bundlePath,
   loader: { '.html': 'text', '.sql': 'text' },
+  // ESM output + CommonJS deps (@vercel/functions) need a real require for
+  // their lazy `require("node:...")` calls; without this esbuild's shim throws
+  // "Dynamic require of node:..." at runtime.
+  banner: {
+    js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);",
+  },
   alias: {
     // Same node:net implementation used by EdgeOne; enables standard
     // postgresql:// connections on Vercel.

@@ -383,6 +383,11 @@ CI 用 Vercel Build Output API v3 组装预构建目录（`vercel-publish/`）�
 
 业务环境变量**直接在 Vercel 项目 → Settings → Environment Variables 配标准名即可**，跟 Cloudflare 面板一样：`DATABASE_URL`、`DATABASE_URL_2`…`_5`、`JWT_SECRET`、`SITE_URL`、`DB_FAILOVER`、`RESEND_API_KEY`、`RESEND_FROM`、`OPEN_VIP`，不需要加 `VERCEL_` 前缀。GitHub 侧只放部署凭据（下面第一组）；如果希望在 GitHub 里统一管理，也可以另配带 `VERCEL_` 前缀的 Secrets/Variables 便于区分平台，CI 会自动映射成上述标准名写入 Vercel，不会影响平台已有变量。
 
+**缓存与 KV 在 Vercel 上的落点**（Vercel 没有 Workers 的 KV 绑定和 `caches.default`）：
+
+- 热点缓存层（站点设置 / 默认策略 / 用户行 / 存储策略 / 鉴权纪元 / WebDAV 锁列表）走 **Vercel Runtime Cache**：`api/vercel.ts` 注册 `@vercel/functions` 的 `getCache()`，`src/lib/coloCache.ts` 在没有 `caches.default` 时改走它。区域级、跨函数实例共享、TTL + tag 失效（删除时 `delete` + `expireTag` 全局传播），内置无需额外服务；Hobby 每月含 100 万读 / 20 万写，超额只暂停不扣费，失败自动回落 KV / 数据库。
+- KV 角色（session 一次性状态 / upload 上传会话与 WebDAV 锁 / cred 凭据缓存 / flag 自举标记 / site 设置副本）没有绑定时由 `kvRouter` 回落到 Postgres 的 `key_values` 表（迁移 0018，与 EdgeOne 同一套兜底），因为 Runtime Cache 是临时缓存（会 LRU 淘汰、单条 2 MB 上限），不能存会话 / 上传这类不能丢的状态。后续若想全量迁到外部 KV，可在 Vercel Marketplace 装 Upstash Redis（原 Vercel KV），无需改数据库。
+
 GitHub → Settings → Secrets and variables → Actions 里配置：
 
 | 名称 | 位置 | 作用 |

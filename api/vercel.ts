@@ -25,7 +25,22 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { getCache } from '@vercel/functions';
 import { onRequest } from './makers';
+import { registerRuntimeCache, type RuntimeCacheBackend } from '../src/lib/runtimeCache';
+
+/**
+ * Vercel Runtime Cache stands in for Workers `caches.default` (the Node.js
+ * runtime has no `caches` global). The platform-backed cache is regional,
+ * shared across function instances and supports TTL + tag invalidation, which
+ * is exactly the colo-cache layer settings / policy / user / auth-epoch read.
+ * Off Vercel (local tests) nothing is registered and coloCache stays a no-op.
+ * getCache() is resolved lazily on first use because it reads the per-request
+ * platform context; KV roles without a binding still fall back to Postgres.
+ */
+registerRuntimeCache(() =>
+  process.env.VERCEL ? (getCache() as unknown as RuntimeCacheBackend) : null,
+);
 
 const MAX_ORIGINAL_PATH = 4096;
 

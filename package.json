@@ -139,6 +139,7 @@
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.2.2",
+    "@vercel/functions": "^4.0.9",
     "hashids": "^2.3.0",
     "hono": "^5.0.3",
     "postgres": "^4.3.0"

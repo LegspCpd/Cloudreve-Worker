@@ -13,9 +13,12 @@
  * 三条纪律：
  *  1. 键用**合成域名**（`https://colo-cache.internal/...`），客户端永远请求
  *     不到，因此不会与真实响应互相污染，也不存在被外部投毒的可能。
- *  2. 非 Workers 运行时（本地 Node 测试）没有 `caches` 全局 → 全部降级为空操作。
+ *  2. 非 Workers 运行时没有 `caches` 全局：Vercel Node 运行时改用平台自带的
+ *     Runtime Cache（见 `runtimeCache.ts`），本地 Node 测试两者都没有则全部
+ *     降级为空操作。
  *  3. 只做「加速层」：读失败/写失败一律静默，正确性由 KV 与数据库保证。
  */
+import { runtimeCacheDelete, runtimeCacheGetJson, runtimeCachePutJson } from './runtimeCache';
 
 /** 合成源：只用于拼缓存键，不会发起任何真实请求。 */
 const CACHE_ORIGIN = 'https://colo-cache.internal';
@@ -44,7 +47,7 @@ function keyRequest(key: string): Request | null {
 /** 读 JSON。未命中 / 过期 / 解析失败 / 运行时不可用都返回 null。 */
 export async function coloCacheGetJson<T>(key: string, maxAgeS: number): Promise<T | null> {
   const cache = defaultCache();
-  if (!cache) return null;
+  if (!cache) return runtimeCacheGetJson<T>(key, maxAgeS);
   const req = keyRequest(key);
   if (!req) return null;
   try {
@@ -61,10 +64,10 @@ export async function coloCacheGetJson<T>(key: string, maxAgeS: number): Promise
   }
 }
 
-/** 写 JSON。`ttlS` 是 CF 侧的物理 TTL。 */
+/** 写 JSON。`ttlS` 是平台侧的物理 TTL。 */
 export async function coloCachePutJson(key: string, value: unknown, ttlS: number): Promise<boolean> {
   const cache = defaultCache();
-  if (!cache) return false;
+  if (!cache) return runtimeCachePutJson(key, value, ttlS);
   const req = keyRequest(key);
   if (!req) return false;
   try {
@@ -87,10 +90,10 @@ export async function coloCachePutJson(key: string, value: unknown, ttlS: number
   }
 }
 
-/** 删键。只影响**当前 colo**，其它节点靠 TTL 自然过期。 */
+/** 删键。CF 只影响**当前 colo**（其它节点靠 TTL）；Vercel 走 tag 失效可全局传播。 */
 export async function coloCacheDelete(key: string): Promise<void> {
   const cache = defaultCache();
-  if (!cache) return;
+  if (!cache) return runtimeCacheDelete(key);
   const req = keyRequest(key);
   if (!req) return;
   try {

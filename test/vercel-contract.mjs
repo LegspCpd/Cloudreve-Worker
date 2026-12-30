@@ -60,6 +60,8 @@ await check('V2 build output uses Build Output API v3 with safe route precedence
   assert.ok(build.includes("target: 'node22'"));
   assert.ok(build.includes("writeFileSync(path.join(ROOT, 'vercel-publish.sha256'), buildManifest(OUT))"));
   assert.ok(build.includes('!p.endsWith(\'.artifact\')') && build.includes('!p.endsWith(\'_headers\')'));
+  // CJS deps (@vercel/functions) need a real require in the ESM bundle.
+  assert.ok(build.includes("createRequire(import.meta.url)") && build.includes('banner:'));
 
   // The real route table must pass both our verifier and Vercel's rules.
   assert.equal(VERCEL_ROUTES.version, 3);

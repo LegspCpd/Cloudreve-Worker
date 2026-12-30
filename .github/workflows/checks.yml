@@ -239,6 +239,7 @@ jobs:
       - name: Vercel / Resend adapters
         run: |
           node test/vercel-contract.mjs
+          node test/vercel-runtime-cache-contract.mjs
           node test/resend-contract.mjs
 
       # Focused cases under test/ (not wired through package.json scripts):
