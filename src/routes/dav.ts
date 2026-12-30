@@ -1602,11 +1602,11 @@ davRoutes.on('LOCK', '*', async (c) => {
       owner: info.owner,
       principal,
       realm,
-      ...(created ? { createdFileId: file.id } : {}),
+      ...(created || file.props?._davPlaceholder ? { createdFileId: file.id } : {}),
       createdAt: now,
       expiresAt: now + ttl * 1000,
     };
-    // overlap 判定与插入在一条 SQL 里完成（exclusive 与任何锁冲突，
+    // 同一资源域内串行完成重叠判定与插入（exclusive 与任何锁冲突，
     // shared 只在撞 exclusive 时冲突，RFC 4918 §6.1）。返回 false 即冲突。
     if (!(await acquireDavLock(ctx.sql, lock))) return c.body(null, 423);
     return lockResponse(c, lock, created ? 201 : 200);
@@ -1632,10 +1632,7 @@ davRoutes.on('UNLOCK', '*', async (c) => {
     if (!(await releaseDavLock(ctx.sql, lock))) return c.body(null, 409);
     // P2-4：锁释放后回收它创建的空占位文件（仍 0 字节且没有任何内容实体时）
     if (lock.createdFileId) {
-      const placeholder = await ctx.files.byId(lock.createdFileId).catch(() => null);
-      if (placeholder && placeholder.size === 0 && placeholder.primary_entity === null) {
-        await new FileSystemService(ctx).purgeByIds([placeholder.id]).catch(() => undefined);
-      }
+      await new FileSystemService(ctx).cleanupDavPlaceholders([lock.createdFileId], false).catch(() => undefined);
     }
     return c.body(null, 204);
   });

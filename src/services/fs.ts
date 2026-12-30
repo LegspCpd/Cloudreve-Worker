@@ -105,6 +105,7 @@ import { RATE_LIMITS, hitRateLimit } from '../lib/rateLimit';
 import { CATEGORY_QUERIES, parseSearchFilters, type SearchFilters } from '../lib/searchQuery';
 import { stageMark } from '../lib/timings';
 import { coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
+import { removeDavPlaceholders } from '../lib/davLocks';
 
 import { normalizeFile } from '../db/repo';
 
@@ -2179,6 +2180,19 @@ export class FileSystemService {
    */
   async purgeByIds(ids: number[]): Promise<void> {
     await this.purgeMany(ids);
+  }
+
+  /** DAV cleanup must never release entities or purge a folder recursively. */
+  async cleanupDavPlaceholders(ids: number[], staleOnly: boolean): Promise<number> {
+    const removed = await removeDavPlaceholders(this.ctx.sql, ids, staleOnly);
+    const seen = new Set<string>();
+    for (const row of removed) {
+      const key = this.dirEpochKey(row.owner_id, row.file_children);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      await this.invalidateDirList(row.owner_id, row.file_children);
+    }
+    return removed.length;
   }
 
   /**

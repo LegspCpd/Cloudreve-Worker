@@ -311,6 +311,7 @@ export interface ExplorerView {
 
 export interface FileProps {
   view?: ExplorerView;
+  _davPlaceholder?: boolean;
 }
 
 export interface ShareProps {
