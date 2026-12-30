@@ -248,11 +248,13 @@ function refreshToken(): AppThunk<Promise<string>> {
       SessionManager.refreshToken(user.user.id, token);
       return token.access_token;
     })();
-    refreshInFlight = { refreshToken: user.token.refresh_token, promise };
+    const flight = { refreshToken: user.token.refresh_token, promise };
+    refreshInFlight = flight;
     try {
       return await promise;
     } finally {
-      if (refreshInFlight && refreshInFlight.promise === promise) {
+      // Clear only if this request still owns the in-flight slot.
+      if (refreshInFlight === flight) {
         refreshInFlight = null;
       }
     }
