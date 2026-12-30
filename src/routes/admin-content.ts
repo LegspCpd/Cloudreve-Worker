@@ -424,8 +424,8 @@ adminContentRoutes.post('/user/batch/delete', async (c) => {
 
 /** `POST /admin/user/:id/calibrate` —— 重算已用容量。对应 `AdminCalibrateStorage`。 */
 adminContentRoutes.post('/user/:id/calibrate', async (c) => {
-  const { codec, ctx } = withCtx(c);
-  const id = numericId(c.req.param('id'), (v) => codec.decodeUserID(v));
+  const ctx = ctxOf(c);
+  const id = numericId(c.req.param('id'), (v) => ctx.codec.decodeUserID(v));
   if (id === null) return fail(c, Err.userNotFound());
   try {
     await ctx.users.recalcStorage(id);
@@ -960,8 +960,8 @@ adminContentRoutes.post('/entity/batch/delete', async (c) => {
   const ids = idList(body.ids);
   if (ids.length === 0) return fail(c, Err.param('No entity selected'));
   try {
-    // Refunds belong to the file link removal, not orphan cleanup. Only
-    // verified storage removals count as deleted in the admin response.
+    // Even legacy orphans have no reliable record of prior refunds or the
+    // payer. Use /user/:id/calibrate for drift (see DEPLOY.md).
     const uniqueIds = ids.filter(Number.isSafeInteger);
     const deleted = await new FileSystemService(ctx).recycleEntities(uniqueIds);
     const skipped = uniqueIds.length - deleted;

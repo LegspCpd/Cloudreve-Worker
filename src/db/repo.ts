@@ -667,21 +667,22 @@ export class UserRepo {
     return 'ok';
   }
 
-  /** 按已归属实体的实际大小重算容量（用于校正漂移）。 */
+  /** Reconcile the payer's outstanding file charges. A shared object can
+   * have multiple payers and uncharged copies. Its creator is not a ledger.
+   * Lock the user before taking a fresh snapshot of committed link changes. */
   async recalcStorage(id: number): Promise<number> {
-    const rows = (await this.sql`
-      SELECT COALESCE(SUM(e.size), 0) AS total
-      FROM entities e
-      WHERE e.deleted_at IS NULL
-        AND e.created_by = ${id}
-        AND e.type = 0
-        AND e.upload_session_id IS NULL
-        AND e.reference_count > 0
-    `) as Record<string, unknown>[];
-    const total = toNum(rows[0]?.total);
-    await this.sql`UPDATE users SET storage = ${total}, updated_at = now() WHERE id = ${id}`;
+    const [, rows] = await this.sql.transaction([
+      this.sql`SELECT id FROM users WHERE id = ${id} FOR UPDATE`,
+      this.sql`
+        UPDATE users SET storage = (
+          SELECT COALESCE(sum(quota_amount), 0) FROM file_entities
+          WHERE quota_owner = ${id} AND quota_amount > 0
+        ), updated_at = now()
+        WHERE id = ${id} RETURNING storage
+      `,
+    ]);
     await this.touchCache(id);
-    return total;
+    return toNum(rows?.[0]?.storage);
   }
 
   async list(args: {

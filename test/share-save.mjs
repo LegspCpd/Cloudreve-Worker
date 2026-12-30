@@ -22,10 +22,17 @@ const { EntityRepo, FileRepo, UserRepo, ShareRepo, FileSystemService, ShareServi
   adminContentRoutes, buildPgSql } = await import(pathToFileURL(outfile));
 const db = new PGlite();
 after(() => db.close());
-const sql = async (strings, ...values) => {
-  if (typeof strings === 'string') return (await db.query(strings, values[0])).rows;
-  return (await db.query(strings.reduce((s, part, i) => s + (i ? '$' + i : '') + part, ''), values)).rows;
+const sql = (strings, ...values) => {
+  const raw = typeof strings === 'string';
+  const text = raw ? strings : strings.reduce((s, part, i) => s + (i ? '$' + i : '') + part, '');
+  const run = async conn => (await conn.query(text, raw ? values[0] : values)).rows;
+  return { run, then: (ok, fail) => run(db).then(ok, fail), catch: fail => run(db).catch(fail) };
 };
+sql.transaction = statements => db.transaction(async tx => {
+  const results = [];
+  for (const statement of statements) results.push(await statement.run(tx));
+  return results;
+});
 const migrations = ['0001_init', '0003_dav_passkey', '0017_entity_encryption', '0026_audit_v4b'];
 for (const file of migrations) {
   await db.exec(await readFile('migrations/' + file + '.sql', 'utf8'));
@@ -307,6 +314,38 @@ test('administrative cleanup reports confirmed removals and never refunds detach
   assert.equal((await ctx.users.byId(1)).storage, 19);
   assert.deepEqual(await counts(), [1,0]);
 });
+test('explicit calibration clears legacy orphan drift without reallocating shared file charges', async () => {
+  await save(); // the recipient paid 6 for a file whose entity belongs to the creator
+  await db.exec(`
+    DELETE FROM file_entities WHERE entity_id=1;
+    UPDATE entities SET reference_count=0 WHERE id=1;
+    UPDATE users SET storage=17 WHERE id=1;
+  `);
+  const app = new Hono();
+  app.use('*', async (c, next) => { c.set('ctx', ctx); await next(); });
+  app.route('/', adminContentRoutes);
+  const response = await app.request('/entity/batch/delete', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: [1] }),
+  });
+  assert.equal((await response.json()).data.deleted, 1);
+  assert.equal((await ctx.users.byId(1)).storage, 17, 'orphan deletion cannot infer the original payer');
+  for (let i = 0; i < 2; i++) {
+    for (const uid of [1, 2]) {
+      const result = await app.request('/user/' + uid + '/calibrate', { method: 'POST' });
+      assert.equal((await result.json()).code, 0);
+    }
+    assert.deepEqual(await sql`SELECT storage::int FROM users ORDER BY id`, [{ storage: 9 }, { storage: 6 }]);
+  }
+});
+test('calibration ignores free copies and drops the last stale debit when no charged links remain', async () => {
+  await db.exec(`
+    UPDATE file_entities SET quota_owner=NULL, quota_amount=0;
+    UPDATE users SET storage=17 WHERE id=1;
+  `);
+  assert.equal(await ctx.users.recalcStorage(1), 0);
+  assert.equal((await ctx.users.byId(1)).storage, 0);
+  assert.equal((await entities.listByFile(30)).length, 3);
+});
 test('final cleanup cannot detach live, pending or linked entities', async () => {
   await db.exec(`
     UPDATE entities SET reference_count = 0 WHERE id = 1;
@@ -456,6 +495,43 @@ test('recursive copies retain their completed child versions and reject symbolic
 });
 
 if (process.env.INCLUDE_PG === '1') {
+  async function waitForBlockedWriters(tx, count) {
+    for (let i = 0; i < 200; i++) {
+      await tx`SELECT pg_stat_clear_snapshot()`;
+      const [row] = await tx`
+        SELECT count(*)::int AS n FROM pg_stat_activity
+        WHERE datname = current_database() AND wait_event_type = 'Lock' AND state = 'active'
+      `;
+      if (row.n === count) return;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    throw Error(`expected ${count} blocked writer(s)`);
+  }
+  test('calibration sees changes committed while waiting for the account lock', async () => {
+    const { withLocalDatabase } = await import('../scripts/fixtures/local-postgres.mjs');
+    await withLocalDatabase(async pg => {
+      for (const file of migrations) {
+        await pg.unsafe(await readFile('migrations/' + file + '.sql', 'utf8')).simple();
+      }
+      await pg.unsafe(`
+        INSERT INTO groups(id,name) VALUES (1,'group');
+        INSERT INTO users(id,email,nick,group_users,storage) VALUES (1,'u@example.invalid','u',1,8);
+        INSERT INTO storage_policies(id,name,type) VALUES (1,'bucket','s3');
+        INSERT INTO entities(type,source,size,reference_count,storage_policy_entities) VALUES (0,'x',4,1,1);
+        INSERT INTO files(type,name,owner_id,size,primary_entity) VALUES (0,'file',1,4,1);
+      `).simple();
+      const users = new UserRepo(buildPgSql(pg));
+      let calibration;
+      await pg.begin(async tx => {
+        await tx`UPDATE users SET storage=storage+4 WHERE id=1`;
+        await tx`INSERT INTO file_entities(file_id,entity_id,quota_owner,quota_amount) VALUES (1,1,1,4)`;
+        calibration = users.recalcStorage(1);
+        await waitForBlockedWriters(tx, 1);
+      });
+      assert.equal(await calibration, 4);
+      assert.equal(Number((await pg`SELECT storage FROM users WHERE id=1`)[0].storage), 4);
+    });
+  });
   test('native PostgreSQL writers wait for a final release and respect the retired key', async () => {
     const { withLocalDatabase } = await import('../scripts/fixtures/local-postgres.mjs');
     await withLocalDatabase(async pg => {
@@ -474,16 +550,7 @@ if (process.env.INCLUDE_PG === '1') {
       await pg.begin(async tx => {
         await new EntityRepo(tx).release([1]);
         attempts = Promise.allSettled([write(), repo.retain([1])]);
-        for (let i = 0; i < 200; i++) {
-          await tx`SELECT pg_stat_clear_snapshot()`;
-          const [row] = await tx`
-            SELECT count(*)::int AS n FROM pg_stat_activity
-            WHERE datname = current_database() AND wait_event_type = 'Lock' AND state = 'active'
-          `;
-          if (row.n === 2) return;
-          await new Promise(resolve => setTimeout(resolve, 10));
-        }
-        throw Error('key reuse attempts did not overlap');
+        await waitForBlockedWriters(tx, 2);
       });
       const [upload, retain] = await attempts;
       assert.match(upload.reason.message, /cleanup/);
@@ -521,16 +588,7 @@ if (process.env.INCLUDE_PG === '1') {
           repo.copyEntry(first, 10, 'duplicate', 1),
           repo.replaceFile(first, second, true),
         ]);
-        for (let i = 0; i < 200; i++) {
-          await tx`SELECT pg_stat_clear_snapshot()`;
-          const [wait] = await tx`
-            SELECT count(*)::int AS n FROM pg_stat_activity
-            WHERE datname = current_database() AND wait_event_type = 'Lock' AND state = 'active'
-          `;
-          if (wait.n === 3) return;
-          await new Promise(resolve => setTimeout(resolve, 10));
-        }
-        throw Error('version operations did not overlap');
+        await waitForBlockedWriters(tx, 3);
       });
       const [selected, duplicate, replacement] = await operations;
       assert.equal(selected, false);

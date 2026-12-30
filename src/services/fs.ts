@@ -2184,11 +2184,9 @@ export class FileSystemService {
   /**
    * 定时任务用：清掉引用已归零却还留在库里的实体行。
    *
-   * 正常路径（purgeMany / capVersions / admin 强制回收）都是
-   * `release → 删对象 → 回冲容量 → hardDelete` 一条龙，引用归零的行不该存在；
-   * 能留下来的只有中间某一步崩了（Worker 被回收、DB 超时）的残留。这里只补
-   * 「删行 + 尽力删对象」，**不做容量回冲** —— 那些路径在崩之前多半已经回冲过，
-   * 再冲一次就是凭空给人加容量。24 小时宽限期避开还在跑的上传会话。
+   * 移除文件关联时已按实际付款人退还容量。此处与管理员清理共用回收逻辑，
+   * 只在存储确认删除后清理实体行。历史孤儿无法证明是否退过容量，也无法
+   * 通过创建人确定付款人，需按用户单独校准，详见 DEPLOY.md。
    * 对应上游 `cron_entity_collect`（pkg/filemanager/manager/recycle.go:46）。
    */
   async collectStaleEntities(limit = 200): Promise<number> {
