@@ -112,6 +112,7 @@ await check('V5 ci.yml builds, verifies, uploads and gates the Vercel deploy', (
   assert.ok(buildJob.includes('run: node scripts/build-vercel.mjs'));
   assert.ok(buildJob.includes('run: node scripts/verify-vercel.mjs --manifest vercel-publish.sha256'));
   assert.ok(buildJob.includes('name: vercel-publish'));
+  assert.ok(buildJob.includes('include-hidden-files: true'), 'Build Output API lives under .vercel/output');
   assert.ok(buildJob.includes('name: vercel-publish-manifest'));
 
   const job = jobBlock(ci, 'deploy-vercel');
