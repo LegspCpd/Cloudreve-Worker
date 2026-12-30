@@ -474,6 +474,9 @@ export class ShareService {
       score,
     );
     if (result === 'already') return; // 幂等：已经买过
+    if (result === 'stale') {
+      throw Err.param('The share has changed or is no longer available. Refresh before purchasing.');
+    }
     if (result === 'insufficient') {
       throw new AppError(CodeInsufficientCredit, 'Insufficient credit to purchase this share');
     }
