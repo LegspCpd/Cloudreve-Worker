@@ -4,23 +4,35 @@ import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { PGlite } from '@electric-sql/pglite';
 import { build } from 'esbuild';
+import { Hono } from 'hono';
 
 const outfile = '.tmpbuild/share-save.mjs';
 await build({ stdin: { resolveDir: process.cwd(), contents: `
   export * from './src/db/repo';
+  export { buildPgSql } from './src/db/pgSql';
   export { FileSystemService } from './src/services/fs';
   export { ShareService } from './src/services/share';
   export { URI } from './src/services/uri';
   export { SearchService } from './src/services/search';
+  export { adminContentRoutes } from './src/routes/admin-content';
 ` }, outfile, bundle: true, platform: 'node', format: 'esm', packages: 'external',
+  loader: { '.sql': 'text' },
   alias: { 'cloudflare:sockets': './src/esa/socket-stub.ts' } });
-const { EntityRepo, FileRepo, UserRepo, ShareRepo, FileSystemService, ShareService, URI, SearchService } = await import(pathToFileURL(outfile));
+const { EntityRepo, FileRepo, UserRepo, ShareRepo, FileSystemService, ShareService, URI, SearchService,
+  adminContentRoutes, buildPgSql } = await import(pathToFileURL(outfile));
 const db = new PGlite();
 after(() => db.close());
-const sql = async (strings, ...values) => {
-  if (typeof strings === 'string') return (await db.query(strings, values[0])).rows;
-  return (await db.query(strings.reduce((s, part, i) => s + (i ? '$' + i : '') + part, ''), values)).rows;
+const sql = (strings, ...values) => {
+  const raw = typeof strings === 'string';
+  const text = raw ? strings : strings.reduce((s, part, i) => s + (i ? '$' + i : '') + part, '');
+  const run = async conn => (await conn.query(text, raw ? values[0] : values)).rows;
+  return { run, then: (ok, fail) => run(db).then(ok, fail), catch: fail => run(db).catch(fail) };
 };
+sql.transaction = statements => db.transaction(async tx => {
+  const results = [];
+  for (const statement of statements) results.push(await statement.run(tx));
+  return results;
+});
 const migrations = ['0001_init', '0003_dav_passkey', '0017_entity_encryption', '0026_audit_v4b'];
 for (const file of migrations) {
   await db.exec(await readFile('migrations/' + file + '.sql', 'utf8'));
@@ -28,7 +40,7 @@ for (const file of migrations) {
 await db.exec(`
   INSERT INTO groups(id,name) VALUES (1,'g');
   INSERT INTO users(id,email,nick,group_users) VALUES (1,'a@example.invalid','a',1),(2,'b@example.invalid','b',1);
-  INSERT INTO storage_policies(id,name,type) VALUES (1,'disk','s3');
+  INSERT INTO storage_policies(id,name,type) VALUES (1,'disk','s3'),(2,'other','s3');
 `);
 const files = new FileRepo(sql);
 const shares = new ShareRepo(sql);
@@ -38,7 +50,7 @@ const ctx = {
   files, entities, shares, users: new UserRepo(sql), user: visitor, requireUser: () => visitor,
   maxStorage: 6, metadata: { removeAllForFiles: async () => {} },
   settings: { get: () => '', fts: { enabled: false } }, directLinks: { deleteByFileIds: async () => {} },
-  policies: { byIds: async () => [{ id: 1 }] }, driverFor: () => ({ delete: async () => {} }),
+  policies: { byIds: async () => [{ id: 1 }] }, driverFor: () => ({ delete: async () => [] }),
 };
 const fs = new FileSystemService(ctx);
 const service = new ShareService(ctx, fs);
@@ -190,7 +202,7 @@ function personalFiles(deleted, permitted = true) {
     ...ctx, env: {}, user: owner, requireUser: () => owner,
     resolvePolicy: async () => ({ id: 1 }),
     requireGroupPermission() { if (!permitted) throw Error('advanced delete denied'); },
-    driverFor: () => ({ delete: async keys => { deleted.push(...keys); } }),
+    driverFor: () => ({ delete: async keys => { deleted.push(...keys); return []; } }),
     settings: { ...ctx.settings, get: () => '{"delete_file":false,"copy_from":false,"copy_to":false}' },
   });
 }
@@ -246,6 +258,156 @@ test('ordinary permanent deletion still removes the physical objects', async () 
   const deleted = [];
   await personalFiles(deleted).delete([URI.my('/shared.txt')], { skipSoftDelete: true });
   assert.deepEqual(deleted.sort(), ['current','old','thumb']);
+});
+test('purge retains only failed keys and a retry does not issue another refund', async () => {
+  await db.exec('UPDATE users SET storage=25 WHERE id=1');
+  const calls = [];
+  let offline = false;
+  const storage = { delete: async keys => {
+    calls.push([...keys].sort());
+    if (offline) throw Error('offline');
+    return calls.length === 1 ? ['old'] : [];
+  } };
+  const service = new FileSystemService({ ...ctx, driverFor: () => storage });
+  await service.purgeByIds([30]);
+  assert.deepEqual(await sql`SELECT source, reference_count FROM entities`, [{ source: 'old', reference_count: 0 }]);
+  assert.equal((await ctx.users.byId(1)).storage, 8);
+  await db.exec("UPDATE entities SET updated_at = now() - interval '25 hours'");
+  offline = true;
+  assert.equal(await service.collectStaleEntities(), 0);
+  offline = false;
+  assert.equal(await service.collectStaleEntities(), 1);
+  assert.equal(await service.collectStaleEntities(), 0);
+  assert.deepEqual(calls, [['current', 'old', 'thumb'], ['old'], ['old']]);
+  assert.equal((await ctx.users.byId(1)).storage, 8);
+});
+test('a missing policy or storage outage leaves detached versions available for cleanup', async () => {
+  const service = new FileSystemService({
+    ...ctx, user: owner, requireUser: () => owner, policies: { byIds: async () => [] },
+  });
+  service.mustResolve = () => files.byId(30);
+  await service.deleteVersion(URI.my('/shared.txt'), 1);
+  assert.equal((await entities.byId(1))?.reference_count, 0);
+  assert.equal((await files.byId(30)).primary_entity, 2);
+  await service.purgeByIds([30]);
+  assert.deepEqual(await counts(), [0,0,0]);
+});
+test('administrative cleanup reports confirmed removals and never refunds detached objects twice', async () => {
+  await db.exec(`
+    DELETE FROM file_entities WHERE entity_id IN (1,3);
+    UPDATE entities SET reference_count = 0 WHERE id IN (1,3);
+    UPDATE users SET storage=19 WHERE id=1;
+  `);
+  const app = new Hono();
+  const calls = [];
+  const admin = { ...ctx, driverFor: () => ({
+    delete: async keys => { calls.push(...keys); return ['thumb']; },
+  }) };
+  app.use('*', async (c, next) => { c.set('ctx', admin); await next(); });
+  app.route('/', adminContentRoutes);
+  const res = await app.request('/entity/batch/delete', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: [1,2,3,1] }),
+  });
+  const { data } = await res.json();
+  assert.deepEqual([data.deleted, data.skipped], [1,2]);
+  assert.deepEqual(calls.sort(), ['old','thumb']);
+  assert.equal((await ctx.users.byId(1)).storage, 19);
+  assert.deepEqual(await counts(), [1,0]);
+});
+test('explicit calibration clears legacy orphan drift without reallocating shared file charges', async () => {
+  await save(); // the recipient paid 6 for a file whose entity belongs to the creator
+  await db.exec(`
+    DELETE FROM file_entities WHERE entity_id=1;
+    UPDATE entities SET reference_count=0 WHERE id=1;
+    UPDATE users SET storage=17 WHERE id=1;
+  `);
+  const app = new Hono();
+  app.use('*', async (c, next) => { c.set('ctx', ctx); await next(); });
+  app.route('/', adminContentRoutes);
+  const response = await app.request('/entity/batch/delete', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: [1] }),
+  });
+  assert.equal((await response.json()).data.deleted, 1);
+  assert.equal((await ctx.users.byId(1)).storage, 17, 'orphan deletion cannot infer the original payer');
+  for (let i = 0; i < 2; i++) {
+    for (const uid of [1, 2]) {
+      const result = await app.request('/user/' + uid + '/calibrate', { method: 'POST' });
+      assert.equal((await result.json()).code, 0);
+    }
+    assert.deepEqual(await sql`SELECT storage::int FROM users ORDER BY id`, [{ storage: 9 }, { storage: 6 }]);
+  }
+});
+test('calibration ignores free copies and drops the last stale debit when no charged links remain', async () => {
+  await db.exec(`
+    UPDATE file_entities SET quota_owner=NULL, quota_amount=0;
+    UPDATE users SET storage=17 WHERE id=1;
+  `);
+  assert.equal(await ctx.users.recalcStorage(1), 0);
+  assert.equal((await ctx.users.byId(1)).storage, 0);
+  assert.equal((await entities.listByFile(30)).length, 3);
+});
+test('final cleanup cannot detach live, pending or linked entities', async () => {
+  await db.exec(`
+    UPDATE entities SET reference_count = 0 WHERE id = 1;
+    INSERT INTO entities (id,type,source,size,reference_count,storage_policy_entities,created_by,upload_session_id)
+      VALUES (4,0,'pending',1,0,1,1,gen_random_uuid());
+  `);
+  await entities.hardDelete([1,2,3,4]);
+  assert.deepEqual(await counts(), [0,1,1,0]);
+  assert.equal((await entities.listByFile(30)).length, 3);
+});
+test('a retry never deletes a reused storage key under the same policy', async () => {
+  await db.exec(`
+    INSERT INTO entities (id,type,source,size,reference_count,storage_policy_entities,created_by,updated_at)
+      VALUES (4,0,'current',1,0,1,1,now() - interval '25 hours');
+  `);
+  const calls = [];
+  assert.equal(await personalFiles(calls).collectStaleEntities(), 0);
+  assert.deepEqual(calls, []);
+  assert.equal((await entities.byId(2)).reference_count, 1);
+});
+test('cleanup rechecks key ownership after storage confirms a batch', async () => {
+  await db.exec(`
+    INSERT INTO entities(type,source,size,reference_count,storage_policy_entities,created_by)
+      VALUES (0,'reused',1,0,1,1),(0,'pending',1,0,1,1),(0,'other-policy',1,0,1,1);
+  `);
+  const storage = { delete: async keys => {
+    assert.deepEqual(keys.sort(), ['other-policy','pending','reused']);
+    // Simulate an independent writer committing during the provider round trip.
+    await db.exec(`
+      INSERT INTO entities(type,source,size,reference_count,storage_policy_entities,created_by,upload_session_id)
+        VALUES (0,'reused',1,1,1,1,NULL),(0,'pending',1,0,1,1,gen_random_uuid()),
+               (0,'other-policy',1,1,2,1,NULL);
+    `);
+    return [];
+  } };
+  const service = new FileSystemService({ ...ctx, driverFor: () => storage });
+  assert.equal(await service.recycleEntities([4,5,6]), 1);
+  assert.deepEqual((await sql`SELECT id FROM entities WHERE id>=4 ORDER BY id`).map(r => r.id), [4,5,7,8,9]);
+});
+test('an upload or import cannot claim a key while storage deletion is in flight', async () => {
+  await db.exec(`INSERT INTO entities(type,source,size,reference_count,storage_policy_entities,created_by)
+    VALUES (0,'retired',1,0,1,1)`);
+  const write = () => entities.create({ type: 0, size: 1, source: 'retired', policyId: 1,
+    createdBy: 1, uploadSessionId: crypto.randomUUID() });
+  let finish, started;
+  const waiting = new Promise(resolve => { started = resolve; });
+  const response = new Promise(resolve => { finish = resolve; });
+  const service = new FileSystemService({ ...ctx, driverFor: () => ({
+    delete: async () => { started(); return response; },
+  }) });
+  const deletion = service.recycleEntities([4]);
+  await Promise.race([waiting, deletion.then(() => assert.fail('expected a storage request'))]);
+  try {
+    await assert.rejects(write(), /cleanup/);
+    await assert.rejects(entities.retain([2,4]), /unavailable/);
+    assert.equal((await entities.byId(2)).reference_count, 1);
+  } finally {
+    finish([]);
+    await deletion;
+  }
+  assert.equal(await deletion, 1);
+  assert.equal((await write()).source, 'retired');
 });
 test('unlink cannot silently turn a soft delete into a purge, and works on existing trash', async () => {
   const deleted = [];
@@ -333,6 +495,71 @@ test('recursive copies retain their completed child versions and reject symbolic
 });
 
 if (process.env.INCLUDE_PG === '1') {
+  async function waitForBlockedWriters(tx, count) {
+    for (let i = 0; i < 200; i++) {
+      await tx`SELECT pg_stat_clear_snapshot()`;
+      const [row] = await tx`
+        SELECT count(*)::int AS n FROM pg_stat_activity
+        WHERE datname = current_database() AND wait_event_type = 'Lock' AND state = 'active'
+      `;
+      if (row.n === count) return;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    throw Error(`expected ${count} blocked writer(s)`);
+  }
+  test('calibration sees changes committed while waiting for the account lock', async () => {
+    const { withLocalDatabase } = await import('../scripts/fixtures/local-postgres.mjs');
+    await withLocalDatabase(async pg => {
+      for (const file of migrations) {
+        await pg.unsafe(await readFile('migrations/' + file + '.sql', 'utf8')).simple();
+      }
+      await pg.unsafe(`
+        INSERT INTO groups(id,name) VALUES (1,'group');
+        INSERT INTO users(id,email,nick,group_users,storage) VALUES (1,'u@example.invalid','u',1,8);
+        INSERT INTO storage_policies(id,name,type) VALUES (1,'bucket','s3');
+        INSERT INTO entities(type,source,size,reference_count,storage_policy_entities) VALUES (0,'x',4,1,1);
+        INSERT INTO files(type,name,owner_id,size,primary_entity) VALUES (0,'file',1,4,1);
+      `).simple();
+      const users = new UserRepo(buildPgSql(pg));
+      let calibration;
+      await pg.begin(async tx => {
+        await tx`UPDATE users SET storage=storage+4 WHERE id=1`;
+        await tx`INSERT INTO file_entities(file_id,entity_id,quota_owner,quota_amount) VALUES (1,1,1,4)`;
+        calibration = users.recalcStorage(1);
+        await waitForBlockedWriters(tx, 1);
+      });
+      assert.equal(await calibration, 4);
+      assert.equal(Number((await pg`SELECT storage FROM users WHERE id=1`)[0].storage), 4);
+    });
+  });
+  test('native PostgreSQL writers wait for a final release and respect the retired key', async () => {
+    const { withLocalDatabase } = await import('../scripts/fixtures/local-postgres.mjs');
+    await withLocalDatabase(async pg => {
+      for (const file of migrations) {
+        await pg.unsafe(await readFile('migrations/' + file + '.sql', 'utf8')).simple();
+      }
+      await pg.unsafe(`
+        INSERT INTO storage_policies(id,name,type) VALUES (1,'bucket','s3');
+        INSERT INTO entities(type,source,size,reference_count,storage_policy_entities)
+          VALUES (0,'same',4,1,1);
+      `).simple();
+      const repo = new EntityRepo(buildPgSql(pg));
+      const write = () => repo.create({ type: 0, size: 4, source: 'same', policyId: 1,
+        createdBy: null, uploadSessionId: crypto.randomUUID() });
+      let attempts;
+      await pg.begin(async tx => {
+        await new EntityRepo(tx).release([1]);
+        attempts = Promise.allSettled([write(), repo.retain([1])]);
+        await waitForBlockedWriters(tx, 2);
+      });
+      const [upload, retain] = await attempts;
+      assert.match(upload.reason.message, /cleanup/);
+      assert.match(retain.reason.message, /unavailable/);
+      assert.equal((await repo.recyclableByIds([1])).length, 1);
+      assert.equal(await repo.hardDelete([1]), 1);
+      assert.equal((await write()).source, 'same');
+    });
+  });
   test('selection, personal copy and WebDAV overwrite all wait for a concurrent detach', async () => {
     const { withLocalDatabase } = await import('../scripts/fixtures/local-postgres.mjs');
     await withLocalDatabase(async pg => {
@@ -361,16 +588,7 @@ if (process.env.INCLUDE_PG === '1') {
           repo.copyEntry(first, 10, 'duplicate', 1),
           repo.replaceFile(first, second, true),
         ]);
-        for (let i = 0; i < 200; i++) {
-          await tx`SELECT pg_stat_clear_snapshot()`;
-          const [wait] = await tx`
-            SELECT count(*)::int AS n FROM pg_stat_activity
-            WHERE datname = current_database() AND wait_event_type = 'Lock' AND state = 'active'
-          `;
-          if (wait.n === 3) return;
-          await new Promise(resolve => setTimeout(resolve, 10));
-        }
-        throw Error('version operations did not overlap');
+        await waitForBlockedWriters(tx, 3);
       });
       const [selected, duplicate, replacement] = await operations;
       assert.equal(selected, false);

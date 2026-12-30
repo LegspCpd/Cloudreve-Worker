@@ -2159,32 +2159,7 @@ export class FileSystemService {
     const { garbage, refunded } = await this.ctx.entities.purgeFiles(ids, unlinkOnly);
     await Promise.all(refunded.map(uid => evictUserCache(uid).catch(() => {})));
 
-    if (garbage.length > 0) {
-      // 按策略分组取一次策略行（byIds 走 L1、批量 SQL），再按策略批量删对象。
-      const policyIds = Array.from(new Set(garbage.map((e) => e.storage_policy_entities)));
-      const policies = await this.ctx.policies.byIds(policyIds);
-      const policyById = new Map(policies.map((p) => [p.id, p]));
-      const sourcesByPolicy = new Map<number, string[]>();
-      for (const entity of garbage) {
-        const sources = sourcesByPolicy.get(entity.storage_policy_entities) ?? [];
-        sources.push(entity.source);
-        sourcesByPolicy.set(entity.storage_policy_entities, sources);
-      }
-      for (const [policyId, sources] of sourcesByPolicy) {
-        const policy = policyById.get(policyId);
-        if (!policy) continue;
-        try {
-          // 与上游一致，100 个一批：驱动要么走 S3 DeleteObjects，要么逐键删，
-          // 分批避免一次请求的签名/查询串过大。
-          for (let i = 0; i < sources.length; i += 100) {
-            await this.ctx.driverFor(policy).delete(sources.slice(i, i + 100));
-          }
-        } catch {
-          // 物理删除失败不回滚数据库，留待人工清理（原版同样容忍）
-        }
-      }
-      await this.ctx.entities.hardDelete(garbage.map((e) => e.id));
-    }
+    await this.recycleEntities(garbage.map(e => e.id));
 
     // 彻底删除的文件从全文索引剔除
     await new SearchService(this.ctx).deleteByFileIds(ids);
@@ -2209,11 +2184,9 @@ export class FileSystemService {
   /**
    * 定时任务用：清掉引用已归零却还留在库里的实体行。
    *
-   * 正常路径（purgeMany / capVersions / admin 强制回收）都是
-   * `release → 删对象 → 回冲容量 → hardDelete` 一条龙，引用归零的行不该存在；
-   * 能留下来的只有中间某一步崩了（Worker 被回收、DB 超时）的残留。这里只补
-   * 「删行 + 尽力删对象」，**不做容量回冲** —— 那些路径在崩之前多半已经回冲过，
-   * 再冲一次就是凭空给人加容量。24 小时宽限期避开还在跑的上传会话。
+   * 移除文件关联时已按实际付款人退还容量。此处与管理员清理共用回收逻辑，
+   * 只在存储确认删除后清理实体行。历史孤儿无法证明是否退过容量，也无法
+   * 通过创建人确定付款人，需按用户单独校准，详见 DEPLOY.md。
    * 对应上游 `cron_entity_collect`（pkg/filemanager/manager/recycle.go:46）。
    */
   async collectStaleEntities(limit = 200): Promise<number> {
@@ -2225,23 +2198,29 @@ export class FileSystemService {
       const stale = await this.ctx.entities.listStale(limit, afterId);
       if (stale.length === 0) break;
       afterId = stale[stale.length - 1]!.id;
-      removed += await this.recycleStaleBatch(stale);
+      removed += await this.recycleEntities(stale.map(e => e.id));
       if (stale.length < limit) break;
     }
     return removed;
   }
 
-  /** 回收一批孤儿实体：删物理对象 + 删行。失败不抛，留到下一轮。 */
-  private async recycleStaleBatch(stale: EntityRow[]): Promise<number> {
+  /** Shared by immediate deletion and scheduled retries. Only forget keys
+   * whose removal the storage driver confirmed. Never refund quota here. */
+  async recycleEntities(ids: number[]): Promise<number> {
+    if (!ids.length) return 0;
+    const stale = await this.ctx.entities.recyclableByIds(ids);
+    if (!stale.length) return 0;
     const policyIds = Array.from(new Set(stale.map((e) => e.storage_policy_entities)));
-    const policies = await this.ctx.policies.byIds(policyIds);
+    const policies = await this.ctx.policies.byIds(policyIds).catch(() => []);
     const removed: number[] = [];
     for (const policy of policies) {
       const entries = stale.filter(e => e.storage_policy_entities === policy.id);
       for (let i = 0; i < entries.length; i += 100) {
         const batch = entries.slice(i, i + 100);
         try {
-          const failed = new Set(await this.ctx.driverFor(policy).delete(batch.map(e => e.source)));
+          const failures = await this.ctx.driverFor(policy).delete(batch.map(e => e.source));
+          if (!Array.isArray(failures)) continue;
+          const failed = new Set(failures);
           for (const entity of batch) {
             if (!failed.has(entity.source)) removed.push(entity.id);
           }
@@ -2250,8 +2229,7 @@ export class FileSystemService {
         }
       }
     }
-    if (removed.length) await this.ctx.entities.hardDelete(removed);
-    return removed.length;
+    return this.ctx.entities.hardDelete(removed);
   }
 
   // -------------------------------------------------------------------------
@@ -2307,15 +2285,7 @@ export class FileSystemService {
     }
 
     const garbage = await this.ctx.entities.release([target.id]);
-    for (const entity of garbage) {
-      try {
-        const policy = await this.ctx.policies.byId(entity.storage_policy_entities);
-        if (policy) await this.ctx.driverFor(policy).delete([entity.source]);
-      } catch {
-        // 物理删除失败不回滚数据库（与原版一致，留待人工清理）
-      }
-    }
-    await this.ctx.entities.hardDelete(garbage.map((e) => e.id));
+    await this.recycleEntities(garbage.map(e => e.id));
   }
 
   /**

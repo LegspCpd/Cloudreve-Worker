@@ -17,7 +17,9 @@ await build({
 const { EntityRepo, FileRepo, UserRepo, ShareRepo, UploadService, FileSystemService, OneDriveDriver } = await import(pathToFileURL(outfile));
 const db = new PGlite();
 const sql = (strings, ...values) => {
-  const text = strings.reduce((s, part, i) => s + (i ? '$' + i : '') + part, '');
+  const raw = typeof strings === 'string';
+  const text = raw ? strings : strings.reduce((s, part, i) => s + (i ? '$' + i : '') + part, '');
+  if (raw) values = values[0] ?? [];
   const run = async conn => (await conn.query(text, values)).rows;
   return { run, then: (ok, fail) => run(db).then(ok, fail), catch: fail => run(db).catch(fail) };
 };
@@ -41,7 +43,7 @@ try {
   const ctx = {
     user: owner, requireUser: () => owner, settings: { get: () => '{"entity_uploaded":false}' },
     files: new FileRepo(sql), entities: new EntityRepo(sql), users: new UserRepo(sql),
-    driverFor: () => driver, policies: { byId: async () => ({ id: 1 }) },
+    driverFor: () => driver, policies: { byId: async () => ({ id: 1 }), byIds: async ids => ids.map(id => ({ id })) },
     maxStorageFor: () => 100, throwCapacity() { throw Error('quota'); }, env, sql,
   };
   const fs = new FileSystemService(ctx);
@@ -234,6 +236,18 @@ try {
     [{ quota_owner: 1, quota_amount: 7 }]);
   assert.deepEqual(await sql`SELECT storage::int FROM users ORDER BY id`, [{ storage: 23 }, { storage: 0 }]);
   console.log('A signed-out share callback publishes the visitor upload and debits only the owner');
+
+  // A rejected version may resolve to a key that another file still uses.
+  const live = await ctx.entities.byId(saved.primary_entity);
+  const duplicate = await make(7, live.storage_policy_entities, null);
+  await sql`UPDATE entities SET source = ${live.source} WHERE id = ${duplicate.entityId}`;
+  deleted.length = 0;
+  await upload.discardUploadedSession({ ...duplicate, newFileCreated: false, savePath: live.source }, driver);
+  assert.deepEqual(deleted, [], 'rejecting a reused key must not delete published content');
+  assert.equal((await ctx.entities.byId(duplicate.entityId)).reference_count, 0);
+  assert.equal((await ctx.entities.byId(live.id)).reference_count, 1);
+  assert.equal((await ctx.files.byId(saved.id)).primary_entity, live.id);
+  assert.equal((await snapshot()).storage, 23);
 } finally {
   await db.close();
 }
