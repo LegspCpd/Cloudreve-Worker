@@ -25,7 +25,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { getCache } from '@vercel/functions';
+import { getCache, getEnv } from '@vercel/functions';
 import { onRequest } from './makers';
 import { registerRuntimeCache, type RuntimeCacheBackend } from '../src/lib/runtimeCache';
 
@@ -39,7 +39,7 @@ import { registerRuntimeCache, type RuntimeCacheBackend } from '../src/lib/runti
  * platform context; KV roles without a binding still fall back to Postgres.
  */
 registerRuntimeCache(() =>
-  process.env.VERCEL ? (getCache() as unknown as RuntimeCacheBackend) : null,
+  getEnv().VERCEL ? (getCache() as unknown as RuntimeCacheBackend) : null,
 );
 
 const MAX_ORIGINAL_PATH = 4096;

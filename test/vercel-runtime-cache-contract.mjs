@@ -151,8 +151,9 @@ function fakeBackend() {
   const runtime = readFileSync(path.join(ROOT, 'src/lib/runtimeCache.ts'), 'utf8');
   const colo = readFileSync(path.join(ROOT, 'src/lib/coloCache.ts'), 'utf8');
   const pkg = JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  check('api/vercel.ts 从 @vercel/functions 引入 getCache', apiEntry.includes("import { getCache } from '@vercel/functions'"));
-  check('api/vercel.ts 注册 Runtime Cache 工厂', apiEntry.includes('registerRuntimeCache(') && apiEntry.includes('process.env.VERCEL'));
+  check('api/vercel.ts 从 @vercel/functions 引入 getCache', apiEntry.includes("import { getCache, getEnv } from '@vercel/functions'"));
+  check('api/vercel.ts 注册 Runtime Cache 工厂', apiEntry.includes('registerRuntimeCache(') && apiEntry.includes('getEnv().VERCEL'));
+  check('api/vercel.ts 不直接读 process.env（静态审计 worker-node-api 规则）', !apiEntry.includes('process.env'));
   check('runtimeCache 自身不 import @vercel/functions', !runtime.includes("from '@vercel/functions'"));
   check('coloCache 在无 caches 时委托 runtimeCache', colo.includes("from './runtimeCache'") && colo.includes('if (!cache) return runtimeCacheGetJson'));
   check('package.json 声明 @vercel/functions 依赖', Boolean(pkg.dependencies?.['@vercel/functions']));
