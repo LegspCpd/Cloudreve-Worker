@@ -300,13 +300,22 @@ export function sqlForUrl(url: string, provider?: DbProvider, options: SqlUrlOpt
     };
     const params = (values: readonly unknown[] | undefined) =>
       (values ?? []).map((v) => (v === undefined ? null : v));
+    // Neon serializes the whole batch for the receiving connection. Preserve
+    // lazy query identity across observers, without retaining finished queries.
+    const ownQueries = new WeakSet<object>();
     const sql = ((first: TemplateStringsArray | string, ...rest: unknown[]) => {
-      if (typeof first === 'string') {
-        return raw.query(first, params(Array.isArray(rest[0]) ? (rest[0] as unknown[]) : rest));
-      }
-      return raw(first, ...params(rest));
+      const query = typeof first === 'string'
+        ? raw.query(first, params(Array.isArray(rest[0]) ? (rest[0] as unknown[]) : rest))
+        : raw(first, ...params(rest));
+      ownQueries.add(query);
+      return query;
     }) as unknown as Sql;
-    sql.transaction = (queries) => raw.transaction(queries);
+    sql.transaction = async (queries) => {
+      if (queries.some(q => !ownQueries.has(q))) {
+        throw new Error('sql.transaction() only accepts queries created by the same client');
+      }
+      return raw.transaction(queries);
+    };
     sql.copyOutText = async (query) => copyTextOf(await raw.query(query, []));
     sql.copyInText = async (query, data) => {
       await raw.query(`${query}\n${data}\\.\n`, []);
@@ -729,8 +738,8 @@ export function observeSqlForSlot(base: Sql, index: number): Sql {
  *   - 驱动 `execute()` 里读的是**模块级单例** `pg.defaults.fetchFunction`，
  *     传 `neon(url, {fetchFunction})` 是无效的（实测该选项根本到不了 fetch 调用点），
  *     必须走 `neonConfig` 这个全局入口；
- *   - 装在这一层对驱动完全透明：单条查询、`sql('...', params)`、
- *     `sql.transaction([...])` 全部自动覆盖，不需要逐个改调用点；
+ *   - 单条查询和事务都只自动重试能确认的普通读取。写入可能已提交，
+ *     收不到回包不能证明事务失败；
  *   - 早于驱动 `throw`，所以不会出现「驱动已把响应体读完、重试却要重放查询」
  *     的错位，也不依赖 `NeonQueryPromise` 的惰性求值语义。
  *
@@ -766,6 +775,28 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 let fetchInstalled = false;
 
+// Only inspect failed requests. Neon posts both reads and writes over HTTP,
+// and a gateway error or disconnect can arrive after a successful COMMIT.
+// Restrict automatic replay to simple SELECTs. Unknown calls, data-modifying
+// CTEs, locks and mixed batches must go back to the caller for reconciliation.
+function replayableNeonRead(body: RequestInit['body']): boolean {
+  if (typeof body !== 'string') return false;
+  try {
+    const request = JSON.parse(body);
+    const queries = Array.isArray(request?.queries) ? request.queries : [request];
+    return queries.length > 0 && queries.every((item: { query?: unknown } | null) => {
+      const sql = item?.query;
+      if (typeof sql !== 'string' || !/^\s*SELECT\b/i.test(sql)) return false;
+      if (/;|--|\/\*|\b(?:into|for)\b|\.\s*\w+\s*\(/i.test(sql)) return false;
+      // Keep the common built-in aggregates and filters. Any remaining
+      // opening parenthesis could be a call to a side-effecting function.
+      return !sql.replace(/\b(?:count|min|max|sum|avg|coalesce|lower|upper|now|in)\s*\(/gi, '').includes('(');
+    });
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 把 fetch 层重试装到 Neon 驱动上（幂等，全局只需一次）。
  *
@@ -773,7 +804,7 @@ let fetchInstalled = false;
  * 让驱动照旧抛 `Server error (HTTP status ...)`。这样：
  *   - 不吞错：最终失败的错误信息与不装重试时完全一致；
  *   - 不改契约：400（SQL 语法/约束）与 401（鉴权）立即透传，不浪费重试；
- *   - 请求体可重放：驱动传进来的 `init.body` 是已序列化的字符串，重试时原样复用。
+ *   - 仅重放普通读取，写入和无法识别的请求原样返回第一次失败。
  *
  * ⚠️ Workers 免费版单请求只有 50 个 subrequest，重试会成倍放大这个计数。
  * 之所以取 `ATTEMPTS = 4`（而不是更多）：本部署一个请求内的 DB 往返最多两三位数，
@@ -800,12 +831,12 @@ function installRetryingFetch(): void {
       } catch (err) {
         // fetch 层自己抛（连接被重置 / TLS 失败 / 上游断开）：也属瞬态
         lastErr = err;
-        if (i === ATTEMPTS - 1) throw err;
+        if (i === ATTEMPTS - 1 || !replayableNeonRead(init?.body)) throw err;
         await sleep(300 * 2 ** i + Math.floor(Math.random() * 200));
         continue;
       }
       if (!isRetryableStatus(lastRes.status)) return lastRes;
-      if (i === ATTEMPTS - 1) return lastRes; // 交回驱动，由它抛原始错误
+      if (i === ATTEMPTS - 1 || !replayableNeonRead(init?.body)) return lastRes;
       // 必须把失败响应体读掉，否则连接不会被释放
       try {
         await lastRes.text();
@@ -822,8 +853,7 @@ function installRetryingFetch(): void {
 // ---------------------------------------------------------------------------
 // 业务层重试（withRetry）
 //
-// 注意：**fetch 层已经有一层重试**（见上方 `installRetryingFetch`），它会拦掉
-// 绝大部分 5xx / 429 / 网络抖动。这里的 withRetry 是第二道防线，用途有二：
+// fetch 层只自动重试普通读取。调用 withRetry 的操作本身必须可安全重放：
 //   1. 覆盖 fetch 层用尽尝试后仍失败、但错误恰好属于瞬态的情况（多给几次机会）；
 //   2. 给 `provision.ts` / `settings/provider.ts` 这类「整批操作」提供事务级重试
 //      （一次 transaction = 一个 HTTP 请求，失败就整批重放，代价可控）。

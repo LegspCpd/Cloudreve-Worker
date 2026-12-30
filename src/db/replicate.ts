@@ -234,10 +234,12 @@ async function syncTable(
 
     const copyInSql = `COPY ${ident(table)} (${colList}) FROM STDIN WITH (FORMAT text)`;
     const data = `${lines.join('\n')}\n`;
+    // COPY appends a whole chunk. A missing acknowledgement can mean the
+    // chunk already committed. Abort this sync instead of appending it twice.
     if (to.copyInText) {
-      await withRetry(() => to.copyInText!(copyInSql, data));
+      await to.copyInText(copyInSql, data);
     } else {
-      await withRetry(() => to(`${copyInSql}\n${data}\\.\n`));
+      await to(`${copyInSql}\n${data}\\.\n`);
     }
 
     chunks += 1;

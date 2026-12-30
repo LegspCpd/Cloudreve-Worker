@@ -23,6 +23,8 @@ Neon 注册用 GitHub 登录，新建项目挑个近的区域，复制 Dashboard
 
 `DB_PROVIDER` 一般不用填：连接串是 `*.neon.tech` 就走 Neon HTTP，其余自动走标准 PG 协议（`postgres.js`）。只有**主库**是 Neon 自定义域名时才需要写 `DB_PROVIDER=neon`；备库（`DATABASE_URL_2..5`）与分域库（`AUDIT_DB` / `METADATA_DB`）各自按 URL 识别驱动，可以和主库用不同供应商。
 
+Neon HTTP 在网络中断或网关错误时只自动重试普通查询和全部由普通查询组成的批次。写入、混合事务、带锁或无法判断副作用的查询会直接返回错误。回包丢失时，写入可能已经提交，请先核对数据库记录再决定是否重试。批量复制中断后也要核对目标库，避免重复追加同一批数据。
+
 驱动差异已统一处理：Neon HTTP 与 `postgres.js` 共用同一套 SQL；`postgres.js` 默认关掉命名预处理语句（兼容 Supabase 6543 / PgBouncer / Prisma Pooled，只有 Hyperdrive 连接会自动打开）、JSON/JSONB 参数只序列化一次、`undefined` 参数归一为 `NULL`，TLS 默认 `prefer`、连接串里的 `sslmode=no-verify/verify-ca` 归一为 `require`，并自动剥掉 ORM 专用参数（`schema` / `pgbouncer` / `connection_limit` / `workaround` 等）。Cloudflare Workers 的 socket 没有 ALPN、读不了证书文件、也拿不到对端证书做 SCRAM channel binding，所以 `sslnegotiation=direct`、`sslcert`/`sslkey`/`sslrootcert=<文件>` 会被自动去掉，`channel_binding=require` 降级成 `prefer`（TLS 仍由 `sslmode` 强制）。全量同步的 `COPY` 在 Neon 上走内联文本、在 `postgres.js` 上走流式接口（两种驱动都能用）。迁移/种子/轮换密钥脚本（`db:migrate` / `db:seed` / `db:rotate-key`）与运行时共用同一套连接串归一化；`db:migrate` 会读写 `schema_migrations` 账本跳过已应用的迁移，postgres 路径结束时会主动关闭连接。
 
 非 Neon 的库建议在 Cloudflare 控制台建一个 **Hyperdrive**，把绑定加到 `wrangler.toml`（见文件里的注释）。不配也能跑，但 Cloudflare Workers 每个请求都要新建 1 条连接（EdgeOne / Vercel 的 Node 函数会跨请求复用一个小连接池），新连接要重做 TCP+TLS+认证，冷启动会慢一些。
