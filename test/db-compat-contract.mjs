@@ -177,6 +177,83 @@ try {
     }
   });
 
+  await check('Neon does not replay ambiguous writes and still retries ordinary reads', async () => {
+    const original = globalThis.fetch;
+    const received = [];
+    let failure;
+    try {
+      globalThis.fetch = async (_, init) => {
+        const body = JSON.parse(init.body);
+        received.push(body);
+        const fail = failure;
+        failure = null;
+        if (fail === 'lost') throw new TypeError('connection closed after commit');
+        if (fail) return new Response('gateway unavailable', { status: fail });
+        const result = { fields: [], rows: [], command: 'SELECT' };
+        return Response.json(body.queries ? { results: body.queries.map(() => result) } : result);
+      };
+      const db = await bundle('src/db/index.ts', 'neon-replay.mjs');
+      const sql = db.sqlForUrl('postgres://u:p@one.example.com/main', 'neon');
+      const attempts = async (error, operation) => {
+        failure = error;
+        received.length = 0;
+        const [outcome] = await Promise.allSettled([operation()]);
+        return [outcome.status, received.length];
+      };
+      const writes = [];
+      writes.push(await attempts('lost', () => sql`UPDATE counters SET value = value + 1`));
+      writes.push(await attempts(502, () => sql('WITH added AS (INSERT INTO t VALUES (1) RETURNING *) SELECT * FROM added')));
+      writes.push(await attempts(503, () => sql.transaction([sql`SELECT 1`, sql`DELETE FROM t`])));
+      writes.push(await attempts(504, () => sql`SELECT nextval('events_id_seq')`));
+      writes.push(await attempts(503, () => sql('SELECT refresh_state()')));
+      writes.push(await attempts(503, () => sql('SELECT custom.count()')));
+      writes.push(await attempts(503, () => sql('SELECT * FROM jobs FOR UPDATE')));
+      writes.push(await attempts(503, () => sql('SELECT 1 INTO copy_of_result')));
+      writes.push(await attempts(408, () => sql('SELECT 1; UPDATE counters SET value = 0')));
+      writes.push(await attempts(502, () => sql.copyInText('COPY events FROM STDIN', 'one\\n')));
+      assert.deepEqual(writes, writes.map(() => ['rejected', 1]));
+      assert.deepEqual(await attempts('lost', () => sql`SELECT id FROM files WHERE id=${1}`), ['fulfilled', 2]);
+      assert.deepEqual(await attempts(429, () => sql`SELECT count(*) FROM files`), ['fulfilled', 2]);
+      assert.deepEqual(await attempts(503, () => sql.transaction([sql`SELECT 1`, sql('SELECT 2')])), ['fulfilled', 2]);
+      assert.deepEqual(await attempts(400, () => sql`SELECT 1`), ['rejected', 1]);
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  await check('replication never appends an unacknowledged COPY chunk twice', async () => {
+    const original = globalThis.fetch;
+    try {
+      globalThis.fetch = async (_, init) => {
+        const { query } = JSON.parse(init.body);
+        const [name, value] = query.includes('to_regclass') ? ['reg', 'settings']
+          : query.includes('information_schema') ? ['column_name', 'id'] : ['copy', '42\n'];
+        return Response.json({ fields: [{ name, dataTypeID: 25 }], rows: [[value]], command: 'SELECT' });
+      };
+      const db = await bundle('src/db/replicate.ts', 'replication-replay.mjs');
+      const env = { DATABASE_URL: 'postgres://u:p@one.example.com/main', DB_PROVIDER: 'neon' };
+      for (const streaming of [true, false]) {
+        let appended = '';
+        const write = async (_, chunk) => {
+          appended += chunk;
+          throw new Error('fetch failed after append');
+        };
+        const target = async first => {
+          const text = String(first);
+          if (text.includes('to_regclass')) return [{ reg: 'settings' }];
+          if (text.includes('TRUNCATE')) return [];
+          if (text.includes('FROM STDIN')) return write(null, text.split('\n')[1] + '\n');
+          throw new Error('unexpected destination statement');
+        };
+        if (streaming) target.copyInText = write;
+        await assert.rejects(db.pullFromPrimary(env, target, ['settings']), /fetch failed after append/);
+        assert.equal(appended, '42\n');
+      }
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
   await check('postgres.js checks the whole batch before starting a transaction', async () => {
     let starts = 0;
     const client = () => ({
@@ -193,6 +270,28 @@ try {
   });
 
   if (process.env.INCLUDE_PG === '1') {
+    await check('a lost HTTP acknowledgement after a real commit increments only once', async () => {
+      const { withLocalDatabase } = await import('../scripts/fixtures/local-postgres.mjs');
+      await withLocalDatabase(async pg => {
+        await pg`CREATE TABLE counter (n int)`;
+        await pg`INSERT INTO counter VALUES (0)`;
+        const original = globalThis.fetch;
+        try {
+          globalThis.fetch = async (_, init) => {
+            const { query } = JSON.parse(init.body);
+            assert.equal(query, 'UPDATE counter SET n = n + 1');
+            await pg`UPDATE counter SET n = n + 1`;
+            throw new TypeError('connection closed after commit');
+          };
+          const db = await bundle('src/db/index.ts', 'native-replay.mjs');
+          const sql = db.sqlForUrl('postgres://u:p@one.example.com/main', 'neon');
+          await assert.rejects(async () => await sql`UPDATE counter SET n = n + 1`);
+          assert.equal((await pg`SELECT n FROM counter`)[0].n, 1);
+        } finally {
+          globalThis.fetch = original;
+        }
+      });
+    });
     await check('statements from a second PostgreSQL database never run on the first', async () => {
       const { withLocalDatabase } = await import('../scripts/fixtures/local-postgres.mjs');
       await withLocalDatabase(one => withLocalDatabase(async two => {
