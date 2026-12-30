@@ -5,6 +5,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { verifyVercelConfig } from '../scripts/verify-vercel.mjs';
+import { NAVIGATION_ACCEPT_RE, VERCEL_ROUTES } from '../scripts/lib/vercel-routes.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => readFileSync(path.join(ROOT, rel), 'utf8').replace(/\r\n/g, '\n');
@@ -50,10 +51,8 @@ await check('V1 Vercel entry reuses the EdgeOne handler without forcing DB_PROVI
 });
 
 await check('V2 build output uses Build Output API v3 with safe route precedence', () => {
-  assert.ok(build.includes('version: 3'));
-  assert.ok(build.includes("{ handle: 'filesystem' }"));
-  assert.ok(build.includes("{ handle: 'miss' }"));
-  assert.ok(build.includes("dest: '/backend'"));
+  assert.ok(build.includes("from './lib/vercel-routes.mjs'"));
+  assert.ok(build.includes('JSON.stringify(VERCEL_ROUTES'));
   assert.ok(build.includes("runtime: 'nodejs22.x'"));
   assert.ok(build.includes("handler: 'index.mjs'"));
   assert.ok(build.includes("launcherType: 'Nodejs'"));
@@ -61,28 +60,35 @@ await check('V2 build output uses Build Output API v3 with safe route precedence
   assert.ok(build.includes("target: 'node22'"));
   assert.ok(build.includes("writeFileSync(path.join(ROOT, 'vercel-publish.sha256'), buildManifest(OUT))"));
   assert.ok(build.includes('!p.endsWith(\'.artifact\')') && build.includes('!p.endsWith(\'_headers\')'));
-  const routes = {
-    version: 3,
-    routes: [
-      { handle: 'filesystem' },
-      { handle: 'miss' },
-      { src: '^/(api|dav|s|f|d)(/|$)', dest: '/backend' },
-      { src: '^/assets/', status: 404 },
-      {
-        src: '^/(.*)$',
-        has: [{ type: 'header', key: 'accept', value: { inc: ['text/html'] } }],
-        dest: '/index.html',
-      },
-    ],
-  };
-  assert.deepEqual(verifyVercelConfig(routes), []);
+
+  // The real route table must pass both our verifier and Vercel's rules.
+  assert.equal(VERCEL_ROUTES.version, 3);
+  assert.deepEqual(VERCEL_ROUTES.routes[0], { handle: 'filesystem' });
+  assert.ok(!VERCEL_ROUTES.routes.some((r) => r.handle === 'miss'), 'no handle: miss phase (needs check/continue flags)');
+  assert.deepEqual(verifyVercelConfig(VERCEL_ROUTES), []);
+  const dests = VERCEL_ROUTES.routes.map((r) => r.dest);
+  const backendAt = dests.indexOf('/backend');
+  const assetsAt = VERCEL_ROUTES.routes.findIndex((r) => r.status === 404 && r.src.startsWith('^/assets/'));
+  const spaAt = dests.indexOf('/index.html');
+  assert.ok(backendAt > 0 && assetsAt > backendAt && spaAt > assetsAt, 'backend -> assets 404 -> SPA fallback order');
+  assert.ok(NAVIGATION_ACCEPT_RE.includes('text/html'));
+  assert.ok(VERCEL_ROUTES.routes.at(-1).status === 404, 'catch-all 404 must be last');
+
+  // Tampered tables must be caught before deployment.
+  const routes = VERCEL_ROUTES;
+  const withRoutes = (list) => verifyVercelConfig({ ...routes, routes: list });
   assert.ok(verifyVercelConfig({ ...routes, version: 2 }).length > 0);
-  assert.ok(verifyVercelConfig({ ...routes, routes: routes.routes.filter((r) => r.handle !== 'filesystem') }).length > 0);
-  assert.ok(verifyVercelConfig({ ...routes, routes: [routes.routes[0], routes.routes[1], routes.routes[3], routes.routes[2], routes.routes[4]] }).length > 0);
-  assert.ok(verifyVercelConfig({
-    ...routes,
-    routes: routes.routes.map((r) => (r.dest === '/index.html' ? { src: '^/(.*)$', dest: '/index.html' } : r)),
-  }).length > 0);
+  assert.ok(withRoutes(routes.routes.filter((r) => r.handle !== 'filesystem')).length > 0);
+  assert.ok(withRoutes([routes.routes[0], routes.routes[3], routes.routes[1], routes.routes[2], ...routes.routes.slice(4)]).length > 0);
+  assert.ok(withRoutes(routes.routes.map((r) => (r.dest === '/index.html' ? { src: '^/(.*)$', dest: '/index.html' } : r))).length > 0);
+  // Routes after handle: miss must define check: true (dest) / continue: true (no dest).
+  assert.ok(withRoutes([routes.routes[0], { handle: 'miss' }, ...routes.routes.slice(1)])
+    .some((e) => e.includes('check: true after handle: miss')));
+  assert.ok(withRoutes([routes.routes[0], { handle: 'miss' }, { src: '^/x$', status: 404 }])
+    .some((e) => e.includes('continue: true after handle: miss')));
+  assert.ok(withRoutes([...routes.routes, { handle: 'filesystem' }]).some((e) => e.includes('duplicates handle')));
+  assert.ok(withRoutes(routes.routes.map((r, i) => (i === 1 ? { ...r, src: '/api' } : r)))
+    .some((e) => e.includes('anchored regex')));
 });
 
 await check('V3 verifier checks config, bundle, assets, secrets and manifest', () => {

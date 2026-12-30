@@ -29,6 +29,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } fr
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildManifest } from './verify-build.mjs';
+import { VERCEL_ROUTES } from './lib/vercel-routes.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const FRONTEND = path.join(ROOT, 'frontend');
@@ -36,23 +37,6 @@ const OUT = path.join(ROOT, 'vercel-publish');
 const OUTPUT = path.join(OUT, '.vercel', 'output');
 const FUNC = path.join(OUTPUT, 'functions', 'backend.func');
 const BUNDLE_BUDGET = 20 * 1024 * 1024; // same budget as the EdgeOne bundle
-
-const VERCEL_ROUTES = {
-  version: 3,
-  routes: [
-    { handle: 'filesystem' },
-    { handle: 'miss' },
-    { src: '^/(api|dav|s|f|d)(/|$)', dest: '/backend' },
-    { src: '^/manifest\\.json$', dest: '/backend' },
-    { src: '^/assets/', status: 404 },
-    {
-      src: '^/(.*)$',
-      has: [{ type: 'header', key: 'accept', value: { inc: ['text/html'] } }],
-      dest: '/index.html',
-    },
-    { src: '^/(.*)$', status: 404 },
-  ],
-};
 
 if (!existsSync(path.join(FRONTEND, 'index.html'))) {
   console.error('frontend/index.html missing - run node scripts/fetch-frontend.mjs first');

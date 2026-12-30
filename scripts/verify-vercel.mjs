@@ -33,6 +33,18 @@ function redact(value) {
   return s.length <= 12 ? `${s.slice(0, 2)}...${s.slice(-2)}` : `${s.slice(0, 4)}...${s.slice(-4)}`;
 }
 
+const HANDLE_VALUES = new Set(['rewrite', 'filesystem', 'resource', 'miss', 'hit', 'error']);
+
+function acceptAllowsHtml(has) {
+  if (!Array.isArray(has)) return false;
+  return has.some((h) => {
+    if (h?.key !== 'accept') return false;
+    const v = h?.value;
+    const text = typeof v === 'string' ? v : JSON.stringify(v ?? '');
+    return text.includes('text/html');
+  });
+}
+
 export function verifyVercelConfig(cfg) {
   const errors = [];
   if (cfg?.version !== 3) errors.push(`${CONFIG_REL}: version must be 3`);
@@ -41,24 +53,60 @@ export function verifyVercelConfig(cfg) {
     errors.push(`${CONFIG_REL}: routes must be a non-empty array`);
     return errors;
   }
-  if (!routes.some((r) => r?.handle === 'filesystem')) {
+  // Mirror @vercel/routing-utils so an invalid route table fails here instead
+  // of during deployment ("Builder returned invalid routes: ..."): handle
+  // values must be valid and unique, every route needs an anchored src, and
+  // routes after hit/miss phases need continue/check flags.
+  const handling = [];
+  routes.forEach((r, i) => {
+    if (r && typeof r === 'object' && r.handle !== undefined) {
+      const extra = Object.keys(r).filter((k) => k !== 'handle');
+      if (extra.length > 0) {
+        errors.push(`${CONFIG_REL}: route ${i} has unknown property "${extra[0]}" next to handle`);
+      } else if (!HANDLE_VALUES.has(r.handle)) {
+        errors.push(`${CONFIG_REL}: route ${i} has unknown handle value "${r.handle}"`);
+      } else if (handling.includes(r.handle)) {
+        errors.push(`${CONFIG_REL}: route ${i} duplicates handle "${r.handle}"`);
+      } else {
+        handling.push(r.handle);
+      }
+      return;
+    }
+    if (typeof r?.src !== 'string') {
+      errors.push(`${CONFIG_REL}: route ${i} must define src`);
+      return;
+    }
+    if (!r.src.startsWith('^') || !r.src.endsWith('$')) {
+      errors.push(`${CONFIG_REL}: route ${i} src must be an anchored regex starting with ^ and ending with $`);
+    }
+    const phase = handling[handling.length - 1];
+    if (phase === 'hit') {
+      if (r.dest) errors.push(`${CONFIG_REL}: route ${i} cannot define dest after handle: hit`);
+      if (r.status) errors.push(`${CONFIG_REL}: route ${i} cannot define status after handle: hit`);
+      if (!r.continue) errors.push(`${CONFIG_REL}: route ${i} must define continue: true after handle: hit`);
+    } else if (phase === 'miss') {
+      if (r.dest && !r.check) {
+        errors.push(`${CONFIG_REL}: route ${i} must define check: true after handle: miss`);
+      } else if (!r.dest && !r.continue) {
+        errors.push(`${CONFIG_REL}: route ${i} must define continue: true after handle: miss`);
+      }
+    }
+  });
+  const filesystem = routes.findIndex((r) => r?.handle === 'filesystem');
+  if (filesystem < 0) {
     errors.push(`${CONFIG_REL}: missing { "handle": "filesystem" } phase`);
-  }
-  if (!routes.some((r) => r?.handle === 'miss')) {
-    errors.push(`${CONFIG_REL}: missing { "handle": "miss" } phase`);
   }
   const backend = routes.findIndex((r) => r?.dest === '/backend');
   const assets404 = routes.findIndex((r) => r?.status === 404 && String(r?.src).startsWith('^/assets/'));
   if (backend < 0) errors.push(`${CONFIG_REL}: no route dispatches to /backend`);
   if (assets404 < 0) errors.push(`${CONFIG_REL}: missing 404 rule for missing /assets/*`);
+  if (filesystem >= 0 && backend >= 0 && backend < filesystem) {
+    errors.push(`${CONFIG_REL}: /backend dispatch must follow the filesystem phase`);
+  }
   if (backend >= 0 && assets404 >= 0 && backend > assets404) {
     errors.push(`${CONFIG_REL}: /backend dispatch must precede the /assets/* 404 rule`);
   }
-  const spa = routes.find((r) =>
-    r?.dest === '/index.html' &&
-    Array.isArray(r?.has) &&
-    r.has.some((h) => h?.key === 'accept' && h?.value?.inc?.includes('text/html')),
-  );
+  const spa = routes.find((r) => r?.dest === '/index.html' && acceptAllowsHtml(r?.has));
   if (!spa) errors.push(`${CONFIG_REL}: SPA fallback must be limited to text/html navigation`);
   return errors;
 }
