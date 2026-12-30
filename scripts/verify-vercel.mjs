@@ -119,7 +119,8 @@ export function verifyVercelDir(dir) {
   if (fileSet.has(`${STATIC_PREFIX}index.html`)) {
     const html = readFileSync(path.join(dir, STATIC_PREFIX, 'index.html'), 'utf8');
     const staticFiles = files.filter((f) => f.startsWith(STATIC_PREFIX)).map((f) => f.slice(STATIC_PREFIX.length));
-    for (const e of validateIndexRefs(html, staticFiles)) {
+    const { errors: refErrors } = validateIndexRefs(html, staticFiles);
+    for (const e of refErrors) {
       report(`static/index.html: ${e}`);
     }
   }

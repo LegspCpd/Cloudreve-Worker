@@ -87,7 +87,7 @@ await check('V3 verifier checks config, bundle, assets, secrets and manifest', (
   assert.ok(verify.includes('export function verifyVercelConfig'));
   assert.ok(verify.includes('export function verifyVercelDir'));
   assert.ok(verify.includes('verifyManifest(dir, path.resolve(ROOT, manifestIn))'));
-  assert.ok(verify.includes('validateIndexRefs(html, staticFiles)'));
+  assert.ok(verify.includes('const { errors: refErrors } = validateIndexRefs(html, staticFiles)'));
   assert.ok(verify.includes('scanText(buf.toString(\'utf8\'))'));
   assert.ok(verify.includes('spawnSync(process.execPath, [\'--check\''));
   assert.ok(verify.includes('EDGE_GZIP_BUDGET'));
