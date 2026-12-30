@@ -82,6 +82,7 @@
     "test:cache-prefix": "node test/cache-prefix-contract.mjs",
     "test:shard-metadata-search": "node test/shard-metadata-search-contract.mjs",
     "test:sync-shard-skip": "node test/sync-shard-skip-contract.mjs",
+    "test:domain-migration": "node test/domain-migration.mjs",
     "test:directlink-trash": "node test/directlink-trash-contract.mjs",
     "test:paths": "node test/paths-contract.mjs",
     "test:totp": "node test/totp-contract.mjs",
