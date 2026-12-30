@@ -1,10 +1,10 @@
 /**
- * 主库 → 备库全量同步（"每次构建把数据库同步一遍"）。
+ * 主库 → 备库全量同步（手动调用）。
  *
  * ## 为什么是全量覆盖，以及它意味着什么
  *
  * 这个模块的语义是：**以主库为唯一事实来源，把备库刷成主库的完整副本。**
- * 每次构建（CI 里跑 `npm run db:sync`）执行一次。
+ * 只有显式调用才会执行。
  *
  * 这条语义有一个**必须记住的前提**：备库上任何不在主库里的数据都会消失。
  * 所以备库**绝对不能承接业务写入** —— 用户写到备库的东西会在下次同步时
@@ -24,9 +24,7 @@
  *
  * ## 顺序
  *
- * 先清空再导入，且**按外键依赖的逆序清空、正序导入**。CN 表之间没有
- * 声明式外键（见 migrations/0001 注释），所以顺序错了不会报错，但会
- * 留下悬空引用；这里仍然按约定顺序做，减少日后的困惑。
+ * 先检查同步范围，再按外键顺序导入。跳过的表不得因父表清理而丢失记录。
  */
 import type { Env } from '../env';
 import { encodeCopyText } from '../lib/pgCopy';
@@ -37,6 +35,7 @@ import {
   metadataDomainUrl,
   primaryDatabaseUrl,
   resolveProviderForUrl,
+  sameSqlTarget,
 } from './index';
 
 /**
@@ -174,7 +173,7 @@ async function columnsOf(sql: Sql, table: string): Promise<string[]> {
 /**
  * 把一张表从 `from` 搬到 `to`。
  *
- * 流程：读列 → `to` 上 TRUNCATE → 分批 `COPY ... TO STDOUT` 从源读、
+ * 流程：读列 → 分批 `COPY ... TO STDOUT` 从源读、
  * `COPY ... FROM STDIN` 往目标写。
  *
  * 关于 `COPY ... TO STDOUT` 的返回值：Neon 的 HTTP 驱动在
@@ -185,25 +184,9 @@ async function syncTable(
   from: Sql,
   to: Sql,
   table: string,
+  columns: string[],
 ): Promise<SyncTableResult> {
-  if (!(await tableExists(from, table))) {
-    return { table, rows: 0, chunks: 0, skipped: '源库无此表' };
-  }
-  if (!(await tableExists(to, table))) {
-    return { table, rows: 0, chunks: 0, skipped: '目标库无此表（先让它自举一次建表）' };
-  }
-
-  const columns = await columnsOf(from, table);
-  if (columns.length === 0) {
-    return { table, rows: 0, chunks: 0, skipped: '读不到列定义' };
-  }
-
-  // 目标表先清空。`CASCADE` 必需：0001_init.sql 里真的建了外键
-  // （storage_policies→files/groups、files→metadata/shares/direct_links 等），
-  // 不带 CASCADE 的 TRUNCATE 会在第一张被引用的父表上直接报
-  // "cannot truncate a table referenced by a foreign key constraint"。反正后面会
-  // 重新 COPY 灌入全部表，级联清空子表是安全的。
-  await withRetry(() => to(`TRUNCATE TABLE ${ident(table)} CASCADE`));
+  // The whole selection was checked and cleared before the first COPY.
 
   const colList = columns.map(ident).join(', ');
   let offset = 0;
@@ -215,7 +198,7 @@ async function syncTable(
     // Drivers hide COPY behind copyOutText/copyInText: Neon HTTP accepts inline
     // COPY text, postgres.js uses streams. Falling back to the Neon-style
     // inline query keeps PGlite/fake clients working.
-    const copyOutSql = `COPY (SELECT ${colList} FROM ${ident(table)} ORDER BY 1 OFFSET ${offset} LIMIT ${CHUNK_ROWS}) TO STDOUT WITH (FORMAT text)`; // static-audit:allow - ident() escaped identifiers
+    const copyOutSql = `COPY (SELECT ${colList} FROM public.${ident(table)} ORDER BY 1 OFFSET ${offset} LIMIT ${CHUNK_ROWS}) TO STDOUT WITH (FORMAT text)`; // static-audit:allow - ident() escaped identifiers
     const text = from.copyOutText
       ? await withRetry(() => from.copyOutText!(copyOutSql))
       : firstStringValue(await withRetry(() => from(copyOutSql)));
@@ -232,7 +215,7 @@ async function syncTable(
     if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
     if (lines.length === 0) break;
 
-    const copyInSql = `COPY ${ident(table)} (${colList}) FROM STDIN WITH (FORMAT text)`;
+    const copyInSql = `COPY public.${ident(table)} (${colList}) FROM STDIN WITH (FORMAT text)`;
     const data = `${lines.join('\n')}\n`;
     if (to.copyInText) {
       await withRetry(() => to.copyInText!(copyInSql, data));
@@ -274,7 +257,7 @@ async function resetSequences(sql: Sql, table: string): Promise<void> {
     const seq = seqRows[0]?.seq;
     if (!seq) continue;
     const identCol = ident(col);
-    const identTable = ident(table);
+    const identTable = 'public.' + ident(table);
     await withRetry(() =>
       sql(
         `SELECT setval($1::regclass,
@@ -313,6 +296,103 @@ function ident(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
 }
 
+async function clearSelection(to: Sql, tables: string[]): Promise<void> {
+  const names = tables.map(table => 'public.' + ident(table));
+  try {
+    // Check every dependency before clearing even the first table.
+    await to(`TRUNCATE TABLE ${names.join(', ')} RESTRICT`);
+  } catch (error) {
+    if ((error as { code?: string })?.code !== '0A000') throw error;
+    // PostgreSQL also rejects TRUNCATE when an excluded child (for example
+    // sharded metadata) is empty. In that case lock all selected parents,
+    // then each outside child. Only empty children allow row-wise cleanup.
+    // Keep all checks and deletes in one transaction and never use CASCADE.
+    await to.transaction([
+      to(`LOCK TABLE ${names.join(', ')} IN SHARE ROW EXCLUSIVE MODE`),
+      to(`SELECT set_config('cloudreve.sync_tables', $1, true), set_config('row_security', 'off', true)`,
+        [JSON.stringify(names)]),
+      to(`
+        DO $check_scope$
+        DECLARE
+          selected oid[] := ARRAY(
+            SELECT name::regclass::oid
+            FROM jsonb_array_elements_text(current_setting('cloudreve.sync_tables')::jsonb) AS names(name)
+          );
+          child regclass;
+          occupied boolean;
+        BEGIN
+          FOR child IN
+            SELECT DISTINCT conrelid FROM pg_catalog.pg_constraint
+            WHERE contype = 'f' AND confrelid = ANY(selected) AND NOT (conrelid = ANY(selected))
+            ORDER BY conrelid
+          LOOP
+            EXECUTE format('LOCK TABLE %s IN SHARE ROW EXCLUSIVE MODE', child);
+            EXECUTE format('SELECT EXISTS (SELECT 1 FROM %s)', child) INTO occupied;
+            IF occupied THEN
+              RAISE EXCEPTION 'Replication would change excluded table %', child;
+            END IF;
+          END LOOP;
+          IF NOT FOUND THEN
+            RAISE EXCEPTION 'Replication could not confirm the foreign key dependencies';
+          END IF;
+        END
+        $check_scope$
+      `),
+      ...names.reverse().map(name => to(`DELETE FROM ${name}`)), // static-audit:allow - public table names escaped by ident()
+    ]);
+  }
+}
+
+async function canReceive(to: Sql, table: string, columns: string[]): Promise<boolean> {
+  const [row] = await to<{ reg: string | null; incompatible: boolean }>`
+    WITH incoming AS (
+      SELECT jsonb_array_elements_text(${JSON.stringify(columns)}::text::jsonb) AS name
+    ), destination AS (
+      SELECT column_name::text AS name, is_nullable, column_default, is_identity, is_generated
+      FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ${table}
+    )
+    SELECT to_regclass(${'public.' + ident(table)}) AS reg,
+      EXISTS (
+        SELECT 1 FROM incoming i FULL JOIN destination d USING (name)
+        WHERE d.name IS NULL OR (i.name IS NOT NULL AND d.is_generated <> 'NEVER')
+          OR (i.name IS NULL AND d.is_nullable = 'NO' AND d.column_default IS NULL
+              AND d.is_identity = 'NO' AND d.is_generated = 'NEVER')
+      ) AS incompatible
+  `;
+  if (!row?.reg) return false;
+  if (row.incompatible) throw new Error(`Incompatible replication columns for ${table}`);
+  return true;
+}
+
+/** Resolve both sides before touching the destination. In particular, a
+ * skipped child table is never implicitly part of a parent replacement. */
+async function copySelection(from: Sql, to: Sql, tables: readonly string[]): Promise<SyncTableResult[]> {
+  if (sameSqlTarget(from, to)) {
+    throw new Error('The replication source and destination must be different databases');
+  }
+  const plan = new Map<string, string[]>();
+  const skipped = new Map<string, string>();
+  const selected = [...new Set(tables)];
+  for (const table of selected) {
+    if (!(await tableExists(from, table))) {
+      skipped.set(table, '源库无此表');
+    } else {
+      const columns = await columnsOf(from, table);
+      if (!columns.length) skipped.set(table, '读不到列定义');
+      else if (!await canReceive(to, table, columns)) skipped.set(table, '目标库无此表（先让它自举一次建表）');
+      else plan.set(table, columns);
+    }
+  }
+  if (plan.size) await clearSelection(to, [...plan.keys()]);
+  const out: SyncTableResult[] = [];
+  for (const table of selected) {
+    const columns = plan.get(table);
+    out.push(columns ? await syncTable(from, to, table, columns)
+      : { table, rows: 0, chunks: 0, skipped: skipped.get(table) });
+  }
+  return out;
+}
+
 /**
  * 同步前的一致性检查：主库里有、备库里没有的表。
  *
@@ -322,9 +402,10 @@ function ident(name: string): string {
 export async function verifyTables(
   primary: Sql,
   backup: Sql,
+  tables: readonly string[] = TABLES,
 ): Promise<{ missingInBackup: string[] }> {
   const missingInBackup: string[] = [];
-  for (const t of TABLES) {
+  for (const t of tables) {
     if ((await tableExists(primary, t)) && !(await tableExists(backup, t))) {
       missingInBackup.push(t);
     }
@@ -398,16 +479,7 @@ export async function syncDatabases(env: Env, options: SyncOptions = {}): Promis
     // a standard PostgreSQL backup (and vice versa).
     const backupSql = sqlForUrl(backup.url);
 
-    if (options.verify !== false) {
-      const { missingInBackup } = await verifyTables(primary, backupSql);
-      if (missingInBackup.length > 0) {
-        throw new Error(
-          `备库缺少这些表：${missingInBackup.join(', ')}。` +
-            `让备库先自举一次（把它的连接串临时配成 DATABASE_URL 部署一次），或手工建表。`,
-        );
-      }
-    }
-
+    const selected: string[] = [];
     for (const table of TABLES) {
       if (onlySet && !onlySet.has(table)) continue;
       if (skipSet.has(table)) {
@@ -418,7 +490,19 @@ export async function syncDatabases(env: Env, options: SyncOptions = {}): Promis
         );
         continue;
       }
-      const r = await syncTable(primary, backupSql, table);
+      selected.push(table);
+    }
+    if (options.verify !== false) {
+      const { missingInBackup } = await verifyTables(primary, backupSql, selected);
+      if (missingInBackup.length > 0) {
+        throw new Error(
+          `备库缺少这些表：${missingInBackup.join(', ')}。` +
+            `让备库先自举一次（把它的连接串临时配成 DATABASE_URL 部署一次），或手工建表。`,
+        );
+      }
+    }
+    for (const r of await copySelection(primary, backupSql, selected)) {
+      const { table } = r;
       report.tables.push(r);
       if (r.skipped) {
         log(`  - ${table}：跳过（${r.skipped}）`);
@@ -447,9 +531,10 @@ export async function pullFromPrimary(
   const primaryUrl = primaryDatabaseUrl(env);
   if (!primaryUrl) throw new Error('DATABASE_URL 未配置');
   const primary = sqlForUrl(primaryUrl, resolveProviderForUrl(env, primaryUrl));
-  const out: SyncTableResult[] = [];
-  for (const t of tables) out.push(await syncTable(primary, target, t));
-  return out;
+  const skip = new Set((env.DB_SYNC_SKIP ?? '').split(',').map(t => t.trim()));
+  if (auditDomainUrl(env)) skip.add('audit_logs');
+  if (metadataDomainUrl(env)) skip.add('metadata');
+  return copySelection(primary, target, tables.filter(t => !skip.has(t)));
 }
 
 export { TABLES as SYNC_TABLES, encodeCopyText };
