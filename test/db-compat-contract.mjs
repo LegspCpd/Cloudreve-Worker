@@ -554,9 +554,9 @@ try {
     );
     assert.equal(
       dbIndex.normalizeDbUrl(
-        'postgres://u:p@ep-x-pooler.us-east-2.aws.neon.tech/db?sslmode=require&channel_binding=require',
+        'postgres://u:p@ep-test-pooler.us-east-2.aws.neon.tech/db?sslmode=require&channel_binding=require',
       ),
-      'postgres://u:p@ep-x-pooler.us-east-2.aws.neon.tech/db?sslmode=require&channel_binding=require',
+      'postgres://u:p@ep-test-pooler.us-east-2.aws.neon.tech/db?sslmode=require&channel_binding=require',
     );
     assert.equal(dbIndex.providerOfUrl('postgres://u:p@db.neon.com/db'), 'neon');
   });
@@ -623,7 +623,7 @@ try {
     assert.ok(!/sslcert|sslkey|sslrootcert/.test(certs.url), certs.url);
     // Neon's default channel_binding=require is reported for downgrade.
     const neonUrl =
-      'postgres://u:p@ep-x-pooler.us-east-2.aws.neon.tech/db?sslmode=require&channel_binding=require';
+      'postgres://u:p@ep-test-pooler.us-east-2.aws.neon.tech/db?sslmode=require&channel_binding=require';
     assert.equal(urlLib.adaptPgUrlForRuntime(neonUrl, { workers: true }).channelBindingRequired, true);
     assert.equal(urlLib.adaptPgUrlForRuntime(neonUrl, { workers: false }).channelBindingRequired, true);
   });
@@ -632,7 +632,7 @@ try {
     // Neon: -pooler vs direct endpoint of the same compute.
     assert.equal(
       urlLib.sameDatabaseTarget(
-        'postgres://u:p@ep-x-pooler.us-east-2.aws.neon.tech/db',
+        'postgres://u:p@ep-test-pooler.us-east-2.aws.neon.tech/db',
         'postgres://u:p@ep-x.us-east-2.aws.neon.tech/db',
       ),
       true,
@@ -654,7 +654,7 @@ try {
     assert.equal(
       dbIndex.metadataDomainUrl({
         DATABASE_URL: 'postgres://u:p@ep-x.us-east-2.aws.neon.tech/db',
-        METADATA_DB: 'postgres://u:p@ep-x-pooler.us-east-2.aws.neon.tech/db',
+        METADATA_DB: 'postgres://u:p@ep-test-pooler.us-east-2.aws.neon.tech/db',
       }),
       null,
     );
@@ -662,7 +662,7 @@ try {
     assert.deepEqual(
       dbIndex.backupDatabaseUrls({
         DATABASE_URL: 'postgres://u:p@ep-x.aws.neon.tech/db',
-        DATABASE_URL_2: 'postgres://u:p@ep-x-pooler.aws.neon.tech/db',
+        DATABASE_URL_2: 'postgres://u:p@ep-test-pooler.aws.neon.tech/db',
         DATABASE_URL_3: 'postgres://u:p@ep-y.aws.neon.tech/db',
       }),
       [{ url: 'postgres://u:p@ep-y.aws.neon.tech/db', name: 'DATABASE_URL_3' }],
