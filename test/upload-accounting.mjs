@@ -17,7 +17,9 @@ await build({
 const { EntityRepo, FileRepo, UserRepo, ShareRepo, UploadService, FileSystemService, OneDriveDriver } = await import(pathToFileURL(outfile));
 const db = new PGlite();
 const sql = (strings, ...values) => {
-  const text = strings.reduce((s, part, i) => s + (i ? '$' + i : '') + part, '');
+  const raw = typeof strings === 'string';
+  const text = raw ? strings : strings.reduce((s, part, i) => s + (i ? '$' + i : '') + part, '');
+  if (raw) values = values[0] ?? [];
   const run = async conn => (await conn.query(text, values)).rows;
   return { run, then: (ok, fail) => run(db).then(ok, fail), catch: fail => run(db).catch(fail) };
 };

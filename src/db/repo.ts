@@ -2261,6 +2261,19 @@ export class FileRepo {
 // 实体
 // ---------------------------------------------------------------------------
 
+// Use the same ownership check on both sides of the storage round trip.
+// This is static SQL. The batch of IDs is always passed as a bound parameter.
+const RECYCLABLE_ENTITY = `
+  e.reference_count <= 0 AND e.upload_session_id IS NULL AND e.deleted_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM file_entities WHERE entity_id = e.id)
+  AND NOT EXISTS (SELECT 1 FROM files WHERE primary_entity = e.id)
+  AND NOT EXISTS (
+    SELECT 1 FROM entities other
+    WHERE other.storage_policy_entities = e.storage_policy_entities
+      AND other.source = e.source AND other.deleted_at IS NULL
+      AND (other.reference_count > 0 OR other.upload_session_id IS NOT NULL)
+  )`;
+
 export class EntityRepo {
   private sql: Sql;
   /** 绑定到一个具体的数据库客户端；库的选择由调用方决定（见 db/shard.ts）。 */
@@ -2294,14 +2307,23 @@ export class EntityRepo {
     uploadSessionId?: string | null;
     encMeta?: string | null;
   }): Promise<EntityRow> {
+    // Keep a retired key reserved until storage deletion is confirmed. Lock
+    // matching rows first so a concurrent final release cannot go unnoticed.
     const rows = (await this.sql`
+      WITH matching AS MATERIALIZED (
+        SELECT reference_count FROM entities
+        WHERE storage_policy_entities = ${args.policyId} AND source = ${args.source}
+          AND deleted_at IS NULL
+        ORDER BY id FOR SHARE
+      )
       INSERT INTO entities (type, source, size, reference_count, storage_policy_entities,
                             created_by, upload_session_id, recycle_options, enc_meta)
-      VALUES (${args.type}, ${args.source}, ${args.size}, 1, ${args.policyId},
-              ${args.createdBy}, ${args.uploadSessionId ?? null}, '{}'::jsonb,
-              ${args.encMeta ?? null})
+      SELECT ${args.type}, ${args.source}, ${args.size}, 1, ${args.policyId},
+             ${args.createdBy}, ${args.uploadSessionId ?? null}, '{}'::jsonb, ${args.encMeta ?? null}
+      WHERE NOT EXISTS (SELECT 1 FROM matching WHERE reference_count <= 0)
       RETURNING *
     `) as Record<string, unknown>[];
+    if (!rows.length) throw new Error('Storage key is pending cleanup');
     return normalizeEntity(rows[0]!);
   }
 
@@ -2567,11 +2589,20 @@ export class EntityRepo {
   /** 增加引用计数（多个文件共用同一份内容时）。 */
   async retain(ids: number[]): Promise<void> {
     if (ids.length === 0) return;
-    // 单条 UPDATE：批量 retain（复制目录时一次几百个实体）原来是逐 id 往返。
-    await this.sql`
+    // A lookup can precede the final release. Never revive an object which
+    // may already be in a provider's delete queue, even for a batch retain.
+    const expected = new Set(ids).size;
+    const rows = await this.sql`
+      WITH eligible AS (
+        SELECT id FROM entities WHERE id = ANY(${ids}::int[])
+          AND reference_count > 0 AND upload_session_id IS NULL AND deleted_at IS NULL
+        ORDER BY id FOR UPDATE
+      )
       UPDATE entities SET reference_count = reference_count + 1, updated_at = now()
-      WHERE id = ANY(${ids}::int[])
+      WHERE id IN (SELECT id FROM eligible) AND (SELECT count(*) FROM eligible) = ${expected}
+      RETURNING id
     `;
+    if (!rows.length) throw new Error('Storage object is unavailable');
   }
 
   /**
@@ -2606,32 +2637,18 @@ export class EntityRepo {
    * import may already be using a previously abandoned key. */
   async recyclableByIds(ids: number[]): Promise<EntityRow[]> {
     if (!ids.length) return [];
-    const rows = await this.sql`
-      SELECT e.* FROM entities e
-      WHERE e.id = ANY(${ids}::int[]) AND e.reference_count <= 0
-        AND e.upload_session_id IS NULL AND e.deleted_at IS NULL
-        AND NOT EXISTS (SELECT 1 FROM file_entities WHERE entity_id = e.id)
-        AND NOT EXISTS (SELECT 1 FROM files WHERE primary_entity = e.id)
-        AND NOT EXISTS (
-          SELECT 1 FROM entities other
-          WHERE other.storage_policy_entities = e.storage_policy_entities
-            AND other.source = e.source AND other.deleted_at IS NULL
-            AND (other.reference_count > 0 OR other.upload_session_id IS NOT NULL)
-        )
-    ` as Record<string, unknown>[];
+    const rows = await this.sql(
+      `SELECT e.* FROM entities e WHERE e.id = ANY($1::int[]) AND ${RECYCLABLE_ENTITY}`, [ids],
+    );
     return rows.map(normalizeEntity);
   }
 
   /** A cleanup retry must never unlink a live file. */
   async hardDelete(ids: number[]): Promise<number> {
     if (ids.length === 0) return 0;
-    const rows = await this.sql`
-      DELETE FROM entities e WHERE e.id = ANY(${ids}::int[]) AND e.reference_count <= 0
-        AND e.upload_session_id IS NULL AND e.deleted_at IS NULL
-        AND NOT EXISTS (SELECT 1 FROM file_entities WHERE entity_id = e.id)
-        AND NOT EXISTS (SELECT 1 FROM files WHERE primary_entity = e.id)
-      RETURNING id
-    ` as { id: number }[];
+    const rows = await this.sql(
+      `DELETE FROM entities e WHERE e.id = ANY($1::int[]) AND ${RECYCLABLE_ENTITY} RETURNING e.id`, [ids],
+    );
     return rows.length;
   }
 
