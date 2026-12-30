@@ -25,6 +25,7 @@
     "kv:purge": "node scripts/kv-purge-refill.mjs",
     "kv:purge:dry": "node scripts/kv-purge-refill.mjs --dry",
     "smoke": "node scripts/smoke.mjs",
+    "sim:runtime": "node scripts/sim/run.mjs",
     "test:kv-router": "node scripts/test-kv-router.mjs",
     "test:db-failover": "node scripts/test-db-failover.mjs",
     "test:user-cache": "node scripts/test-user-cache.mjs",

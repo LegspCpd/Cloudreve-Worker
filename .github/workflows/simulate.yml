@@ -1,0 +1,161 @@
+# Runtime simulation - boots the built deployment on all three production
+# runtimes against a local PostgreSQL and runs one shared HTTP scenario suite
+# on each:
+#
+#   Cloudflare Workers : `wrangler dev` (workerd + Miniflare, wrangler.toml
+#                        bindings, [assets], .dev.vars for secrets/vars)
+#   EdgeOne Pages      : static publish directory + cloud-functions bundle
+#                        (Node ESM, configuration via process.env)
+#   Vercel             : Build Output API v3 route table + Node function
+#                        (vercel-publish/.vercel/output)
+#
+# It runs last: only after "Build & Deploy" finished successfully (which on
+# main has already passed the Checks gate) and, for pull requests, after the
+# Checks workflow for the same commit concluded green. It reuses the exact
+# artifacts that run built (edgeone-publish / vercel-publish) instead of
+# rebuilding, so the simulation tests what would be (or was) deployed.
+#
+# Repository secrets: none required. The simulated deployments connect to a
+# throwaway local PostgreSQL with test-only credentials, and every run creates
+# a fresh database per platform.
+
+name: Runtime Simulation
+
+on:
+  workflow_run:
+    workflows: ['Build & Deploy']
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: runtime-simulation-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 0. Wait for Checks on the same commit.
+  #
+  # On pushes to main the Build & Deploy deploy jobs already gate on Checks, so
+  # the run is normally complete here. On pull_request runs Build & Deploy only
+  # builds and can finish before Checks; poll until it concludes and skip the
+  # simulation when it did not pass.
+  # ---------------------------------------------------------------------------
+  gate:
+    name: Gate on Checks
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      ready: ${{ steps.checks.outputs.ready }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Require a successful Checks run for this commit
+        id: checks
+        run: |
+          set -euo pipefail
+          api="https://api.github.com/repos/${REPO}/actions/workflows/checks.yml/runs?head_sha=${HEAD_SHA}&per_page=30"
+          for i in $(seq 1 80); do
+            resp=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "$api")
+            total=$(printf '%s' "$resp" | jq '.total_count')
+            if [ "$total" = "0" ]; then
+              echo "Checks run for ${HEAD_SHA} not created yet ($i/80)"
+              sleep 15
+              continue
+            fi
+            status=$(printf '%s' "$resp" | jq -r '.workflow_runs[0].status')
+            conclusion=$(printf '%s' "$resp" | jq -r '.workflow_runs[0].conclusion // "-"')
+            echo "Checks: ${status} / ${conclusion} ($i/80)"
+            if [ "$status" = "completed" ]; then
+              if [ "$conclusion" = "success" ]; then
+                echo "Checks passed - running the runtime simulation"
+                echo "ready=yes" >> "$GITHUB_OUTPUT"
+              else
+                echo "Checks concluded '${conclusion}'; skipping the runtime simulation"
+                echo "ready=no" >> "$GITHUB_OUTPUT"
+              fi
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::warning::Timed out waiting for Checks on ${HEAD_SHA}; skipping the runtime simulation"
+          echo "ready=no" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # 1. Simulate the three runtimes.
+  # ---------------------------------------------------------------------------
+  simulate:
+    name: Simulate Cloudflare / EdgeOne / Vercel runtimes
+    needs: gate
+    if: needs.gate.outputs.ready == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    # Local PostgreSQL 17 for the simulated deployments. Digest-pinned like the
+    # tests job so the tag cannot move under us.
+    services:
+      postgres:
+        image: postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      SIM_PG_HOST: 127.0.0.1
+      SIM_PG_PORT: '5432'
+      SIM_PG_USER: postgres
+      SIM_PG_PASSWORD: postgres
+      SIM_ADMIN_EMAIL: admin@sim.example.com
+      SIM_ADMIN_PASSWORD: Sim-Admin-Pass-1234
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # Same commit that Build & Deploy built and deployed.
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24.24.0'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download EdgeOne publish artifact from the triggering run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8 (cross-run download)
+        with:
+          run-id: ${{ github.event.workflow_run.id }}
+          name: edgeone-publish
+          path: sim-artifacts/edgeone-publish
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download Vercel publish artifact from the triggering run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8 (cross-run download)
+        with:
+          run-id: ${{ github.event.workflow_run.id }}
+          name: vercel-publish
+          path: sim-artifacts/vercel-publish
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run the runtime simulations
+        run: npm run sim:runtime -- --artifacts sim-artifacts

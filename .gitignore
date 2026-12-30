@@ -51,6 +51,8 @@ node_*.txt
 edgeone-publish/
 dist-server/
 esa-publish/
+# runtime simulation artifacts downloaded from the Build & Deploy run
+sim-artifacts/
 
 # local build scratch (test bundles, node compile cache)
 .tmpbuild/
