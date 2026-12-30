@@ -374,7 +374,7 @@ EdgeOne 项目必须是「直接上传」类型。绑着 Git 集成的项目，p
 
 ## 11. Vercel 部署
 
-CI 用 Vercel Build Output API v3 组装预构建目录（`vercel-publish/`），再由固定版本 CLI 执行 `vercel deploy --prebuilt --prod`。Vercel 侧不需要也不允许再跑构建；不要把这个项目连到 Vercel 的 Git 集成，否则平台构建会覆盖 CI 上传的产物。
+CI 用 Vercel Build Output API v3 组装预构建目录（`vercel-publish/`），再由固定版本 CLI 执行 `vercel deploy --prebuilt --prod`。先在 Vercel 建一个空项目（项目名默认 `cloudreve-worker`，或把项目 ID 填进 `VERCEL_PROJECT_ID`），**不要连 Git 集成**：Vercel 侧不需要也不允许再跑构建，连了 Git 会被平台构建覆盖 CI 上传的产物。
 
 函数跑在 Vercel Edge Runtime：没有 TCP socket，数据库必须填 Neon 连接串（走 HTTP），SMTP 直连发信不可用。代码体积按 Hobby 套餐 1 MiB（gzip）校验，构建阶段超限会直接失败。
 
