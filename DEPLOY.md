@@ -372,7 +372,32 @@ Variables（不是 Secret）里可选：
 
 EdgeOne 项目必须是「直接上传」类型。绑着 Git 集成的项目，push 会在平台上再构建一次，可能把这次上传的内容覆盖回旧版。
 
-## 11. Windows 桌面客户端
+## 11. Vercel 部署
+
+CI 用 Vercel Build Output API v3 组装预构建目录（`vercel-publish/`），再由固定版本 CLI 执行 `vercel deploy --prebuilt --prod`。Vercel 侧不需要也不允许再跑构建；不要把这个项目连到 Vercel 的 Git 集成，否则平台构建会覆盖 CI 上传的产物。
+
+函数跑在 Vercel Edge Runtime：没有 TCP socket，数据库必须填 Neon 连接串（走 HTTP），SMTP 直连发信不可用。代码体积按 Hobby 套餐 1 MiB（gzip）校验，构建阶段超限会直接失败。
+
+在 GitHub → Settings → Secrets and variables → Actions 里配置：
+
+| 名称 | 位置 | 作用 |
+|---|---|---|
+| `VERCEL_TOKEN` | Secret（必填） | Vercel Access Token，在 vercel.com/account/tokens 创建；不填则跳过 Vercel 部署 |
+| `VERCEL_PROJECT_ID` | Secret 或 Variable | 项目 ID，推荐填；不填则按 `VERCEL_PROJECT_NAME` 查找 |
+| `VERCEL_PROJECT_NAME` | Variable | 项目名，默认 `cloudreve-worker` |
+| `VERCEL_TEAM_ID` | Secret 或 Variable | 团队/scope ID，个人账号留空 |
+| `VERCEL_DATABASE_URL` | Secret（必填） | Vercel 专用的独立 Neon 库；**不与 Cloudflare / EdgeOne 共用库** |
+| `VERCEL_DATABASE_URL_2` … `_5` | Secret | 可选备库，语义同主库 |
+| `VERCEL_JWT_SECRET` | Secret | JWT 密钥；不填则 Vercel 平台原有变量生效 |
+| `VERCEL_SITE_URL` | Variable | 站点公网地址；不填时跟随实际请求来源 |
+| `VERCEL_DB_FAILOVER` / `VERCEL_OPEN_VIP` | Variable / Secret | 故障切换与 VIP 开关，可选 |
+| `VERCEL_HEALTHCHECK_URL` | Secret 或 Variable | 部署后的只读探测地址；不填则跳过探测并告警 |
+| `VERCEL_HEALTHCHECK_HEADERS` | Secret 或 Variable | 可选额外请求头（JSON 对象或每行 `Name: value`），自适应降级 |
+| `VERCEL_SKIP_ENV_SYNC` | Variable | 设为 `1` 时不同步业务变量，全部以 Vercel 控制台为准 |
+
+同步规则：只有 GitHub 侧填了值的 `VERCEL_*` 业务变量才会写入 Vercel 项目的 production 环境变量，映射为 `DATABASE_URL`、`JWT_SECRET`、`SITE_URL` 等标准名称；没填的键不动平台已有配置。因此也可以只在 Vercel 控制台配业务变量、GitHub 只放 `VERCEL_TOKEN` 与项目定位信息。探测失败时自动 `vercel rollback` 到上一个就绪的生产部署；无上一版本时会报错并写入失败摘要。
+
+## 12. Windows 桌面客户端
 
 官方客户端走的是 Windows Cloud Files API，不是 WebDAV。
 
@@ -381,11 +406,11 @@ EdgeOne 项目必须是「直接上传」类型。绑着 Git 集成的项目，p
 - 打开同步根报**「云操作不成功」**：服务端文件响应缺 `path` 字段导致目录枚举失败（已修）。
 - 添加时报 **Failed to start drive**：这是 Windows 本地的问题，跟服务端没关系。先在客户端里把已有网盘移除，删掉或换一个空目录，重启客户端再添加。
 
-## 12. 更新
+## 13. 更新
 
 Workers Builds 会在仓库有新提交时自动重新部署。你是 fork 的话，在 GitHub 上 Sync fork，或者到 Cloudflare 手动 Retry deployment。
 
-## 13. 边缘版的功能边界
+## 14. 边缘版的功能边界
 
 这些不是配置问题，是平台限制或还没做。列出来免得当成故障排查。
 
@@ -412,7 +437,7 @@ Workers Builds 会在仓库有新提交时自动重新部署。你是 fork 的�
 
 从节点协议：无状态上传（prepare / complete / failed / create）与 `GET slave/credential/:id`（OneDrive access token，**只发本节点名下的策略**）已实现。文件读写走 `nodeRelay` + `nodeRpc` 的自建 JSON 协议，不是上游 gob 编码的 `initSlaveFileRouter`，两边不能混用。
 
-## 14. 排错
+## 15. 排错
 
 | 现象 | 怎么回事 |
 |---|---|

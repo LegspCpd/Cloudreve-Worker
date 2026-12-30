@@ -30,8 +30,8 @@ export const LIMITS = {
   scanBytes: 2 * 1024 * 1024,
 };
 
-const BINARY_RE = /\.(?:png|jpe?g|gif|webp|ico|woff2?|ttf|otf|eot|zip|gz|tar|pdf|mp4|webm|wasm|bin)$/i;
-const FORBIDDEN_RE =
+export const BINARY_RE = /\.(?:png|jpe?g|gif|webp|ico|woff2?|ttf|otf|eot|zip|gz|tar|pdf|mp4|webm|wasm|bin)$/i;
+export const FORBIDDEN_RE =
   /(?:^|\/)(?:\.env(?:\.[^/]*)?|\.dev\.vars(?:\.[^/]*)?|\.git(?:\/|$)|\.npmrc|id_rsa|id_ed25519|[^/]+\.(?:pem|key|p12|pfx))$/i;
 const DYNAMIC_PATHS = [/^manifest\.json$/, /^api\//, /^f\//, /^s\//, /^d\//, /^dav(?:\/|$)/];
 

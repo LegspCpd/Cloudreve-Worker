@@ -350,6 +350,31 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+      # Vercel uses the Build Output API v3 prebuilt directory assembled from
+      # the same frontend bundle and api/vercel.ts. Verify it with the same
+      # strictness as EdgeOne (config routes, bundle syntax/gzip budget,
+      # asset refs, secret scan, SHA-256 manifest) before upload.
+      - name: Build Vercel output directory
+        run: node scripts/build-vercel.mjs
+
+      - name: Verify Vercel artifact and write checksum manifest
+        run: node scripts/verify-vercel.mjs --manifest vercel-publish.sha256
+
+      - name: Upload Vercel deploy artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: vercel-publish
+          path: vercel-publish/
+          retention-days: 7
+
+      - name: Upload Vercel checksum manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: vercel-publish-manifest
+          path: vercel-publish.sha256
+          retention-days: 7
+          if-no-files-found: error
+
   # ---------------------------------------------------------------------------
   # 4. Deploy: Cloudflare
   # ---------------------------------------------------------------------------
@@ -669,6 +694,91 @@ jobs:
         run: node scripts/deploy-edgeone.mjs
 
   # ---------------------------------------------------------------------------
+  # 5b. Deploy: Vercel
+  #
+  # Same policy as Cloudflare and EdgeOne: gated on Checks, verify the
+  # downloaded prebuilt artifact against its SHA-256 manifest, deploy with a
+  # pinned CLI, probe the live site with adaptive headers and roll back to the
+  # previous production deployment when the probe fails. Credentials are
+  # scoped to the deploy step only. See DEPLOY.md for the required secrets.
+  # ---------------------------------------------------------------------------
+  deploy-vercel:
+    name: Deploy to Vercel
+    runs-on: ubuntu-latest
+    needs: [artifact, build, checks-gate]
+    timeout-minutes: 25
+    if: >-
+      always() &&
+      (github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) &&
+      needs.artifact.result == 'success' &&
+      needs.build.result == 'success' &&
+      needs.checks-gate.result == 'success'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.artifact.outputs.sha }}
+          persist-credentials: false
+
+      - name: Check deploy credentials
+        id: creds
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          if [ -n "$VERCEL_TOKEN" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::VERCEL_TOKEN not configured - skipping deploy; production stays on the previous deployment"
+            {
+              echo '## Vercel not deployed'
+              echo ''
+              echo 'No credentials. This run only validated the build; the live Vercel project was NOT updated.'
+              echo 'Set VERCEL_TOKEN and the project/business variables listed in DEPLOY.md.'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Download build artifact
+        if: steps.creds.outputs.ok == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: vercel-publish
+          path: vercel-publish
+
+      - name: Download checksum manifest
+        if: steps.creds.outputs.ok == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: vercel-publish-manifest
+          path: .
+
+      - name: Verify downloaded artifact
+        id: verify-artifact
+        if: steps.creds.outputs.ok == 'true'
+        run: node scripts/verify-vercel.mjs --dir vercel-publish --verify-manifest vercel-publish.sha256
+
+      - name: Deploy (prebuilt, env sync, health check, rollback)
+        if: steps.creds.outputs.ok == 'true' && steps.verify-artifact.outcome == 'success'
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID || vars.VERCEL_PROJECT_ID }}
+          VERCEL_PROJECT_NAME: ${{ vars.VERCEL_PROJECT_NAME }}
+          VERCEL_TEAM_ID: ${{ secrets.VERCEL_TEAM_ID || vars.VERCEL_TEAM_ID }}
+          VERCEL_SKIP_ENV_SYNC: ${{ vars.VERCEL_SKIP_ENV_SYNC }}
+          VERCEL_HEALTHCHECK_URL: ${{ secrets.VERCEL_HEALTHCHECK_URL || vars.VERCEL_HEALTHCHECK_URL }}
+          VERCEL_HEALTHCHECK_HEADERS: ${{ secrets.VERCEL_HEALTHCHECK_HEADERS || vars.VERCEL_HEALTHCHECK_HEADERS }}
+          VERCEL_DATABASE_URL: ${{ secrets.VERCEL_DATABASE_URL }}
+          VERCEL_DATABASE_URL_2: ${{ secrets.VERCEL_DATABASE_URL_2 }}
+          VERCEL_DATABASE_URL_3: ${{ secrets.VERCEL_DATABASE_URL_3 }}
+          VERCEL_DATABASE_URL_4: ${{ secrets.VERCEL_DATABASE_URL_4 }}
+          VERCEL_DATABASE_URL_5: ${{ secrets.VERCEL_DATABASE_URL_5 }}
+          VERCEL_DB_FAILOVER: ${{ vars.VERCEL_DB_FAILOVER }}
+          VERCEL_JWT_SECRET: ${{ secrets.VERCEL_JWT_SECRET }}
+          VERCEL_SITE_URL: ${{ vars.VERCEL_SITE_URL }}
+          VERCEL_OPEN_VIP: ${{ secrets.VERCEL_OPEN_VIP || vars.VERCEL_OPEN_VIP }}
+        run: node scripts/deploy-vercel.mjs
+
+  # ---------------------------------------------------------------------------
   # 6. Aftermath (main push / dispatch only)
   #
   # Durable failure record: when any build/deploy job fails on main, open one
@@ -678,7 +788,7 @@ jobs:
   # ---------------------------------------------------------------------------
   aftermath:
     name: Build aftermath
-    needs: [checks-gate, frontend, artifact, artifact-pr, build, deploy-cloudflare, deploy-edgeone]
+    needs: [checks-gate, frontend, artifact, artifact-pr, build, deploy-cloudflare, deploy-edgeone, deploy-vercel]
     if: always() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-latest
     timeout-minutes: 5

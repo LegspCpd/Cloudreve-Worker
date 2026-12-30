@@ -40,8 +40,13 @@ const BACKEND_PREFIXES = ['/api/', '/dav', '/s/', '/f/', '/d/', '/manifest.json'
 const ASSET_PATTERN = /\.[a-zA-Z0-9]+$/;
 
 export async function onRequest(context: { request: Request; env?: unknown }) {
+  // Platform adapters (e.g. Vercel Edge) may inject runtime overrides such as
+  // DB_PROVIDER=neon when TCP sockets are unavailable. EdgeOne passes nothing
+  // and keeps reading process.env as before.
+  const overrides = (context.env ?? {}) as Record<string, unknown>;
   const env = {
     ...(globalThis as { process?: { env?: Record<string, string> } }).process?.env,
+    ...overrides,
   } as unknown as Record<string, unknown>;
   void maybeRunCron(env);
 

@@ -233,9 +233,15 @@ jobs:
       - name: Pro feature parity
         run: npm run test:edge-pro
 
+      # Vercel platform adapter: entry reuse, Build Output API routes,
+      # verifier gates, pinned CLI deploy/rollback and CI wiring.
+      - name: Vercel platform adapter
+        run: node test/vercel-contract.mjs
+
       # Focused cases under test/ (not wired through package.json scripts):
       # payment ledger / state machine, policy settings, bottom-up deletion,
-      # AEAD, HTML cache contract, i18n patch contract, repo hygiene, upstream sync.
+      # AEAD, HTML cache contract, i18n patch contract, repo hygiene, upstream sync,
+      # Vercel adapter.
       - name: Focused cases (test/)
         run: |
           set -euo pipefail
