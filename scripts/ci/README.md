@@ -16,7 +16,10 @@ error messages must stay English.
 | `../build-edgeone.mjs`, `../assemble-edgeone.mjs` | build/artifact jobs | function bundle build and self-contained `edgeone-publish/` assembly |
 | `build-aftermath.mjs` | `ci.yml` job `aftermath` | opens/updates one deduplicated `ci-failure` issue on main failures, attaches the failure digest and closes it after recovery |
 | `failure-digest.mjs` | `build-aftermath.mjs`, `checks-report.mjs` | pure helpers that strip log timestamps, extract the error lines a failed step printed and render a "Why it failed" markdown section |
-| `checks-report.mjs` | `ci.yml` job `checks-gate` | on a failed Checks run, downloads the failed job logs and prints the failed jobs, failed steps and error lines before the gate exits |
+| `checks-report.mjs` | `await-checks.mjs` (`--report`) | on a failed Checks run, downloads the failed job logs and prints the failed jobs, failed steps and error lines before the gate exits |
+| `await-checks.mjs` | `ci.yml` job `checks-gate`, `simulate.yml` job `gate` | polls the Checks workflow for the triggering commit, aggregates ALL runs for that SHA (fail-closed on any completed non-success, timeout or config error; `--soft` reports `ready=no` instead), unit-tested decision function |
+| `test-groups.mjs` | `run-test-group.mjs`, contract tests | single source of truth for the 4-way test matrix: explicit domain suites plus every remaining test file placed by stable hash |
+| `run-test-group.mjs` | `checks.yml` job `tests` (matrix `core` / `security` / `storage` / `contracts`) | runs one group sequentially in child processes (failure does not stop the group; output tail printed and exit 1) |
 | `../test/build-pipeline-contract.mjs` | `checks.yml` job `tests` | contract tests for workflow gates, credential scoping, rollback paths, artifact verifier and health probe |
 
 ## Code scanning matrix
@@ -49,7 +52,7 @@ All scanners upload SARIF to GitHub Code Scanning with distinct categories.
 | `lib/diff-context.mjs` | — | compact PR-only review context: changed lines (`+`/`-` + hunk headers), budgeted to keep token spend proportional to the diff |
 | `../test/ai-compat-contract.mjs` | `checks.yml` job `tests` | contract tests for self-hosted endpoints, error sanitising and model discovery |
 | `../test/pr-diff-context.mjs` | `checks.yml` job `tests` | contract tests for diff-only scope and token budget |
-| `../test/workflow-audit.mjs` | `checks.yml` job `tests` (via `for f in test/*.mjs`) | contract tests for the automatic workflow review (escalation patterns caught, clean edits pass) |
+| `../test/workflow-audit.mjs` | `checks.yml` job `tests` (via the CI test matrix) | contract tests for the automatic workflow review (escalation patterns caught, clean edits pass) |
 
 The PR guard is two-step because GitHub blocks `pull_request_target` on public
 repos by default since 2026-12-02 (startup_failure with zero jobs, and no REST
@@ -104,6 +107,7 @@ input. It reports defects only, as advisory `warn` rows.
 
 ```bash
 npm run check:repo                      # structure self-check, a few seconds
+node scripts/ci/run-test-group.mjs contracts   # one CI test group locally (core|security|storage|contracts)
 node scripts/ci/pr-guard.mjs --dry      # needs GITHUB_EVENT_PATH pointing at a PR event JSON
 node scripts/ci/issue-verify.mjs --dry  # needs GITHUB_EVENT_PATH with an `issues` event
 ```

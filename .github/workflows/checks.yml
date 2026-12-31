@@ -86,11 +86,26 @@ jobs:
   # -------------------------------------------------------------------------
   # Offline tests (push / pull_request / dispatch)
   # -------------------------------------------------------------------------
+  # -------------------------------------------------------------------------
+  # Offline tests (push / pull_request / dispatch)
+  #
+  # Run as a 4-way matrix through one entry (scripts/ci/run-test-group.mjs ->
+  # scripts/ci/test-groups.mjs). The group definitions are the single source
+  # of truth: domain suites are mapped explicitly, and every remaining
+  # test/*.mjs / scripts/test-*.mjs file is placed by a stable hash, so a new
+  # test can never silently drop out of CI. Splitting the old single job also
+  # removes the duplicate work it ran (security compound + individual repeats,
+  # test:multidb, explicit contract files already covered by the loop).
+  # -------------------------------------------------------------------------
   tests:
-    name: Unit & contract tests
+    name: Unit & contract tests (${{ matrix.group }})
     if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [core, security, storage, contracts]
     # Native PostgreSQL 17 for the integration suites gated by INCLUDE_PG.
     # The image is pinned by digest, not only by tag, so the tag cannot be
     # moved under us and unpinned-image audit findings stay out of the SARIF.
@@ -133,10 +148,13 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # The preflight gates only run once, on the core leg.
       - name: Typecheck
+        if: matrix.group == 'core'
         run: npm run typecheck
 
       - name: Migration files / registry / bootstrap marker
+        if: matrix.group == 'core'
         # Baseline: PR compares against base branch, push against HEAD~1.
         # Editing a migration without bumping the marker turns this red —
         # the script matches SQLSTATE and content hashes, no text guessing.
@@ -153,6 +171,7 @@ jobs:
       # Do NOT write `vars.KV_COUNT || '1'` — without configured Variables that
       # would force '1' and override a committed KV_COUNT file.
       - name: KV binding assembly (validate KV_COUNT limit)
+        if: matrix.group == 'core'
         run: npm run kv:setup
         env:
           KV_COUNT: ${{ vars.KV_COUNT }}
@@ -160,147 +179,13 @@ jobs:
       # Dry run: validates that the cache inventory parses and role mapping
       # has not drifted. Deletes nothing (--dry), needs no Cloudflare creds.
       - name: KV purge script dry run
+        if: matrix.group == 'core'
         run: npm run kv:purge:dry
 
-      # Multi-KV role routing, primary/backup failover decisions, user/group
-      # caches (including "every write auto-invalidates" — a miss means changes
-      # silently do not apply, bans included), and cache purge (must never
-      # touch the bootstrap flag).
-      - name: Multi-KV / failover / user cache / cache purge
-        run: |
-          npm run test:kv-router
-          npm run test:db-failover
-          npm run test:user-cache
-          npm run test:cache-purge
-
-      # SQL adapter layer (postgres.js): placeholder generation, lazy queries,
-      # transaction ordering / rollback. neon 1.x only allows template-function
-      # calls as tagged templates; the second test guards that compat shim.
-      - name: SQL driver adapters
-        run: |
-          npm run test:sql-adapter
-          npm run test:neon-adapter
-
-      # Recursive path SQL: a missing path must not return a parent dir
-      # (security property). PGlite (WASM Postgres) runs real migrations.
-      - name: SQL semantics (PGlite)
-        run: |
-          npm run test:sql-recursive
-          npm run test:sql-semantics
-
-      # File encryption primitives (CTR + chunked AEAD): frontend block-aligned
-      # slices == single stream, arbitrary chunk boundaries, Range frames.
-      # OIDC JWKS verification runs a real locally-generated RSA JWT.
-      - name: Crypto / OIDC verification
-        run: |
-          npm run test:enc
-          npm run test:oidc-verify
-
-      # Daily snapshots: no runs outside the window / no duplicates per day /
-      # missing tables do not abort.
-      - name: Backup behavior
-        run: npm run test:backup
-
-      # SSRF interception, rate-limit bucketing & fail-closed, DAV passwords,
-      # SSE, share OG, account epoch, security baseline parity, cache fence,
-      # advanced search.
-      - name: Security contracts
-        run: |
-          npm run test:security
-          npm run test:auth-epoch
-          npm run test:security-parity
-          npm run test:cache-fence
-          npm run test:advanced-search
-
-      # Content-Disposition, storage driver capability matrix, desktop client
-      # ListResponse contract, video cover script.
-      - name: File / storage / desktop contracts
-        run: |
-          npm run test:lib
-          npm run test:storage-matrix
-          npm run test:file-contract
-          npm run test:video-cover
-
-      - name: WebDAV
-        run: |
-          npm run test:dav-protocol
-          npm run test:dav-locks
-
-      - name: Slave nodes
-        run: npm run test:node
-
-      # L1/KV/DB caches and invalidation on writes, policy cache, OneDrive
-      # token rotation single-flight, load-balance virtual policies, domain
-      # shard resolution, archive WAL. The last one verifies DB triggers
-      # against the native PostgreSQL service.
-      - name: Caches / storage policies / domain shards
-        run: |
-          npm run test:edge-cache
-          npm run test:policy-cache
-          npm run test:onedrive-cache
-          npm run test:load-balance
-          npm run test:domain-shards
-          npm run test:archive-wal
-          npm run test:archive-write-once
-
-      # Archives, media metadata, compressed archives, site icons & injected
-      # scripts, upstream parity.
-      - name: Archives / media / misc
-        run: |
-          npm run test:archive
-          npm run test:media
-          npm run test:flac
-          npm run test:xz
-          npm run test:bz2
-          npm run test:7z
-          npm run test:site-icons
-          npm run test:site-script
-          npm run test:upstream-parity
-
-      # Pro feature parity: share whitelist, OAuth state signing, WOPI filenames.
-      - name: Pro feature parity
-        run: npm run test:edge-pro
-
-      # Vercel platform adapter + Resend transport: entry reuse, Build Output
-      # API routes, verifier gates, pinned CLI deploy/rollback, CI wiring,
-      # and HTTPS mail delivery.
-      - name: Vercel / Resend adapters
-        run: |
-          node test/vercel-contract.mjs
-          node test/vercel-runtime-cache-contract.mjs
-          node test/resend-contract.mjs
-
-      # Focused cases under test/ (not wired through package.json scripts):
-      # payment ledger / state machine, policy settings, bottom-up deletion,
-      # AEAD, HTML cache contract, i18n patch contract, repo hygiene, upstream sync,
-      # Vercel adapter. The job-level INCLUDE_PG/REQUIRE_PG pair also runs each
-      # file's native PostgreSQL section against the service above.
-      - name: Focused cases (test/)
-        run: |
-          set -euo pipefail
-          for f in test/*.mjs; do
-            echo "▶ $f"
-            node "$f"
-          done
-
-      # --- scripts/*.mjs suites -------------------------------------------
-      # `for f in test/*.mjs` above only reaches files under test/. These
-      # `test:*` scripts point at scripts/*.mjs and would otherwise never run
-      # in CI at all — they existed in package.json but nothing invoked them.
-      # Keep this list in sync when adding a scripts/-based suite.
-      - name: Script suites (scripts/)
-        run: |
-          set -euo pipefail
-          npm run test:migrations
-          npm run test:node-tasks
-          npm run test:node-pool
-          npm run test:share-og
-          npm run test:dav
-          npm run test:dav-password
-          npm run test:ssrf
-          npm run test:rate-limit
-          npm run test:sse
-          npm run test:multidb
+      # Group membership lives in scripts/ci/test-groups.mjs. Suites run one
+      # child process at a time; failures print their output tail.
+      - name: Run test group (${{ matrix.group }})
+        run: node scripts/ci/run-test-group.mjs ${{ matrix.group }}
 
   # -------------------------------------------------------------------------
   # Repo structure (push / pull_request / dispatch)

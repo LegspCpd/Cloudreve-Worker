@@ -301,7 +301,11 @@ for (let i = 0; i < 5; i += 1) {
     for (const m of cmd.matchAll(/npm run ([\w:-]+)/g)) calledScripts.add(m[1]);
   }
 }
-const testLoop = /for\s+\w+\s+in\s+test\/\*\.mjs/.test(wfBlob);
+// The matrix runner (scripts/ci/run-test-group.mjs -> test-groups.mjs) runs
+// every test file: explicit domain suites plus every remaining test/*.mjs and
+// scripts/test-*.mjs auto-placed by hash. Treat it like the directory loop.
+const groupRunner = /scripts\/ci\/run-test-group\.mjs/.test(wfBlob);
+const testLoop = groupRunner || /for\s+\w+\s+in\s+test\/\*\.mjs/.test(wfBlob);
 
 const neverRun = Object.entries(scripts)
   .filter(([name]) => /^test:/.test(name))
@@ -311,7 +315,9 @@ const neverRun = Object.entries(scripts)
     if (!file) return true;
     if (reachedFiles.has(file)) return false;
     // `test/*.mjs` covers everything under test/ regardless of file name.
-    return !(testLoop && file.startsWith('test/'));
+    if (testLoop && file.startsWith('test/')) return false;
+    // The group runner covers every scripts/test-*.mjs file automatically.
+    return !(groupRunner && /^scripts\/test-.+\.mjs$/.test(file));
   })
   .map(([name]) => name);
 if (neverRun.length) {

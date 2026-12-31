@@ -2,11 +2,12 @@
 // Guards against a scanner being silently dropped, SARIF categories colliding,
 // or a new test file being added under test/ without running in CI.
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { STRICT_RULES } from '../scripts/ci/lib/secret-rules.mjs';
 import { LINE_RULES } from '../scripts/ci/static-audit.mjs';
+import { computeGroups, GROUP_NAMES } from '../scripts/ci/test-groups.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const checks = readFileSync(path.join(ROOT, '.github/workflows/checks.yml'), 'utf8').replaceAll('\r\n', '\n');
@@ -149,18 +150,32 @@ check('full dependency audit reports severity counts to the step summary', () =>
   assert.ok(checks.includes('$GITHUB_STEP_SUMMARY'));
 });
 
-check('every test file is executed by CI', () => {
-  assert.ok(checks.includes('for f in test/*.mjs; do'));
-  assert.ok(checks.includes('- name: Script suites'));
-  const focused = readdirSync(path.join(ROOT, 'test')).filter((f) => f.endsWith('.mjs'));
-  const scripts = readdirSync(path.join(ROOT, 'scripts')).filter((f) => /^test-.+\.mjs$/.test(f));
-  assert.ok(focused.length + scripts.length >= 149, `expected >=149 test files, got ${focused.length + scripts.length}`);
+check('every test file is executed by CI through the group matrix', () => {
+  assert.match(checks, /node scripts\/ci\/run-test-group\.mjs \$\{\{ matrix\.group \}\}/);
+  assert.match(checks, /group: \[core, security, storage, contracts\]/);
+  assert.match(checks, /if: matrix\.group == 'core'/);
+  const { groups, files } = computeGroups(ROOT);
+  const scheduled = GROUP_NAMES.flatMap((g) => groups[g]);
+  assert.equal(new Set(scheduled).size, scheduled.length, 'a test file is scheduled in more than one group');
+  const missing = files.filter((f) => !scheduled.includes(f));
+  assert.deepEqual(missing, [], `test files not scheduled in CI: ${missing.join(', ')}`);
+  assert.ok(files.length >= 149, `expected >=149 test files, got ${files.length}`);
+  for (const g of GROUP_NAMES) {
+    assert.ok(groups[g].length > 0, `group ${g} is empty`);
+  }
 });
 
-check('script suites are still wired explicitly', () => {
-  const block = checks.slice(checks.indexOf('- name: Script suites'), checks.indexOf('\n  # ---', checks.indexOf('- name: Script suites')));
-  for (const s of ['test:migrations', 'test:node-tasks', 'test:node-pool', 'test:share-og', 'test:dav', 'test:ssrf', 'test:rate-limit', 'test:sse']) {
-    assert.ok(block.includes(`npm run ${s}`), `missing npm run ${s}`);
+check('domain suites stay assigned to their groups', () => {
+  const { groups } = computeGroups(ROOT);
+  const has = (group, file) => groups[group].includes(file);
+  for (const file of ['scripts/test-kv-router.mjs', 'scripts/test-sql-adapter.mjs', 'scripts/test-auth-epoch.mjs', 'scripts/test-backup.mjs']) {
+    assert.ok(has('core', file), `${file} should stay in core`);
+  }
+  for (const file of ['scripts/test-ssrf.mjs', 'scripts/test-rate-limit.mjs', 'scripts/test-dav-protocol.mjs', 'scripts/test-dav-locks.mjs', 'scripts/test-share-og.mjs']) {
+    assert.ok(has('security', file), `${file} should stay in security`);
+  }
+  for (const file of ['scripts/test-storage-matrix.mjs', 'scripts/test-file-contract.mjs', 'scripts/test-archive.mjs', 'scripts/test-media.mjs']) {
+    assert.ok(has('storage', file), `${file} should stay in storage`);
   }
 });
 
