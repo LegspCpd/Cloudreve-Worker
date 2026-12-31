@@ -18,7 +18,7 @@ import { AppContext } from './context';
 import { logAudit } from './audit';
 import { FileSystemService, type DirectLinkInfo } from './fs';
 import { FileSystemType, URI } from './uri';
-import { type EncryptMetadata, type EntityRow, type FileRow } from '../db/types';
+import { type EncryptMetadata, type EntityRow, type FileRow, type StoragePolicyRow } from '../db/types';
 import { parseSettingBool } from '../lib/settingValues';
 import { FileType } from '../lib/boolset';
 import {
@@ -470,6 +470,22 @@ export class DownloadService {
   }
 
   /**
+   * 40044：账本（DB）里有这行实体，但存储后端里对应对象不在（存储层 404）。
+   * 正常上传收尾会先 HEAD 校验对象存在再提交实体（见 upload.ts finishUpload），
+   * 所以「有行没对象」基本都是**事后**丢的：bucket 里被手动/生命周期删除、
+   * 存储策略的 bucket/server 配置改过（旧对象在旧桶里）、或对象被别的工具清掉。
+   * 把定位三要素（实体 id / 策略 / 对象键）带进错误，拿到这条就能直接去桶里核对。
+   */
+  private objectMissingError(entity: EntityRow, policy: StoragePolicyRow | null): AppError {
+    const detail = [
+      `entity=${entity.id}`,
+      `policy=${policy ? `${policy.name}#${policy.id}` : String(entity.storage_policy_entities)}`,
+      `key=${entity.source}`,
+    ].join(', ');
+    return new AppError(CodeFileNotFound, `Object not found in storage backend (${detail})`);
+  }
+
+  /**
    * 代理下载：把实体内容以流的形式返回。
    * 支持 Range 透传，便于视频拖动与断点续传。
    *
@@ -515,7 +531,7 @@ export class DownloadService {
     // 不必把对象拉回来解密。
     if (head) {
       const meta = await driver.meta(entity.source);
-      if (!meta) throw new AppError(CodeFileNotFound, 'Object not found in storage backend');
+      if (!meta) throw this.objectMissingError(entity, policy);
       // 空 body：调用方（serveContent）遇到 HEAD 本来就不回响应体。
       return { body: new Response(null).body as ReadableStream, size: meta.size };
     }
@@ -563,7 +579,7 @@ export class DownloadService {
 
       if (!range) {
         const content = await driver.get(entity.source, null);
-        if (!content) throw new AppError(CodeFileNotFound, 'Object not found in storage backend');
+        if (!content) throw this.objectMissingError(entity, policy);
         if (!content.body) return content;
         return {
           ...content,
@@ -583,7 +599,7 @@ export class DownloadService {
         // 只有「语法对但范围不可满足」才是 416。
         if (rangeIsUnsupported(range)) {
           const content = await driver.get(entity.source, null);
-          if (!content) throw new AppError(CodeFileNotFound, 'Object not found in storage backend');
+          if (!content) throw this.objectMissingError(entity, policy);
           if (!content.body) return content;
           return {
             ...content,
@@ -645,7 +661,7 @@ export class DownloadService {
     }
 
     const content = await driver.get(entity.source, range ?? null);
-    if (!content) throw new AppError(CodeFileNotFound, 'Object not found in storage backend');
+    if (!content) throw this.objectMissingError(entity, policy);
     void name;
 
     // 回源成功且是完整 200 内容 → 后台写入边缘缓存（tee 出一路流，不影响本次响应）
