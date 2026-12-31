@@ -810,6 +810,12 @@ jobs:
       (needs.deploy-cloudflare.result == 'success' || needs.deploy-cloudflare.result == 'skipped') &&
       (needs.deploy-edgeone.result == 'success' || needs.deploy-edgeone.result == 'skipped') &&
       (needs.deploy-vercel.result == 'success' || needs.deploy-vercel.result == 'skipped')
+    # The called workflow's jobs declare actions: read (Checks polling, artifact
+    # download); GitHub validates the callee grants against the caller at run
+    # creation, so the calling job must grant exactly these.
+    permissions:
+      actions: read
+      contents: read
     uses: ./.github/workflows/simulate.yml
 
   # ---------------------------------------------------------------------------
