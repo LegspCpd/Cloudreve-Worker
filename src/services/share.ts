@@ -517,17 +517,27 @@ export class ShareService {
 
     // 列表原本是逐行查：文件、属主、属主组各一次，再加上 buildShareResponse
     // 里重复查的属主 —— 20 条分享就是 60+ 次跨区往返（边缘在港、库在新加坡）。
-    // 改成三条批量查询（文件 / 属主 / 组），并发发出，总往返次数与页大小无关。
+    // 改成批量查询（文件 / 属主 / 组 / 回收站显示名的 metadata），并发发出，
+    // 总往返次数与页大小无关。
     const fileIds = [
       ...new Set(shares.map((s) => s.file_shares).filter((v): v is number => v !== null)),
     ];
     const ownerIds = [
       ...new Set(shares.map((s) => s.user_shares).filter((v): v is number => v !== null)),
     ];
-    const [fileMap, ownerMap] = await Promise.all([
+    const [fileMap, ownerMap, metaRows] = await Promise.all([
       this.ctx.files.byIds(fileIds),
       this.ctx.users.byIds(ownerIds),
+      // 回收站文件的显示名存在 sys:restore_uri 元数据里；一次性批量取回，
+      // 原来在循环里逐条 listByFile（每条回收站分享一次往返）。
+      this.ctx.metadata.listByFiles(fileIds, true).catch(() => []),
     ]);
+    const restoreNames = new Map<number, string>();
+    for (const m of metaRows) {
+      if (m.name !== MetadataRestoreUri) continue;
+      const uri = URI.tryParse(m.value);
+      if (uri?.name) restoreNames.set(m.file_id, uri.name);
+    }
     const groupIds = [
       ...new Set(
         [...ownerMap.values()].map((u) => u.group_users).filter((v): v is number => v != null),
@@ -541,7 +551,7 @@ export class ShareService {
       if (!file) continue;
 
       // 原版在列表里对回收站中的文件回落到 metadata 里的原始名字
-      const shareName = await this.shareDisplayName(file);
+      const shareName = restoreNames.get(file.id) ?? file.name;
       const owner = share.user_shares ? (ownerMap.get(share.user_shares) ?? null) : null;
       const ownerGroup = owner ? (groupMap.get(owner.group_users) ?? null) : null;
       const invalid = this.isShareInvalidListed(share, file, owner, ownerGroup);
@@ -568,20 +578,6 @@ export class ShareService {
       shares: out,
       pagination: { page: params.page, page_size: params.pageSize, total_items: total },
     };
-  }
-
-  /**
-   * 列表里的显示名：回收站中的文件 `files.name` 已被改成随机串，
-   * 真实名字在 `sys:restore_uri` 元数据里（原版 `File.DisplayName()`）。
-   */
-  private async shareDisplayName(file: FileRow): Promise<string> {
-    if (file.file_children !== null) return file.name;
-    const rows = await this.ctx.metadata.listByFile(file.id, true);
-    const restore = rows.find((m) => m.name === MetadataRestoreUri);
-    if (!restore) return file.name;
-    const uri = URI.tryParse(restore.value);
-    if (!uri) return file.name;
-    return uri.name || file.name;
   }
 
   /**

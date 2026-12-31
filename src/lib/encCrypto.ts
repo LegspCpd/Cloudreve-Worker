@@ -298,6 +298,60 @@ export async function decryptFull(
   return new Uint8Array(plain);
 }
 
+/**
+ * 流式截取：丢弃前 `skip` 字节，最多透传 `take` 字节后 cancel 上游。
+ *
+ * CTR Range 下载用它替代「arrayBuffer 整段进内存」—— 尊重 Range 的驱动
+ * skip=0、take=目标长度；忽略 Range 回整个对象的驱动 skip=密文前导、
+ * take=目标长度。输出长度恒等于 take，上游多余的字节在 take 满后取消，
+ * 不会把 4GB 对象读进 128MB 的 isolate。
+ */
+export function sliceCipherStream(
+  body: ReadableStream<Uint8Array>,
+  skip: number,
+  take: number,
+): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  let toSkip = Math.max(0, skip);
+  let toTake = Math.max(0, take);
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (toTake <= 0) {
+        controller.close();
+        await reader.cancel().catch(() => undefined);
+        return;
+      }
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) {
+          controller.close();
+          return;
+        }
+        const src = value instanceof Uint8Array ? value : new Uint8Array(value);
+        if (toSkip > 0) {
+          if (src.byteLength <= toSkip) {
+            toSkip -= src.byteLength;
+            continue;
+          }
+          const rest = src.subarray(toSkip);
+          toSkip = 0;
+          const out = rest.byteLength > toTake ? rest.subarray(0, toTake) : rest;
+          toTake -= out.byteLength;
+          controller.enqueue(out);
+          return;
+        }
+        const out = src.byteLength > toTake ? src.subarray(0, toTake) : src;
+        toTake -= out.byteLength;
+        controller.enqueue(out);
+        return;
+      }
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
+}
+
 // ---------------------------------------------------------------------------
 // 统一密钥解析（v1 CTR / v2 分块 AEAD）
 // ---------------------------------------------------------------------------

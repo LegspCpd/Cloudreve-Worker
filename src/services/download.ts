@@ -18,13 +18,14 @@ import { AppContext } from './context';
 import { logAudit } from './audit';
 import { FileSystemService, type DirectLinkInfo } from './fs';
 import { FileSystemType, URI } from './uri';
-import { type EncryptMetadata, type EntityRow, type FileRow, type StoragePolicyRow } from '../db/types';
+import { type EncryptMetadata, type EntityRow, type FileRow, type ShareRow, type StoragePolicyRow } from '../db/types';
 import { parseSettingBool } from '../lib/settingValues';
 import { FileType } from '../lib/boolset';
 import {
   decryptStream,
   importCtrKey,
   incrementCounter,
+  sliceCipherStream,
   deriveFileMasterKeys,
   resolveFileKey,
 } from '../lib/encCrypto';
@@ -271,10 +272,12 @@ export class DownloadService {
       for (const uri of uris) {
         // 分享「禁止下载」：真下载请求直接拒。预览（download 不为 true）仍放行，
         // 因为浏览器要先拿到数据才能显示 —— 见 ShareProps.disable_download 的说明。
+        // 同一次循环里下面还要查这条 share（限次预占），这里取过的行直接复用。
+        let shareRow: ShareRow | null = null;
         if (options.download === true && uri.fsType === FileSystemType.Share && uri.id) {
           const shareId = this.ctx.codec.decodeShareID(uri.id);
-          const share = shareId !== null ? await this.ctx.shares.byId(shareId) : null;
-          if (share?.props?.disable_download === true) {
+          shareRow = shareId !== null ? await this.ctx.shares.byId(shareId) : null;
+          if (shareRow?.props?.disable_download === true) {
             throw new AppError(CodeNoPermissionErr, 'Download is disabled for this share');
           }
         }
@@ -313,7 +316,7 @@ export class DownloadService {
           if (shareId !== null) {
             // 属主访问自己的分享不扣限次（S6；与密码/购买闸门对属主的豁免一致，
             // 预览也计入原来会把属主自己分享的 remain_downloads 耗光）。
-            const share = await this.ctx.shares.byId(shareId);
+            const share = shareRow ?? (await this.ctx.shares.byId(shareId));
             const isShareOwner = !!share && this.ctx.user?.id === share.user_shares;
             if (!isShareOwner && shouldCountShareDownload(shareId, String(entity.id))) {
               const reserved = await this.ctx.shares.reserveShareDownload(shareId);
@@ -638,22 +641,28 @@ export class DownloadService {
       }
       const { key, iv } = fileKey;
       const alignedStart = win.start - (win.start % 16);
+      // 覆盖窗口所需密文 = 从块边界到窗口终点；解密后先丢 win.start 落在
+      // 首块内的前导明文，再取 wanted 字节。旧实现是「整段解密再 slice」，
+      // 这两步截取在流式化时缺一不可（缺了就是长度对、字节错位）。
+      const cipherLen = win.end - alignedStart + 1;
+      const wanted = win.end - win.start + 1;
+      const skipPlain = win.start - alignedStart;
       const part = await driver.get(entity.source, `bytes=${alignedStart}-${win.end}`);
       if (!part?.body) throw new RangeNotSatisfiable(totalSize);
 
-      const cipher = new Uint8Array(await new Response(part.body).arrayBuffer());
-      // 少数驱动会忽略 Range 直接回整个对象：按绝对偏移自行截取。
-      const seg = part.contentRange ? cipher : cipher.slice(alignedStart, win.end + 1);
-      const counter = incrementCounter(iv, alignedStart / 16);
-      const plain = new Uint8Array(
-        await crypto.subtle.decrypt({ name: 'AES-CTR', counter, length: 128 }, key, seg),
+      // 流式解密：整段 arrayBuffer 会把「4GB 视频的 Range 拖动」变成 OOM
+      // （isolate 内存上限 128MB）。AES-CTR 是独立计数器流，从块边界起
+      // 逐块解密即可；预先把 counter 推进到 alignedStart/16。
+      const cipherBody = sliceCipherStream(
+        part.body as ReadableStream<Uint8Array>,
+        part.contentRange ? 0 : alignedStart,
+        cipherLen,
       );
-      const skip = win.start - alignedStart;
-      const wanted = win.end - win.start + 1;
-      const slice = plain.slice(skip, skip + wanted);
+      const plainStream = decryptStream(cipherBody, key, incrementCounter(iv, alignedStart / 16));
+      const body = sliceCipherStream(plainStream, skipPlain, wanted);
 
       return {
-        body: new Response(slice).body as ReadableStream<Uint8Array>,
+        body,
         size: totalSize,
         contentType: part.contentType,
         contentRange: `bytes ${win.start}-${win.end}/${totalSize}`,
@@ -983,28 +992,41 @@ export class DownloadService {
     const base = this.ctx.settings.siteUrl.replace(/\/+$/, '');
     const expiresAt = Math.floor(Date.now() / 1000) + 3600;
     const rows: string[] = [];
-    for (const child of listedFiles) {
-      const childPath = relPath ? `${relPath}/${child.name}` : child.name;
-      if (child.type === FileType.Folder) {
+      // 批量取实体：原来每个子文件一次 entities.byId 串行往返，1000 个文件
+      // 的目录就是 1000 次跨区查询，浏览页要等好几秒。
+      const entityIds = [
+        ...new Set(
+          listedFiles
+            .filter((c) => c.type !== FileType.Folder && c.primary_entity)
+            .map((c) => c.primary_entity!),
+        ),
+      ];
+      const entityMap = new Map<number, EntityRow>();
+      if (entityIds.length > 0) {
+        for (const e of await this.ctx.entities.byIds(entityIds)) entityMap.set(e.id, e);
+      }
+      for (const child of listedFiles) {
+        const childPath = relPath ? `${relPath}/${child.name}` : child.name;
+        if (child.type === FileType.Folder) {
+          rows.push(
+            `<li><a href="/f/${encodeURIComponent(linkHashId)}/${encodeURIComponent(child.name)}?p=${encodeURIComponent(childPath)}">${esc(child.name)}/</a></li>`,
+          );
+          continue;
+        }
+        if (!child.primary_entity) {
+          rows.push(`<li>${esc(child.name)}</li>`);
+          continue;
+        }
+        const entity = entityMap.get(child.primary_entity);
+        if (!entity) {
+          rows.push(`<li>${esc(child.name)}</li>`);
+          continue;
+        }
+        const proxy = await this.buildProxyUrl(entity.id, child.name, expiresAt, true, 0);
         rows.push(
-          `<li><a href="/f/${encodeURIComponent(linkHashId)}/${encodeURIComponent(child.name)}?p=${encodeURIComponent(childPath)}">${esc(child.name)}/</a></li>`,
+          `<li><a href="${esc(proxy.replace(base, ''))}">${esc(child.name)}</a> (${Number(child.size ?? 0)} bytes)</li>`,
         );
-        continue;
       }
-      if (!child.primary_entity) {
-        rows.push(`<li>${esc(child.name)}</li>`);
-        continue;
-      }
-      const entity = await this.ctx.entities.byId(child.primary_entity);
-      if (!entity) {
-        rows.push(`<li>${esc(child.name)}</li>`);
-        continue;
-      }
-      const proxy = await this.buildProxyUrl(entity.id, child.name, expiresAt, true, 0);
-      rows.push(
-        `<li><a href="${esc(proxy.replace(base, ''))}">${esc(child.name)}</a> (${Number(child.size ?? 0)} bytes)</li>`,
-      );
-    }
     const overflow = total > listedFiles.length
       ? `<li class="truncated">…… 仅显示前 ${listedFiles.length} / ${total} 项</li>`
       : '';
@@ -1063,7 +1085,9 @@ export class DownloadService {
     const driver = this.ctx.driverFor(policy);
     const caps = driver.capabilities();
 
-    if (method !== 'HEAD') await this.ctx.directLinks.incrementDownloads(id);
+    // 下载计数是统计性质：写失败不该把下载一起打断（与 info() 里
+    // incrementViews 的 waitUntil 容错同一取舍）。
+    if (method !== 'HEAD') await this.ctx.directLinks.incrementDownloads(id).catch(() => undefined);
 
     if (!entity.enc_meta && !caps.proxyRequired) {
       return driver.source(entity.source, {
