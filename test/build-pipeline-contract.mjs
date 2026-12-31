@@ -3,7 +3,7 @@
 // plus the pure helpers of the artifact verifier and health probe.
 // No network and no actual deployment: static text + temp-dir unit checks.
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -449,6 +449,34 @@ await check('B13 tests job runs native PostgreSQL 17 for the INCLUDE_PG suites',
   assert.match(tests, /^      REQUIRE_PG:\s*'1'\s*$/m);
   assert.match(tests, /^      PGPORT:\s*'5432'\s*$/m);
   assert.match(tests, /^      PGPASSWORD:\s*\S+\s*$/m);
+});
+
+await check('B14 workflow files keep a top-level name and never declare reserved GITHUB_* secrets', () => {
+  // A file GitHub cannot validate silently shows its path as the workflow name
+  // in the run list instead of the real name. Two known triggers:
+  //   - the top-level `name:` line disappearing;
+  //   - declaring a workflow_call/job secret parameter starting with GITHUB_
+  //     (reserved prefix, rejected at schema validation).
+  const expected = {
+    'ci.yml': 'Build & Deploy',
+    'checks.yml': 'Checks',
+    'simulate.yml': 'Runtime Simulation',
+    'build-frontend.yml': 'Build Frontend',
+    'pr-guard-report.yml': 'PR Guard Report',
+    'avatar-recovery.yml': 'Avatar recovery diagnostic',
+  };
+  const wfDir = path.join(ROOT, '.github', 'workflows');
+  for (const file of readdirSync(wfDir).filter((f) => f.endsWith('.yml'))) {
+    const text = readFileSync(path.join(wfDir, file), 'utf8');
+    const name = /^name:\s*(.+?)\s*$/m.exec(text)?.[1] ?? '';
+    assert.ok(name.length > 0, `${file}: top-level name: is missing (GitHub would show the file path)`);
+    assert.ok(!/\.ya?ml$/i.test(name), `${file}: workflow name must not be a file path`);
+    if (expected[file]) assert.equal(name, expected[file], `${file}: workflow name changed`);
+    assert.ok(
+      !/^\s{4,}GITHUB_[A-Za-z0-9_]*:\s*$/m.test(text),
+      `${file}: declared a GITHUB_* secret parameter - reserved prefix, schema-invalid`,
+    );
+  }
 });
 
 console.log(`\n${pass} passed, ${fail} failed`);
