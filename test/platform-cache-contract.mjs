@@ -100,6 +100,22 @@ check('auth epoch 的进程内 memo 有上限（长驻 isolate 不无限增长�
   assert.ok(!/EPOCH_MEMO\.set\(memoKey/.test(authEpoch));
 });
 
+check('cacheAuthed 写失效覆盖 WebDAV 的 201/204/207（只认 200 等于 DAV 写不失效）', () => {
+  // WebDAV 写应答非 200：PUT/MKCOL/MOVE=201、DELETE=204、PROPPATCH=207。
+  // 失效条件必须是 2xx 区间，且方法集合显式包含这些 DAV 动词。
+  assert.ok(/WRITE_METHODS\.has\(c\.req\.method\)/.test(cacheAuthed));
+  assert.ok(/res\.status >= 200 &&\s*res\.status < 300/.test(cacheAuthed));
+  for (const m of ['POST', 'PUT', 'PATCH', 'DELETE', 'MKCOL', 'COPY', 'MOVE', 'PROPPATCH']) {
+    assert.ok(cacheAuthed.includes(`'${m}'`), `missing method ${m}`);
+  }
+  // 读与锁簿记不得触发失效：PROPFIND / LOCK / UNLOCK 不在方法集合里。
+  for (const m of ['PROPFIND', 'LOCK', 'UNLOCK']) {
+    assert.ok(!new RegExp(`'${m}'`).test(cacheAuthed), `${m} must not bump the epoch`);
+  }
+  // 信封检查只对 HTTP 200 生效（201/204/207 没有信封，2xx 即写成功）。
+  assert.ok(/if \(res\.status === 200\) \{\s*const code = await envelopeCode\(c\);\s*if \(code !== 0\) return;/.test(cacheAuthed));
+});
+
 // --- 运行时：edgeCacheAvailable() 随 caches 全局切换 ---
 {
   const dir = path.join(ROOT, '.tmpbuild', 'platformcache');

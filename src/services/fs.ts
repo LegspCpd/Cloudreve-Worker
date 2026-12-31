@@ -12,6 +12,7 @@ import type { AppContext } from './context';
 import { logAudit } from './audit';
 import { SearchService } from './search';
 import { evictUserCache } from './userCache';
+import { bumpShareEpoch } from '../lib/edgeCacheAuth';
 import { FileSystemType, SearchQueryKeys, URI, validateName } from './uri';
 import type { EntityRow, ExplorerView, FileRow, MetadataRow, StoragePolicyRow } from '../db/types';
 import { BooleanSet, EntityType, FileType, GroupPermission, PolicyType } from '../lib/boolset';
@@ -2156,7 +2157,12 @@ export class FileSystemService {
     // Finish dependent cleanup before touching any shared reference counts.
     await this.ctx.metadata.removeAllForFiles(ids);
     await this.ctx.directLinks.deleteByFileIds(ids);
-    await this.ctx.shares.softDeleteByFileIds(ids);
+    // 文件被删时它的分享在这里被撤销（share.ts 的撤销入口够不到这条路径）。
+    // 必须同样 bump 分享版本号，否则匿名分享目录列表的 60s 边缘缓存里
+    // 还挂着已撤销分享的目录 —— 与 GHSA-vx2m-jpxr-xv7w 同一类问题，
+    // 只是触发方式从「撤销分享」变成了「删除文件」。
+    const revokedShares = await this.ctx.shares.softDeleteByFileIds(ids);
+    if (revokedShares > 0) await bumpShareEpoch(this.ctx.env).catch(() => undefined);
     const { garbage, refunded } = await this.ctx.entities.purgeFiles(ids, unlinkOnly);
     await Promise.all(refunded.map(uid => evictUserCache(uid).catch(() => {})));
 

@@ -3300,12 +3300,14 @@ export class ShareRepo {
    * 分享列表点开它会因解析不到文件而 500。`purge()` 必须在 `files.deleteMany`
    * 之前先软删这些分享。
    */
-  async softDeleteByFileIds(fileIds: number[]): Promise<void> {
-    if (fileIds.length === 0) return;
-    await this.sql`
+  async softDeleteByFileIds(fileIds: number[]): Promise<number> {
+    if (fileIds.length === 0) return 0;
+    const rows = (await this.sql`
       UPDATE shares SET deleted_at = now(), updated_at = now()
       WHERE file_shares = ANY(${fileIds}::int[]) AND deleted_at IS NULL
-    `;
+      RETURNING id
+    `) as { id: number }[];
+    return rows.length;
   }
 }
 

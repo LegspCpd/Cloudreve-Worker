@@ -8,8 +8,9 @@
  * 覆盖三类请求：
  *  1. 缓存命中（读）：`GET` 且命中允许列表 → 直接返回缓存响应。
  *  2. 缓存写入（读 miss）：`GET` 允许列表且 `code === 0` 的 200 响应 → 写回。
- *  3. 失效（写）：任何**成功**（200 + `code === 0`）的非 GET 登录态请求 →
- *     bump 该用户的 epoch，使旧缓存下一读即失效。
+ *  3. 失效（写）：任何**成功**（2xx；HTTP 200 还要求信封 `code === 0`）的
+ *     写方法请求（含 WebDAV 的 PUT/MKCOL/COPY/MOVE/PROPPATCH，它们应答
+ *     201/204/207）→ bump 该用户的 epoch，使旧缓存下一读即失效。
  *
  * 只在有 `caches.default` 的运行时（Cloudflare Workers）生效；Vercel /
  * EdgeOne 的 Node 运行时没有 Cache API，直接放行（否则每次 GET 都要多付
@@ -64,6 +65,24 @@ function matchCacheable(c: Context<Bindings>): CacheRule | null {
   for (const r of AUTH_CACHEABLE) if (r.re.test(p)) return r;
   return null;
 }
+
+/**
+ * 2xx 即代表「数据变了」的请求方法（用于写后失效 epoch）。
+ *
+ * 覆盖 API 的 POST/PATCH/DELETE 与 WebDAV 的 PUT/MKCOL/COPY/MOVE/PROPPATCH；
+ * 刻意不含 PROPFIND / LOCK / UNLOCK —— 它们是读与锁簿记，桌面客户端打开一个
+ * 文档就 LOCK，若也失效会把主人的登录态缓存整段打穿（读多写少的缓存就没意义了）。
+ */
+const WRITE_METHODS = new Set([
+  'POST',
+  'PUT',
+  'PATCH',
+  'DELETE',
+  'MKCOL',
+  'COPY',
+  'MOVE',
+  'PROPPATCH',
+]);
 
 /** 读信封的 `code` 字段判断是否真正成功（本 API 错误也走 HTTP 200）。 */
 async function envelopeCode(c: Context<Bindings>): Promise<number | null> {
@@ -146,14 +165,28 @@ export function cacheAuthed(): MiddlewareHandler<Bindings> {
     // 2) 写操作失效：任何成功的非 GET 登录态请求 bump 该用户的 epoch。
     // S3/OSS 等直传完成回调是 GET 且没有 Authorization，走不到这里 —— 这类
     // 上传由 UploadService.finishUpload 收尾时主动 bump（按 uid，同一把键）。
-    if (rule === null && c.req.method !== 'GET' && res.status === 200) {
+    //
+    // ⚠️ 状态码必须是 2xx 而不是 ===200：WebDAV 写应答 201（PUT/MKCOL/MOVE）、
+    // 204（DELETE）、207（PROPPATCH），之前只认 200 等于「DAV 写完全不失效」
+    // —— 挂载盘上传/删除后，网页端列表缓存最长 60s 还是旧目录。
+    // 只认真正的**改内容**方法：PROPFIND / LOCK / UNLOCK 是读与锁簿记
+    // （桌面端打开文档就会 LOCK），进来也 bump 会把主人的 API 缓存打穿。
+    if (
+      rule === null &&
+      WRITE_METHODS.has(c.req.method) &&
+      res.status >= 200 &&
+      res.status < 300
+    ) {
       const header = c.req.header('Authorization');
       const uid = (c.get('ctx' as never) as { user?: { id?: number } } | undefined)?.user?.id;
       if (header && uid !== undefined) {
-        const code = await envelopeCode(c);
-        if (code === 0) {
-          await bumpAuthEpoch(c.env, String(uid));
+        // HTTP 200 上还套着 API 信封：业务失败（code != 0）不算写成功；
+        // 201/204/207 没有信封，2xx 即代表真的改了数据。
+        if (res.status === 200) {
+          const code = await envelopeCode(c);
+          if (code !== 0) return;
         }
+        await bumpAuthEpoch(c.env, String(uid));
       }
     }
   };
