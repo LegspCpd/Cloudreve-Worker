@@ -27,11 +27,13 @@ on:
   # No separate push trigger: a frontend change already triggers ci.yml, which
   # calls here. Triggering on both paths would check the same fingerprint twice.
   workflow_call:
-    # The caller passes only GITHUB_TOKEN explicitly (no `secrets: inherit`):
+    # The caller passes only its GITHUB_TOKEN explicitly (no `secrets: inherit`):
     # this workflow only talks to the Releases API, and forwarding unrelated
     # deployment secrets into the frontend build would widen the blast radius.
+    # The parameter must not be named GITHUB_* - that prefix is reserved by
+    # GitHub's secret-naming rules and would make the whole file invalid.
     secrets:
-      GITHUB_TOKEN:
+      GH_TOKEN:
         description: GitHub token for the release publish/prune job
         required: true
 
@@ -67,7 +69,7 @@ jobs:
       - name: Check whether all three bundles are published
         id: check
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
         run: |
           set -euo pipefail
           WANT=""
@@ -225,7 +227,7 @@ jobs:
 
       - name: Create release and upload all three bundles
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
         run: |
           set -euo pipefail
           TAG="frontend-$(date -u +%Y%m%d)-${{ github.run_number }}"
@@ -252,7 +254,7 @@ jobs:
       # workflow so a future product release is never removed here.
       - name: Prune old releases (keep the 3 most recent)
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
         run: |
           set -euo pipefail
           # gh release list is newest-first by created_at; skip the first 3.

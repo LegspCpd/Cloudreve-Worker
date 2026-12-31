@@ -143,11 +143,12 @@ jobs:
     # download the bundle falls back to a source build - slower, but correct.
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     uses: ./.github/workflows/build-frontend.yml
-    # Explicit pass-through instead of `secrets: inherit`: the callee only uses
-    # GITHUB_TOKEN (release publish), so forwarding everything would leak
-    # unrelated deployment secrets into the frontend build job.
+    # Explicit pass-through instead of `secrets: inherit`: the callee only talks
+    # to the Releases API, so forwarding everything would leak unrelated
+    # deployment secrets into the frontend build job. The parameter name cannot
+    # start with GITHUB_ (reserved prefix); the callee reads secrets.GH_TOKEN.
     secrets:
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   # ---------------------------------------------------------------------------
   # 2. Cloud function artifact
