@@ -1928,8 +1928,20 @@ export class FileRepo {
     `;
   }
 
-  async rename(id: number, newName: string): Promise<void> {
-    await this.sql`UPDATE files SET name = ${newName}, updated_at = now() WHERE id = ${id}`;
+  async rename(id: number, newName: string): Promise<boolean> {
+    // 守卫并发改名：fs 层的 childByName 预检与这条 UPDATE 之间有窗口，两个
+    // 并发请求把不同文件改成同名时，裸 UPDATE 会把 (file_children, name)
+    // 唯一冲突裸抛成 500。带上 NOT EXISTS 后输家改 0 行，上层转成「已存在」。
+    const rows = (await this.sql`
+      UPDATE files SET name = ${newName}, updated_at = now()
+      WHERE id = ${id} AND NOT EXISTS (
+        SELECT 1 FROM files f
+        WHERE f.file_children = (SELECT file_children FROM files WHERE id = ${id})
+          AND f.name = ${newName} AND f.id <> ${id}
+      )
+      RETURNING id
+    `) as { id: number }[];
+    return rows.length === 1;
   }
 
   /**
@@ -2060,11 +2072,25 @@ export class FileRepo {
     return rows[0] ? normalizeFile(rows[0]) : null;
   }
 
-  async updateParent(id: number, parentId: number | null, newName?: string): Promise<void> {
-    await this.sql`
-      UPDATE files SET file_children = ${parentId}, name = COALESCE(${newName ?? null}::text, name),
-        updated_at = now() WHERE id = ${id}
-    `;
+  async updateParent(id: number, parentId: number | null, newName?: string): Promise<boolean> {
+    // 与 rename 同理：moveOrCopy 的同名预检与这条 UPDATE 之间有窗口，并发
+    // 移动到同一目标名会把唯一冲突裸抛成 500。改名 + 移动时一并守卫。
+    if (newName === undefined) {
+      await this.sql`
+        UPDATE files SET file_children = ${parentId}, updated_at = now() WHERE id = ${id}
+      `;
+      return true;
+    }
+    const rows = (await this.sql`
+      UPDATE files SET file_children = ${parentId},
+        name = ${newName}, updated_at = now()
+      WHERE id = ${id} AND NOT EXISTS (
+        SELECT 1 FROM files f
+        WHERE f.file_children = ${parentId} AND f.name = ${newName} AND f.id <> ${id}
+      )
+      RETURNING id
+    `) as { id: number }[];
+    return rows.length === 1;
   }
 
   async updateSize(id: number, size: number): Promise<void> {

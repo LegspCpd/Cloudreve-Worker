@@ -694,7 +694,8 @@ adminContentRoutes.put('/file/:id', async (c) => {
     if (body.name !== undefined) {
       const name = String(body.name);
       if (!name) throw Err.illegalName('File name cannot be empty');
-      await ctx.files.rename(id, name);
+      // rename 带同名守卫，输家 0 行 → 转成明确的「已存在」而不是静默不动。
+      if (!(await ctx.files.rename(id, name))) throw Err.objectExist();
     }
     // 存储策略归属（edge 自建）：前端 FileForm 的 SinglePolicySelectionInput 送原始数字 id。
     if (body.storage_policy_files !== undefined) {

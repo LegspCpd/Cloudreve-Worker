@@ -1523,7 +1523,9 @@ export class FileSystemService {
     const sibling = await this.ctx.files.childByName(file.file_children, newName);
     if (sibling && sibling.id !== file.id) throw Err.objectExist();
 
-    await this.ctx.files.rename(file.id, newName);
+    // rename 内部带同名守卫：预检与 UPDATE 之间的并发窗口由 DB 层兜底，
+    // 输家改 0 行而不是把唯一冲突抛成 500。
+    if (!(await this.ctx.files.rename(file.id, newName))) throw Err.objectExist();
     const updated = await this.ctx.files.byId(file.id);
 
     // 同步全文索引里的文件名（失败不影响改名本身）
@@ -1653,7 +1655,10 @@ export class FileSystemService {
         }
         const conflict = await this.ctx.files.childByName(dstFolder!.id, finalName);
         if (conflict) throw Err.objectExist();
-        await this.ctx.files.updateParent(src.id, dstFolder!.id, finalName);
+        // updateParent 在改名+移动时带同名守卫，预检窗口的并发输家转「已存在」。
+        if (!(await this.ctx.files.updateParent(src.id, dstFolder!.id, finalName))) {
+          throw Err.objectExist();
+        }
         logAudit(this.ctx, 'move_to', user.id, { name: finalName, dst: dstFolder!.name });
         await Promise.all([
           this.invalidateDirList(src.owner_id, src.file_children),
