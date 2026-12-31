@@ -158,7 +158,8 @@
   "overrides": {
     "@edgeone/makers-sdk": {
       "minimatch": "11.0.31"
-    }
+    },
+    "ws": "8.23.4"
   },
   "cloudflare": {
     "bindings": {
