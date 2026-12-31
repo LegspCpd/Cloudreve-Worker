@@ -132,6 +132,9 @@ check('T8 gate polling window outlasts a queued Checks run', () => {
   const sim = workflow('simulate.yml');
   assert.match(sim, /await-checks\.mjs --soft --emit-output --interval 15 --timeout 1200/);
   assert.match(sim, /ready: \$\{\{ steps\.checks\.outputs\.ready \}\}/);
+  // On pull_request events github.sha is the synthetic merge commit while the
+  // Checks run records the PR head sha; the gate must poll the latter.
+  assert.match(sim, /HEAD_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \|\| github\.sha \}\}/);
 });
 
 check('T9 frontend pin sync never uses [skip ci] (keeps a Checks run for the gate)', () => {

@@ -55,7 +55,11 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
-      HEAD_SHA: ${{ github.sha }}
+      # On pull_request events github.sha is the synthetic merge commit, but
+      # the Checks run records the PR head sha - polling the merge sha finds
+      # zero runs and the gate sits until timeout, silently skipping the
+      # simulation on every PR. Prefer the PR head sha when present.
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       # The gate runs scripts/ci/await-checks.mjs from the repo, so the
       # workspace needs the checkout even though this job only polls the API.
