@@ -789,27 +789,25 @@ jobs:
         run: node scripts/deploy-vercel.mjs
 
   # ---------------------------------------------------------------------------
-  # 5b. Runtime simulation (last stage of the pipeline)
+  # 5b. Runtime simulation
   #
   # Boots the built edgeone-publish / vercel-publish artifacts on emulated
   # production runtimes (Cloudflare Workers via wrangler dev, the EdgeOne Pages
   # static layer + cloud function, the Vercel Build Output route table + Node
   # function), each against its own fresh local PostgreSQL, and runs one shared
   # HTTP scenario suite plus per-platform diagnostics on every one of them.
-  # Ordered after the deploy jobs on main; on pull_request runs (deploys
-  # skipped) it waits for the Checks workflow to conclude for this commit.
+  # Gated on the build and (on main) the Checks gate - deliberately NOT on the
+  # deploy jobs, so a platform-side deploy outage cannot suppress simulation of
+  # a commit. On pull_request runs the callee waits for Checks internally.
   # ---------------------------------------------------------------------------
   simulate:
     name: Runtime simulation
-    needs: [checks-gate, frontend, artifact, artifact-pr, build, deploy-cloudflare, deploy-edgeone, deploy-vercel]
+    needs: [checks-gate, frontend, artifact, artifact-pr, build]
     if: >-
       always() &&
       (needs.artifact.result == 'success' || needs.artifact-pr.result == 'success') &&
       needs.build.result == 'success' &&
-      (needs.checks-gate.result == 'success' || needs.checks-gate.result == 'skipped') &&
-      (needs.deploy-cloudflare.result == 'success' || needs.deploy-cloudflare.result == 'skipped') &&
-      (needs.deploy-edgeone.result == 'success' || needs.deploy-edgeone.result == 'skipped') &&
-      (needs.deploy-vercel.result == 'success' || needs.deploy-vercel.result == 'skipped')
+      (needs.checks-gate.result == 'success' || needs.checks-gate.result == 'skipped')
     # The called workflow's jobs declare actions: read (Checks polling, artifact
     # download); GitHub validates the callee grants against the caller at run
     # creation, so the calling job must grant exactly these.
