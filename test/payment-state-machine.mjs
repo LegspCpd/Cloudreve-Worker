@@ -165,7 +165,12 @@ const stubFiles = {
   constructor(){}
   async byOrderNo(){ return globalThis.__PAY_ORDER; }
   async markPaid(){ return this.order; }
-  async grantStorageOnce(){ globalThis.__PAY_GRANTS = (globalThis.__PAY_GRANTS||0)+1; return globalThis.__PAY_GRANT_RESULT || 'applied'; }
+  async grantStorageOnce(_no, _id, _pack, token){
+    globalThis.__PAY_GRANT_TOKEN = token;
+    globalThis.__PAY_GRANTS = (globalThis.__PAY_GRANTS||0)+1;
+    if (globalThis.__PAY_LOST) throw new Error('lost grant response');
+    return globalThis.__PAY_GRANT_RESULT || 'applied';
+  }
   async grantCreditOnce(){ globalThis.__PAY_GRANTS = (globalThis.__PAY_GRANTS||0)+1; return globalThis.__PAY_GRANT_RESULT || 'applied'; }
   async grantGroupOnce(){ globalThis.__PAY_GRANTS = (globalThis.__PAY_GRANTS||0)+1; return globalThis.__PAY_GRANT_RESULT || 'applied'; }
   async claimFulfillment(_no, _key, token){ globalThis.__PAY_CLAIMED = (globalThis.__PAY_CLAIMED||0)+1; globalThis.__PAY_TOKEN = token; return {...globalThis.__PAY_ORDER, status:'fulfilling', fulfill_token: token}; }
@@ -179,6 +184,7 @@ export class GiftCodeRepo {}`,
   'payment-wal-stub.mjs': `export const walStart = async()=>({}); export const walDone = async()=>{}; export const walFail = async()=>{};`,
   'payment-mail-stub.mjs': `export class MailService { get available(){return false;} }`,
   'payment-audit-stub.mjs': `export const logAudit = ()=>{};`,
+  'payment-cache-stub.mjs': `export const invalidateUser = async (_env, id) => { globalThis.__PAY_EVICTED = id; };`,
 };
 for (const [name, code] of Object.entries(stubFiles)) {
   const { writeFileSync } = await import('node:fs');
@@ -196,6 +202,7 @@ await build({
         '^\\./wal$': 'payment-wal-stub.mjs',
         '^\\./mail$': 'payment-mail-stub.mjs',
         '^\\./audit$': 'payment-audit-stub.mjs',
+        '^\\./userCache$': 'payment-cache-stub.mjs',
       };
       for (const [pattern, file] of Object.entries(map)) {
         builder.onResolve({ filter: new RegExp(pattern) }, () => ({ path: path.join(outDir, file) }));
@@ -242,6 +249,13 @@ check('T10 重复通知不再发货', globalThis.__PAY_CLAIMED === 0);
 setOrder(goodOrder());
 await svc.handleEpayCallback(base());
 check('T11 合法通知正常领取履行', globalThis.__PAY_CLAIMED === 1);
+check('T11b grant uses the acquired lease and clears the user cache',
+  globalThis.__PAY_GRANT_TOKEN === globalThis.__PAY_TOKEN && globalThis.__PAY_EVICTED === 1);
+globalThis.__PAY_EVICTED = null;
+globalThis.__PAY_LOST = true;
+check('T11c an ambiguous grant still clears the user cache',
+  await rejects(base(), 'lost grant response') && globalThis.__PAY_EVICTED === 1);
+globalThis.__PAY_LOST = false;
 
 // T13 已付款订单换一个交易号再回调：签名字面上有效，但不是同一笔交易。
 // 状态机在早返回之前必须先比交易号，否则订单的审计记录会与真实交易脱节。

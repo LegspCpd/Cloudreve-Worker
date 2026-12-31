@@ -206,6 +206,7 @@ export class OrderRepo {
          WHERE status = 'fulfilling' AND deleted_at IS NULL
            AND (fulfill_lease_until IS NULL OR fulfill_lease_until < now())
          ORDER BY id ASC LIMIT ${limit}
+         FOR UPDATE SKIP LOCKED
       )
       RETURNING id
     `) as { id: number }[];
@@ -272,153 +273,133 @@ export class OrderRepo {
    * 返回实际取消的行数供审计留痕。
    */
   async cancelUnpaid(orderNo: string, reason: string): Promise<number> {
-    const rows = (await this.sql`
-      UPDATE orders
-         SET status = 'canceled',
-             error = ${'gateway closed: ' + String(reason ?? '').slice(0, 120)},
-             next_retry_at = NULL, fulfill_lease_until = NULL,
-             fulfill_token = NULL, updated_at = now()
-       WHERE order_no = ${orderNo} AND deleted_at IS NULL
-         AND fulfilled_at IS NULL
-         AND status IN ('pending', 'paid', 'fulfillment_failed')
-      RETURNING id
-    `) as { id: number }[];
-    return rows.length;
+    const [, rows] = await this.sql.transaction([
+      this.sql`SELECT id FROM orders WHERE order_no = ${orderNo} FOR UPDATE`,
+      this.sql`
+        UPDATE orders
+           SET status = 'canceled',
+               error = ${'gateway closed: ' + String(reason ?? '').slice(0, 120)},
+               next_retry_at = NULL, fulfill_lease_until = NULL,
+               fulfill_token = NULL, updated_at = now()
+         WHERE order_no = ${orderNo} AND deleted_at IS NULL
+           AND fulfilled_at IS NULL
+           AND status IN ('pending', 'paid', 'fulfillment_failed')
+           AND NOT EXISTS (
+             SELECT 1 FROM payment_grants WHERE order_no = ${orderNo} AND applied_at IS NOT NULL
+           )
+        RETURNING id
+      `,
+    ]);
+    return rows?.length ?? 0;
   }
 
   // -------------------------------------------------------------------------
   // 权益发放（幂等）
   //
-  // 订单层的幂等键只保证「同一个回调不会重复触发履行」，保证不了「权益只发
-  // 一次」：权益已经写进 users、Worker 在写 fulfilled 之前被终止，重试就会
-  // 再发一遍（积分翻倍、容量包重复追加）。所以发放侧必须有自己的账本，并且
-  // 与权益写入放在**同一个事务**里 —— 三条语句要么全成、要么全不成。
-  //
-  // 顺序很关键：先建账本行（order_no 唯一），再让权益语句以
-  // `EXISTS (... AND applied_at IS NULL)` 作前置条件，最后标记 applied_at。
-  // 事务内后一条语句能看到前一条的写入，所以重试时 EXISTS 为假、权益不会
-  // 再写第二次。返回值 telling 调用方本次到底有没有真发放。
-  // -------------------------------------------------------------------------
-
+  // 先锁定唯一的订单或礼品卡，下一条语句才能看到前一个执行者
+  // 刚提交的账本。即使旧账本仍是 pending，也只会有一个执行者发放。
+  // 只有 UPDATE users 真正返回一行，才允许写入或补全对应的账本。
   private async grantOnce(
     orderNo: string,
     userId: number,
-    productType: VasProductType,
-    entitlement: ReturnType<Sql>,
+    token: string | null,
+    grant:
+      | { type: 'storage'; pack: { size: number; expire_at: string | null } }
+      | { type: 'credit'; credit: number }
+      | { type: 'group'; groupId: number; expireAt: string | null },
   ): Promise<'applied' | 'already'> {
-    // 结果按语句顺序返回：0 是「发放前账本是否还没标记」的探测，
-    // 2 才是权益语句 —— 只有它返回行才说明「本次真的发放了」。
-    //
-    // 探测这一条是为了区分两种「权益语句 0 行」：
-    //   - 账本已 applied → 重复回调，正常 already
-    //   - 账本未 applied 但权益没改到任何行 → 目标用户不存在（或被删），
-    //     这时不能把账本记成已发放（等于永久吞掉这笔权益），也抛错让订单
-    //     落到 fulfillment_failed，管理端能看见并人工处理。
-    const [stateRows, , appliedRows] = (await this.sql.transaction([
+    const giftId = token === null && /^gift:[1-9]\d*$/.test(orderNo)
+      ? Number(orderNo.slice(5)) : null;
+    if (!token && !giftId) throw new Error('Missing fulfillment claim');
+    const lock = giftId === null
+      ? this.sql`SELECT id FROM orders WHERE order_no = ${orderNo} FOR UPDATE`
+      : this.sql`SELECT id FROM gift_codes WHERE id = ${giftId} FOR UPDATE`;
+    const groupId = grant.type === 'group' ? grant.groupId : null;
+    const [, rows] = await this.sql.transaction([
+      lock,
       this.sql`
-        SELECT applied_at IS NULL AS pending FROM payment_grants
-         WHERE order_no = ${orderNo} LIMIT 1
+        WITH claimant AS (
+          SELECT user_id FROM orders
+           WHERE order_no = ${orderNo} AND product_type = ${grant.type}
+             AND deleted_at IS NULL AND status = 'fulfilling'
+             AND fulfill_token = ${token} AND fulfill_lease_until >= statement_timestamp()
+          UNION ALL
+          SELECT used_by FROM gift_codes
+           WHERE id = ${giftId} AND product_type = ${grant.type} AND deleted_at IS NULL
+        ), prior AS (
+          SELECT user_id, product_type, applied_at FROM payment_grants WHERE order_no = ${orderNo}
+        ), changed AS (
+          UPDATE users u SET
+            settings = COALESCE(u.settings, '{}'::jsonb) || CASE ${grant.type}::text
+              WHEN 'storage' THEN jsonb_build_object('quota_packs',
+                COALESCE(u.settings->'quota_packs', '[]'::jsonb)
+                  || ${grant.type === 'storage' ? JSON.stringify([grant.pack]) : null}::jsonb)
+              WHEN 'credit' THEN jsonb_build_object('credit',
+                COALESCE((u.settings->>'credit')::numeric, 0)
+                  + ${grant.type === 'credit' ? grant.credit : null}::numeric)
+              ELSE jsonb_build_object('group_pack', jsonb_build_object(
+                'group_id', ${groupId}::int,
+                'prev_group_id', COALESCE((u.settings->'group_pack'->>'prev_group_id')::int, u.group_users),
+                'expire_at', ${grant.type === 'group' ? grant.expireAt : null}::text
+              ))
+            END,
+            group_users = COALESCE(${groupId}::int, u.group_users),
+            updated_at = now()
+          WHERE u.id = ${userId} AND u.deleted_at IS NULL
+            AND (u.settings IS NULL OR jsonb_typeof(u.settings) = 'object')
+            AND EXISTS (SELECT 1 FROM claimant WHERE user_id = u.id)
+            AND NOT EXISTS (
+              SELECT 1 FROM prior WHERE applied_at IS NOT NULL
+                OR user_id <> u.id OR product_type <> ${grant.type}
+            )
+          RETURNING u.id
+        ), resumed AS (
+          UPDATE payment_grants SET applied_at = now()
+           WHERE order_no = ${orderNo} AND applied_at IS NULL
+             AND user_id IN (SELECT id FROM changed) AND product_type = ${grant.type}
+          RETURNING user_id
+        ), recorded AS (
+          INSERT INTO payment_grants (order_no, user_id, product_type, applied_at)
+          SELECT ${orderNo}, id, ${grant.type}, now() FROM changed
+           WHERE NOT EXISTS (SELECT 1 FROM resumed)
+          RETURNING user_id
+        )
+        SELECT EXISTS (SELECT 1 FROM recorded UNION ALL SELECT 1 FROM resumed) AS applied,
+               EXISTS (SELECT 1 FROM prior WHERE applied_at IS NOT NULL
+                       AND user_id = ${userId} AND product_type = ${grant.type}) AS already
       `,
-      this.sql`
-        INSERT INTO payment_grants (order_no, user_id, product_type)
-        VALUES (${orderNo}, ${userId}, ${productType})
-        ON CONFLICT (order_no) DO NOTHING
-      `,
-      entitlement,
-      this.sql`
-        UPDATE payment_grants SET applied_at = now()
-         WHERE order_no = ${orderNo} AND applied_at IS NULL
-           AND EXISTS (SELECT 1 FROM users WHERE id = ${userId} AND deleted_at IS NULL)
-      `,
-    ] as never)) as unknown as [Array<{ pending: boolean }>, unknown[], unknown[]];
-
-    const applied = Array.isArray(appliedRows) && appliedRows.length > 0;
-    const wasPending = Array.isArray(stateRows) && stateRows[0]?.pending === true;
-    if (wasPending && !applied) {
-      throw new Error(
-        `payment entitlement could not be applied: user ${userId} for order ${orderNo} does not exist`,
-      );
-    }
-    return applied ? 'applied' : 'already';
+    ]);
+    if (rows?.[0]?.applied === true) return 'applied';
+    if (rows?.[0]?.already === true) return 'already';
+    throw new Error(`Cannot apply payment entitlement for order ${orderNo} to user ${userId}`);
   }
 
-  /** 容量包：账本 + JSONB 追加同事务。 */
   async grantStorageOnce(
     orderNo: string,
     userId: number,
     pack: { size: number; expire_at: string | null },
+    token: string | null,
   ): Promise<'applied' | 'already'> {
-    return this.grantOnce(
-      orderNo,
-      userId,
-      'storage',
-      this.sql`
-        UPDATE users SET settings = jsonb_set(
-          COALESCE(settings, '{}'::jsonb),
-          '{quota_packs}',
-          COALESCE(settings->'quota_packs', '[]'::jsonb) || ${JSON.stringify([pack])}::jsonb,
-          true
-        ), updated_at = now()
-        WHERE id = ${userId}
-          AND EXISTS (SELECT 1 FROM payment_grants WHERE order_no = ${orderNo} AND applied_at IS NULL)
-        RETURNING id
-      `,
-    );
+    return this.grantOnce(orderNo, userId, token, { type: 'storage', pack });
   }
 
-  /** 积分：账本 + 原子累加同事务。 */
   async grantCreditOnce(
     orderNo: string,
     userId: number,
     credit: number,
+    token: string | null,
   ): Promise<'applied' | 'already'> {
-    return this.grantOnce(
-      orderNo,
-      userId,
-      'credit',
-      this.sql`
-        UPDATE users SET settings = jsonb_set(
-          COALESCE(settings, '{}'::jsonb),
-          '{credit}',
-          to_jsonb(COALESCE((settings->>'credit')::numeric, 0) + ${credit})
-        ), updated_at = now()
-        WHERE id = ${userId}
-          AND EXISTS (SELECT 1 FROM payment_grants WHERE order_no = ${orderNo} AND applied_at IS NULL)
-        RETURNING id
-      `,
-    );
+    return this.grantOnce(orderNo, userId, token, { type: 'credit', credit });
   }
 
-  /** 用户组：账本 + settings.group_pack / group_users 同事务。 */
   async grantGroupOnce(
     orderNo: string,
     userId: number,
     groupId: number,
     expireAt: string | null,
+    token: string | null,
   ): Promise<'applied' | 'already'> {
-    return this.grantOnce(
-      orderNo,
-      userId,
-      'group',
-      this.sql`
-        UPDATE users SET
-          settings = jsonb_set(
-            COALESCE(settings, '{}'::jsonb),
-            '{group_pack}',
-            jsonb_build_object(
-              'group_id', ${groupId}::int,
-              'prev_group_id', COALESCE((settings->'group_pack'->>'prev_group_id')::int, group_users),
-              'expire_at', ${expireAt}::text
-            ),
-            true
-          ),
-          group_users = ${groupId},
-          updated_at = now()
-        WHERE id = ${userId}
-          AND EXISTS (SELECT 1 FROM payment_grants WHERE order_no = ${orderNo} AND applied_at IS NULL)
-        RETURNING id
-      `,
-    );
+    return this.grantOnce(orderNo, userId, token, { type: 'group', groupId, expireAt });
   }
 
   /** 某订单是否已发放过权益（管理端排查用）。 */
@@ -461,6 +442,10 @@ export class GiftCodeRepo {
     const rows = (await this.sql`
       UPDATE gift_codes SET used_by = ${userId}, used_at = now(), updated_at = now()
       WHERE code = ${code} AND used_by IS NULL AND deleted_at IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM payment_grants
+           WHERE order_no = 'gift:' || gift_codes.id::text AND applied_at IS NOT NULL
+        )
       RETURNING *
     `) as Record<string, unknown>[];
     return rows[0] ? normalizeGiftCode(rows[0]) : null;
@@ -498,12 +483,18 @@ export class GiftCodeRepo {
    *
    * 不能走 `remove()` + `create()`：`remove` 只删「未使用」的卡（此刻卡已被
    * 标成使用，删不掉），而 `create` 会撞 `gift_codes_code` 唯一索引 ——
-   * 两步都静默失败，用户的卡就没了。直接清使用人即可。
+   * 两步都静默失败。先等发放事务结束，响应丢失不代表发放失败。
    */
-  async revert(id: number): Promise<void> {
-    await this.sql`
-      UPDATE gift_codes SET used_by = NULL, used_at = NULL, updated_at = now()
-      WHERE id = ${id}
-    `;
+  async revert(id: number, userId: number): Promise<void> {
+    await this.sql.transaction([
+      this.sql`SELECT id FROM gift_codes WHERE id = ${id} FOR UPDATE`,
+      this.sql`
+        UPDATE gift_codes SET used_by = NULL, used_at = NULL, updated_at = now()
+        WHERE id = ${id} AND used_by = ${userId}
+          AND NOT EXISTS (
+            SELECT 1 FROM payment_grants WHERE order_no = ${'gift:' + id} AND applied_at IS NOT NULL
+          )
+      `,
+    ]);
   }
 }

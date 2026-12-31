@@ -22,6 +22,7 @@ import { md5 } from '../lib/md5';
 import { randomString, sha256Hex, timingSafeEqual } from '../lib/crypto';
 import { MailService } from './mail';
 import { logAudit } from './audit';
+import { invalidateUser } from './userCache';
 import { walDone, walFail, walStart } from './wal';
 
 // ---------------------------------------------------------------------------
@@ -132,6 +133,8 @@ function parseJsonArray<T>(raw: string | undefined | null): T[] {
 
 /** 一次权益发放的目标（订单或礼品卡）：账本键 + 属主 + 商品快照。 */
 export interface FulfillTarget {
+  /** 订单领取时取得的令牌，礼品卡使用卡号和当前使用人校验。 */
+  token: string | null;
   /** 幂等账本键：订单号，或 `gift:<卡 id>` */
   order_no: string;
   user_id: number;
@@ -406,6 +409,7 @@ export class PaymentService {
     });
     try {
       await this.fulfill({
+        token,
         order_no: claimed.order_no,
         user_id: claimed.user_id,
         product_type: claimed.product_type,
@@ -525,6 +529,15 @@ export class PaymentService {
    * 所以「权益提交成功、标记完成前进程被杀」这条路径重试时不会再发一遍。
    */
   async fulfill(grant: FulfillTarget): Promise<void> {
+    try {
+      await this.applyEntitlement(grant);
+    } finally {
+      // The transaction can commit even if its response never arrives.
+      await invalidateUser(this.ctx.env, grant.user_id).catch(() => undefined);
+    }
+  }
+
+  private async applyEntitlement(grant: FulfillTarget): Promise<void> {
     const user = await this.ctx.users.byId(grant.user_id);
     if (!user) throw Err.userNotFound();
     const now = Date.now();
@@ -536,7 +549,7 @@ export class PaymentService {
       if (!size) throw Err.param('Invalid storage size');
       const duration = Number(snapshot.duration ?? 0);
       const expireAt = duration > 0 ? new Date(now + duration * 86400000).toISOString() : null;
-      const r = await this.orders.grantStorageOnce(orderNo, grant.user_id, { size, expire_at: expireAt });
+      const r = await this.orders.grantStorageOnce(orderNo, grant.user_id, { size, expire_at: expireAt }, grant.token);
       if (r === 'already') {
         logAudit(this.ctx, 'payment_grant_skipped', grant.user_id, { order_no: orderNo });
         return;
@@ -552,7 +565,7 @@ export class PaymentService {
       if (!group) throw Err.param('Target group not found');
       const duration = Number(snapshot.duration ?? 0);
       const expireAt = duration > 0 ? new Date(now + duration * 86400000).toISOString() : null;
-      const r = await this.orders.grantGroupOnce(orderNo, grant.user_id, groupId, expireAt);
+      const r = await this.orders.grantGroupOnce(orderNo, grant.user_id, groupId, expireAt, grant.token);
       if (r === 'already') {
         logAudit(this.ctx, 'payment_grant_skipped', grant.user_id, { order_no: orderNo });
         return;
@@ -563,7 +576,7 @@ export class PaymentService {
 
     const credit = Math.max(0, Number(snapshot.credit ?? 0));
     if (!credit) throw Err.param('Invalid credit amount');
-    const r = await this.orders.grantCreditOnce(orderNo, grant.user_id, credit);
+    const r = await this.orders.grantCreditOnce(orderNo, grant.user_id, credit, grant.token);
     if (r === 'already') {
       logAudit(this.ctx, 'payment_grant_skipped', grant.user_id, { order_no: orderNo });
       return;
@@ -595,16 +608,15 @@ export class PaymentService {
     try {
       // 礼品卡同样走幂等发放：账本键用卡 id，退回再兑换不会重复发放
       await this.fulfill({
+        token: null,
         order_no: `gift:${claimed.id}`,
         user_id: user.id,
         product_type: claimed.product_type,
         product_snapshot: claimed.product_payload ?? {},
       });
     } catch (e) {
-      // 履行失败把卡退回可用状态（清 used_by）。原来走 remove + create：
-      // remove 只删未使用的卡（此刻已标记使用，删不掉），create 会撞 code
-      // 唯一索引，两步都静默失败 → 用户的卡被吞掉。
-      await this.giftCodes.revert(claimed.id).catch(() => undefined);
+      // 只释放仍属于本人的未发放礼品卡。响应丢失时账本可能已提交。
+      await this.giftCodes.revert(claimed.id, user.id).catch(() => undefined);
       throw e;
     }
     return {

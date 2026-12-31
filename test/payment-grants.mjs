@@ -6,10 +6,10 @@
 //   2. 领到履行权后进入 fulfilling 的订单，如果执行环境被切断，就永远没回收路径
 //      （旧查询只扫 fulfillment_failed）。租约过期必须能判定执行者已死。
 //
-// 跑法：node test/payment-grants.mjs
+// 跑法：node test/payment-grants.mjs。设置 INCLUDE_PG=1 REQUIRE_PG=1 时附加本地并发测试。
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { PGlite } from '@electric-sql/pglite';
 import { build } from 'esbuild';
@@ -118,7 +118,11 @@ mkdirSync(outDir, { recursive: true });
 
 const bundlePath = path.join(outDir, 'payment.mjs');
 await build({
-  entryPoints: [path.join(ROOT, 'src/db/payment.ts')],
+  stdin: { resolveDir: ROOT, contents: `
+    export { OrderRepo, GiftCodeRepo } from './src/db/payment';
+    export { buildPgSql } from './src/db/pgSql';
+  ` },
+  packages: 'external',
   bundle: true,
   format: 'esm',
   platform: 'node',
@@ -136,7 +140,7 @@ await build({
 });
 
 globalThis.__PAY_SQL = sql;
-const { OrderRepo } = await import(`file://${bundlePath}`);
+const { OrderRepo, GiftCodeRepo, buildPgSql } = await import(pathToFileURL(bundlePath).href);
 const orders = new OrderRepo({});
 
 // ---------------------------------------------------------------------------
@@ -203,12 +207,13 @@ check('T5b 持令牌的完成生效', okMark === true);
 // T6-T9 权益发放幂等
 // ---------------------------------------------------------------------------
 await newOrder('ORD-STORAGE', 'storage', '{"size":500,"duration":0}');
-const g1 = await orders.grantStorageOnce('ORD-STORAGE', 7, { size: 500, expire_at: null });
+await orders.claimFulfillment('ORD-STORAGE', 'key-storage', 'storage-token');
+const g1 = await orders.grantStorageOnce('ORD-STORAGE', 7, { size: 500, expire_at: null }, 'storage-token');
 const packs1 = await one(`SELECT jsonb_array_length(COALESCE(settings->'quota_packs','[]'::jsonb)) AS n FROM users WHERE id = 7`);
 check('T6 首次发放写账本并追加容量包', g1 === 'applied' && Number(packs1.n) === 1, JSON.stringify(packs1));
 
 // 模拟「权益已提交、标记完成前进程被杀」→ 重试
-const g2 = await orders.grantStorageOnce('ORD-STORAGE', 7, { size: 500, expire_at: null });
+const g2 = await orders.grantStorageOnce('ORD-STORAGE', 7, { size: 500, expire_at: null }, 'storage-token');
 const packs2 = await one(`SELECT jsonb_array_length(COALESCE(settings->'quota_packs','[]'::jsonb)) AS n FROM users WHERE id = 7`);
 check(
   'T7 重试不再重复加容量包（账本命中）',
@@ -217,16 +222,16 @@ check(
 );
 
 await newOrder('ORD-CREDIT', 'credit', '{"credit":250}');
-await orders.grantCreditOnce('ORD-CREDIT', 7, 250);
-await orders.grantCreditOnce('ORD-CREDIT', 7, 250);
-await orders.grantCreditOnce('ORD-CREDIT', 7, 250);
+await orders.claimFulfillment('ORD-CREDIT', 'key-credit', 'credit-token');
+for (let i = 0; i < 3; i++) await orders.grantCreditOnce('ORD-CREDIT', 7, 250, 'credit-token');
 const credit = await one(`SELECT (settings->>'credit')::int AS c FROM users WHERE id = 7`);
 check('T8 积分重试三次只加一次', Number(credit.c) === 250, JSON.stringify(credit));
 
 await newOrder('ORD-GROUP', 'group', '{"group_id":1,"duration":0}');
 await db.exec(`INSERT INTO groups (id, name, max_storage, permissions) VALUES (2, 'vip', 2000000000, '\\x00') ON CONFLICT DO NOTHING`);
-await orders.grantGroupOnce('ORD-GROUP', 7, 2, null);
-await orders.grantGroupOnce('ORD-GROUP', 7, 2, null);
+await orders.claimFulfillment('ORD-GROUP', 'key-group', 'group-token');
+await orders.grantGroupOnce('ORD-GROUP', 7, 2, null, 'group-token');
+await orders.grantGroupOnce('ORD-GROUP', 7, 2, null, 'group-token');
 const grp = await one(`SELECT group_users, settings->'group_pack'->>'group_id' AS pack FROM users WHERE id = 7`);
 check(
   'T9 用户组重试不重复切换（且记录 group_pack）',
@@ -251,6 +256,165 @@ try {
 }
 const phantom = await one(`SELECT count(*)::int AS n FROM payment_grants WHERE order_no = 'ORD-ROLLBACK'`);
 check('T11 事务失败时账本不留痕', rolledBack && Number(phantom.n) === 0, JSON.stringify(phantom));
+
+// A user can disappear between the service read and the grant transaction.
+async function rejected(promise) {
+  return promise.then(() => false, () => true);
+}
+await newOrder('ORD-MISSING', 'credit', '{"credit":10}');
+await db.exec("UPDATE orders SET user_id = 999 WHERE order_no = 'ORD-MISSING'");
+await orders.claimFulfillment('ORD-MISSING', 'key-missing', 'missing');
+check('T12 a missing user is not a previous delivery',
+  await rejected(orders.grantCreditOnce('ORD-MISSING', 999, 10, 'missing'))
+  && !(await orders.grantOf('ORD-MISSING'))?.applied);
+
+const before = await one('SELECT settings, group_users FROM users WHERE id = 7');
+await db.exec('UPDATE users SET deleted_at = now() WHERE id = 7');
+for (const [type, apply] of [
+  ['credit', no => orders.grantCreditOnce(no, 7, 10, 'del')],
+  ['storage', no => orders.grantStorageOnce(no, 7, { size: 42, expire_at: null }, 'del')],
+  ['group', no => orders.grantGroupOnce(no, 7, 1, null, 'del')],
+]) {
+  const no = 'DELETED-' + type;
+  await newOrder(no, type);
+  await orders.claimFulfillment(no, 'key-' + no, 'del');
+  const failed = await rejected(apply(no));
+  const after = await one('SELECT settings, group_users FROM users WHERE id = 7');
+  check('T13 no ' + type + ' grant on a soft-deleted user', failed
+    && !(await orders.grantOf(no))?.applied && JSON.stringify(before) === JSON.stringify(after));
+}
+await db.exec('UPDATE users SET deleted_at = NULL WHERE id = 7');
+check('T14 restored user can receive the original grant exactly once',
+  await orders.grantCreditOnce('DELETED-credit', 7, 10, 'del') === 'applied'
+  && await orders.grantCreditOnce('DELETED-credit', 7, 10, 'del') === 'already'
+  && (await one('SELECT settings FROM users WHERE id = 7')).settings.credit === 260);
+
+await newOrder('ORD-STALE', 'credit', '{"credit":3}');
+const staleClaim = await orders.claimFulfillment('ORD-STALE', 'key-stale', 'old');
+await db.exec("UPDATE orders SET fulfill_lease_until = now() - interval '1 min' WHERE order_no = 'ORD-STALE'");
+await orders.claimFulfillment('ORD-STALE', 'key-stale', 'current');
+check('T15 a replaced lease cannot grant',
+  await rejected(orders.grantCreditOnce('ORD-STALE', 7, 3, 'old')) && !(await orders.grantOf('ORD-STALE'))?.applied);
+check('T16 a mismatched product cannot claim the receipt',
+  await rejected(orders.grantGroupOnce('ORD-STALE', 7, 1, null, 'current')));
+await orders.grantCreditOnce('ORD-STALE', 7, 3, 'current');
+await orders.markFailed(staleClaim.id, 'current', 'response lost');
+check('T17 a close notification preserves an applied grant awaiting completion',
+  await orders.cancelUnpaid('ORD-STALE', 'closed') === 0
+  && (await orders.byOrderNo('ORD-STALE')).status === 'fulfillment_failed');
+await newOrder('ORD-CANCEL');
+check('T18 a paid order without a grant can still be canceled', await orders.cancelUnpaid('ORD-CANCEL', 'closed') === 1);
+
+const gifts = new GiftCodeRepo({});
+const gift = await gifts.create({ code: 'fixture', product_type: 'credit', product_payload: { credit: 2 } });
+await gifts.redeem('fixture', 7);
+await orders.grantCreditOnce('gift:' + gift.id, 7, 2, null);
+await gifts.revert(gift.id, 7);
+check('T19 a lost reply cannot reopen a delivered gift', (await gifts.byCode('fixture')).used_by === 7
+  && await gifts.redeem('fixture', 8) === null);
+const unused = await gifts.create({ code: 'retry', product_type: 'credit', product_payload: { credit: 2 } });
+await gifts.redeem('retry', 7);
+await gifts.revert(unused.id, 8);
+check('T20 a stale release cannot clear another claimant', (await gifts.byCode('retry')).used_by === 7);
+await gifts.revert(unused.id, 7);
+check('T21 an undelivered gift is reusable', (await gifts.redeem('retry', 8))?.used_by === 8);
+check('T22 only the current claimant can receive a gift',
+  await rejected(orders.grantCreditOnce('gift:' + unused.id, 7, 2, null)));
+await db.query('UPDATE gift_codes SET used_by = NULL, used_at = NULL WHERE id = $1', [gift.id]);
+check('T22b a previously reopened card with a receipt stays unavailable',
+  await gifts.redeem('fixture', 8) === null);
+
+await newOrder('ORD-PRIOR', 'credit', '{"credit":11}');
+await orders.claimFulfillment('ORD-PRIOR', 'key-prior', 'p');
+await db.exec("INSERT INTO payment_grants(order_no, user_id, product_type) VALUES ('ORD-PRIOR', 999, 'credit')");
+const prior = await one('SELECT settings FROM users WHERE id = 7');
+check('T22c an unrelated pending ledger row is never repurposed',
+  await rejected(orders.grantCreditOnce('ORD-PRIOR', 7, 11, 'p'))
+  && !(await orders.grantOf('ORD-PRIOR'))?.applied
+  && (await one('SELECT settings FROM users WHERE id = 7')).settings.credit === prior.settings.credit);
+await db.exec("UPDATE payment_grants SET applied_at = now() WHERE order_no = 'ORD-PRIOR'");
+check('T22d a different recipient is not proof of delivery',
+  await rejected(orders.grantCreditOnce('ORD-PRIOR', 7, 11, 'p')));
+
+await newOrder('ORD-REJECT', 'credit', '{"credit":11}');
+await orders.claimFulfillment('ORD-REJECT', 'key-reject', 'r');
+await db.exec("ALTER TABLE payment_grants ADD CONSTRAINT fail_receipt CHECK (order_no <> 'ORD-REJECT')");
+const snapshot = await one('SELECT settings FROM users WHERE id = 7');
+check('T22e a failed receipt insert rolls back the user change',
+  await rejected(orders.grantCreditOnce('ORD-REJECT', 7, 11, 'r'))
+  && !(await orders.grantOf('ORD-REJECT'))
+  && (await one('SELECT settings FROM users WHERE id = 7')).settings.credit === snapshot.settings.credit);
+await db.close();
+
+if (process.env.INCLUDE_PG === '1') {
+  const { withLocalDatabase } = await import('../scripts/fixtures/local-postgres.mjs');
+  await withLocalDatabase(async pg => {
+    for (const file of ['0001_init', '0005_payment', '0022_payment_fulfillment', '0024_fulfillment_lease']) {
+      await pg.unsafe(readFileSync(path.join(ROOT, 'migrations', file + '.sql'), 'utf8')).simple();
+    }
+    globalThis.__PAY_SQL = buildPgSql(pg);
+    const repo = new OrderRepo({});
+    await pg`INSERT INTO groups(id, name) VALUES (1, 'g')`;
+    await pg`INSERT INTO users(id, email, nick, group_users, settings) VALUES (7, 'test@example.invalid', 'u', 1, '{}')`;
+    await pg`INSERT INTO orders(order_no, user_id, product_type, status, fulfill_token, fulfill_lease_until)
+      VALUES ('race', 7, 'credit', 'fulfilling', 't', now() + interval '1 hour'),
+             ('lease', 7, 'credit', 'fulfilling', 'x', now() - interval '1 hour')`;
+    await pg`INSERT INTO payment_grants(order_no, user_id, product_type) VALUES ('race', 7, 'credit')`;
+    async function waitForLocks(tx, count, finished = () => false) {
+      for (let i = 0; i < 300; i++) {
+        if (finished()) return;
+        await tx`SELECT pg_stat_clear_snapshot()`;
+        const [row] = await tx`SELECT count(*)::int AS n FROM pg_stat_activity
+          WHERE datname=current_database() AND wait_event_type='Lock' AND state='active'`;
+        if (row.n === count) return;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.fail('expected ' + count + ' blocked operations');
+    }
+    let writers;
+    await pg.begin(async tx => {
+      await tx`SELECT id FROM users WHERE id=7 FOR UPDATE`;
+      writers = Promise.allSettled([1, 2].map(() => repo.grantCreditOnce('race', 7, 10, 't')));
+      await waitForLocks(tx, 2);
+    });
+    const results = (await writers).map(r => r.value).sort();
+    const [account] = await pg`SELECT settings FROM users WHERE id=7`;
+    check('T23 concurrent retries of a pending receipt grant exactly once',
+      results.join() === 'already,applied' && account.settings.credit === 10,
+      JSON.stringify({ results, credit: account.settings.credit }));
+
+    let reclaimed;
+    await pg.begin(async tx => {
+      await tx`SELECT id FROM orders WHERE order_no='lease' FOR UPDATE`;
+      reclaimed = repo.reclaimExpiredLeases(10);
+      // The correct query skips the locked row. The old one waits, then
+      // overwrites the completion after the lock is released.
+      let done = false;
+      reclaimed.then(() => { done = true; }, () => { done = true; });
+      await waitForLocks(tx, 1, () => done);
+      await tx`UPDATE orders SET status='fulfilled', fulfilled_at=now() WHERE order_no='lease'`;
+    });
+    check('T24 reclaim does not overwrite a concurrent completion',
+      await reclaimed === 0 && (await repo.byOrderNo('lease')).status === 'fulfilled');
+
+    const cards = new GiftCodeRepo({});
+    const card = await cards.create({ code: 'race', product_type: 'credit', product_payload: { credit: 5 } });
+    await cards.redeem('race', 7);
+    let delivery, release;
+    await pg.begin(async tx => {
+      await tx`SELECT id FROM users WHERE id=7 FOR UPDATE`;
+      delivery = repo.grantCreditOnce('gift:' + card.id, 7, 5, null);
+      await waitForLocks(tx, 1);
+      // Simulate the service giving up while the database is still writing.
+      let done = false;
+      release = cards.revert(card.id, 7).finally(() => { done = true; });
+      await waitForLocks(tx, 2, () => done);
+    });
+    await Promise.all([delivery, release]);
+    check('T25 release sees a delivery committed while it waited', (await cards.byCode('race')).used_by === 7
+      && (await repo.grantOf('gift:' + card.id))?.applied);
+  });
+}
 
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);
