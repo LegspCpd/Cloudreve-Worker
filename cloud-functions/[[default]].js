@@ -485,15 +485,15 @@ FROM ready
       WHERE NOT EXISTS (
         SELECT 1 FROM files f WHERE f.file_children = ${e} AND f.name = uniq.n
       )
-    `}async rename(e,n){return(await this.sql`
-      UPDATE files SET name = ${n}, updated_at = now()
-      WHERE id = ${e} AND NOT EXISTS (
-        SELECT 1 FROM files f
-        WHERE f.file_children = (SELECT file_children FROM files WHERE id = ${e})
-          AND f.name = ${n} AND f.id <> ${e}
-      )
-      RETURNING id
-    `).length===1}async updateStoragePolicy(e,n){await this.sql`
+    `}async rename(e,n){try{return(await this.sql`
+        UPDATE files SET name = ${n}, updated_at = now()
+        WHERE id = ${e} AND NOT EXISTS (
+          SELECT 1 FROM files f
+          WHERE f.file_children = (SELECT file_children FROM files WHERE id = ${e})
+            AND f.name = ${n} AND f.id <> ${e}
+        )
+        RETURNING id
+      `).length===1}catch(r){if(r?.code==="23505")return!1;throw r}}async updateStoragePolicy(e,n){await this.sql`
       UPDATE files SET storage_policy_files = ${n}, updated_at = now() WHERE id = ${e}
     `}async move(e,n){e.length!==0&&await this.sql`
       UPDATE files SET file_children = ${n}, updated_at = now()
@@ -585,17 +585,17 @@ FROM ready
       FROM parent WHERE f.id = ${e.id} AND f.owner_id = ${e.owner_id}
         AND f.file_children IS NULL AND f.name <> '' AND f.name = ${e.name}
       RETURNING f.*
-    `;return i[0]?ht(i[0]):null}async updateParent(e,n,r){return r===void 0?(await this.sql`
+    `;return i[0]?ht(i[0]):null}async updateParent(e,n,r){if(r===void 0)return await this.sql`
         UPDATE files SET file_children = ${n}, updated_at = now() WHERE id = ${e}
-      `,!0):(await this.sql`
-      UPDATE files SET file_children = ${n},
-        name = ${r}, updated_at = now()
-      WHERE id = ${e} AND NOT EXISTS (
-        SELECT 1 FROM files f
-        WHERE f.file_children = ${n} AND f.name = ${r} AND f.id <> ${e}
-      )
-      RETURNING id
-    `).length===1}async updateSize(e,n){await this.sql`UPDATE files SET size = ${n}, updated_at = now() WHERE id = ${e}`}async setEncrypted(e,n){await this.sql`UPDATE files SET encrypted = ${n}, updated_at = now() WHERE id = ${e}`}async updatePrimaryEntity(e,n){await this.sql`
+      `,!0;try{return(await this.sql`
+        UPDATE files SET file_children = ${n},
+          name = ${r}, updated_at = now()
+        WHERE id = ${e} AND NOT EXISTS (
+          SELECT 1 FROM files f
+          WHERE f.file_children = ${n} AND f.name = ${r} AND f.id <> ${e}
+        )
+        RETURNING id
+      `).length===1}catch(i){if(i?.code==="23505")return!1;throw i}}async updateSize(e,n){await this.sql`UPDATE files SET size = ${n}, updated_at = now() WHERE id = ${e}`}async setEncrypted(e,n){await this.sql`UPDATE files SET encrypted = ${n}, updated_at = now() WHERE id = ${e}`}async updatePrimaryEntity(e,n){await this.sql`
       UPDATE files SET primary_entity = ${n}, updated_at = now() WHERE id = ${e}
     `}async selectVersion(e,n){return(await this.sql`
       WITH target AS (
