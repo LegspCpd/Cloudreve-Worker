@@ -24,7 +24,6 @@ import type { StoragePolicyRow } from '../db/types';
 import { bytesToBase64, base64ToBytes } from '../lib/crypto';
 import { RangeNotSatisfiable } from '../lib/errors';
 import {
-  resolveChunkSize,
   type DriverCapabilities,
   type GetSourceArgs,
   type ObjectContent,
@@ -33,7 +32,7 @@ import {
   type UploadRequest,
   type UploadSession,
   type UploadedPart,
-  alignChunkSize,
+  resolveChunkSize,
 } from './types';
 
 const OAUTH_GLOBAL = {
@@ -104,7 +103,16 @@ export class OneDriveDriver implements StorageDriver {
     // Graph 基址去掉尾部斜杠
     this.graphBase = (policy.server ?? 'https://graph.microsoft.com/v1.0').replace(/\/+$/, '');
     this.driveResource = (this.settings.od_driver || 'me/drive').replace(/^\/+|\/+$/g, '');
-    this.chunkSize = alignChunkSize(resolveChunkSize(policy.settings, 50 << 20)); // 原版默认 50MB，向上对齐 64KiB（S11）
+    // Graph 上传会话的硬性要求（createUploadSession 官方文档）：除最后一片外，
+    // 每片必须是 **320 KiB 的倍数**，不符合的片段大小「会导致提交某些文件时出错」；
+    // 且单片请求必须小于 60 MiB。320 KiB 是 64 KiB 的 5 倍，向上取整到 320 KiB
+    // 之后 AEAD 的 64 KiB 帧对齐（S11）自动满足；上限钳在 50 MiB —— 它是
+    // 320 KiB 的整数倍且安全地低于 60 MiB，管理员配了超大/非整除的 chunk_size
+    //（1 MiB、6 MiB 这类）也不会让整个上传会话卡在提交阶段。
+    const OD_CHUNK_UNIT = 320 * 1024;
+    const OD_CHUNK_MAX = 50 << 20;
+    const requestedChunk = resolveChunkSize(policy.settings, 50 << 20);
+    this.chunkSize = Math.min(OD_CHUNK_MAX, Math.ceil(requestedChunk / OD_CHUNK_UNIT) * OD_CHUNK_UNIT);
 
     let host = '';
     try {

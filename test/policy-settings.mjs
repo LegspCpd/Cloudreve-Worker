@@ -124,6 +124,54 @@ try {
 }
 
 // ---------------------------------------------------------------------------
+// T3b OneDrive 分片大小：Graph createUploadSession 硬性要求
+// （官方文档：除最后一片外每片必须是 320 KiB 的倍数，单片必须小于 60 MiB；
+//   不满足的片段大小「会导致提交某些文件时出错」。64 KiB AEAD 帧对齐由
+//   320 KiB 是 64 KiB 的 5 倍自动满足。）
+// ---------------------------------------------------------------------------
+{
+  const tmp2 = mkdtempSync(path.join(os.tmpdir(), 'polset-od-'));
+  const odBundle = path.join(tmp2, 'onedrive.mjs');
+  await esbuild.build({
+    entryPoints: [path.join(ROOT, 'src/storage/onedrive.ts')],
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node22',
+    outfile: odBundle,
+    logLevel: 'silent',
+  });
+  const { OneDriveDriver } = await import(`file://${odBundle}`);
+  const UNIT = 320 * 1024;
+  const makeOd = (chunk) =>
+    new OneDriveDriver({}, {
+      id: 2,
+      type: 'onedrive',
+      server: 'https://graph.microsoft.com/v1.0',
+      bucket_name: null,
+      access_key: null,
+      secret_key: null,
+      settings: chunk === undefined ? {} : { chunk_size: chunk },
+    });
+  check('T3b od 默认 50 MiB 且为 320 KiB 倍数', makeOd().chunkSize === 50 * 1024 * 1024);
+  check('T3b od chunk_size=1MiB 上取整到 320 KiB 倍数', makeOd(1 << 20).chunkSize === 4 * UNIT);
+  check('T3b od chunk_size=100MiB 钳到 50 MiB（< 60 MiB 且为 320 KiB 倍数）', makeOd(100 << 20).chunkSize === 50 * 1024 * 1024);
+  check('T3b od 任意配置都保持 64 KiB AEAD 帧对齐', makeOd(6 << 20).chunkSize % (64 * 1024) === 0);
+  rmSync(tmp2, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------------------
+// T3c 策略保存防护：类型变更守卫 + 驱动构造干跑（admin.ts）
+// ---------------------------------------------------------------------------
+{
+  const admin = read('src/routes/admin.ts');
+  check('T3c 有文件挂着的策略不允许换类型（否则全部下载 40044）', admin.includes('Policy type cannot be changed while it still has files'));
+  check('T3c 创建策略前干跑驱动构造（配置错误在保存时 400 暴露）', admin.includes('getStorageDriver(c.env, policyProbeRow(args))'));
+  check('T3c 更新策略前干跑合并后的最终行', admin.includes('getStorageDriver(c.env, mergedRow)'));
+  check('T3c max_size 非 finite 归 NULL（NaN 不进 SQL）', admin.includes('function toMaxSizeOrNull('));
+}
+
+// ---------------------------------------------------------------------------
 // T4 人机验证设置键（与上游 pkg/setting/provider.go 逐字对齐）
 // ---------------------------------------------------------------------------
 const defaults = read('src/settings/defaults.ts');

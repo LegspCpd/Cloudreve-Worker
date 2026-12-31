@@ -977,6 +977,31 @@ adminRoutes.get('/policy/:id', async (c) => {
  * 把策略请求体（`{policy: {...}}`，前端一定包一层）映射成仓储层的创建参数。
  * 字段名与上游 `ent.StoragePolicy` 一致。
  */
+/** max_size 归一：非数字 / 非有限值一律存 NULL，别把 NaN 塞进 SQL。 */
+function toMaxSizeOrNull(value: unknown): number | null {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** 用 create 参数拼一行「将要入库的」存储策略，供驱动构造干跑用。 */
+function policyProbeRow(args: ReturnType<typeof policyCreateArgs>): StoragePolicyRow {
+  return {
+    id: 0,
+    name: args.name,
+    type: args.type,
+    server: args.server,
+    bucket_name: args.bucketName,
+    is_private: args.isPrivate,
+    access_key: args.accessKey,
+    secret_key: args.secretKey,
+    max_size: args.maxSize,
+    dir_name_rule: args.dirNameRule,
+    file_name_rule: args.fileNameRule,
+    settings: args.settings ?? {},
+    node_id: args.nodeId,
+  } as unknown as StoragePolicyRow;
+}
+
 function policyCreateArgs(body: Record<string, unknown>, type: string) {
   return {
     name: String(body.name),
@@ -986,7 +1011,7 @@ function policyCreateArgs(body: Record<string, unknown>, type: string) {
     isPrivate: body.is_private === undefined ? null : Boolean(body.is_private),
     accessKey: (body.access_key as string) || null,
     secretKey: (body.secret_key as string) || null,
-    maxSize: body.max_size !== undefined ? Number(body.max_size) : null,
+    maxSize: body.max_size !== undefined ? toMaxSizeOrNull(body.max_size) : null,
     dirNameRule: (body.dir_name_rule as string) || null,
     fileNameRule: (body.file_name_rule as string) || null,
     settings: (body.settings as Record<string, unknown>) ?? {},
@@ -1036,7 +1061,19 @@ adminRoutes.put('/policy', async (c) => {
   }
   try {
     await assertPolicyNode(c, type, body.node_id);
-    const policy = await ctx.policies.create(policyCreateArgs(body, type));
+    const args = policyCreateArgs(body, type);
+    // 保存前用「将要入库的这一行」干跑一遍驱动构造：配置错误（缺端点/密钥、
+    // 非法 URL、节点绑定缺失）在这里以 400 暴露，而不是存进去之后让该策略
+    // 的所有文件操作在运行时集中爆掉。构造是纯解析，不发任何网络请求。
+    // （load_balance 是虚拟策略、没有驱动，跳过。）
+    if (type !== PolicyType.LoadBalance) {
+      try {
+        getStorageDriver(c.env, policyProbeRow(args));
+      } catch (e) {
+        return fail(c, e instanceof AppError ? e : new AppError(40006, e instanceof Error ? e.message : 'Invalid policy settings'));
+      }
+    }
+    const policy = await ctx.policies.create(args);
     return ok(c, policyToResponse(ctx.codec, policy));
   } catch (e) {
     return fail(c, e);
@@ -1055,9 +1092,21 @@ adminRoutes.put('/policy/:id', async (c) => {
   if (body.type !== undefined && !isSelectablePolicyType(String(body.type))) {
     return fail(c, new AppError(40006, `Policy type "${body.type}" is not supported`));
   }
+  const nextType = body.type !== undefined ? String(body.type) : policy.type;
+  // 换类型 = 换存储后端：老文件的实体 `source` 还是旧后端的键，切过去之后
+  // 全部下载都会 40044。还有文件挂着时禁止换类型（删策略有同款防护）；
+  // 空策略（刚建的、还没传过文件）随便换。
+  if (nextType !== policy.type) {
+    const [fileCount, entityCount] = await Promise.all([
+      ctx.policies.countFiles(id),
+      ctx.policies.countEntities(id),
+    ]);
+    if (fileCount > 0 || entityCount > 0) {
+      return fail(c, new AppError(40037, 'Policy type cannot be changed while it still has files'));
+    }
+  }
   if (
-    (String(body.type) === PolicyType.LoadBalance ||
-      (body.type === undefined && policy.type === PolicyType.LoadBalance)) &&
+    (nextType === PolicyType.LoadBalance || (body.type === undefined && policy.type === PolicyType.LoadBalance)) &&
     body.settings !== undefined
   ) {
     await validateLoadBalanceSettings(ctx.policies, body.settings as Record<string, unknown>);
@@ -1066,9 +1115,42 @@ adminRoutes.put('/policy/:id', async (c) => {
   try {
     await assertPolicyNode(
       c,
-      String(body.type ?? policy.type),
+      nextType,
       body.node_id !== undefined ? body.node_id : policy.node_id,
     );
+    // 与创建同款：先用「合并后的最终行」干跑一遍驱动构造，把配置错误挡在
+    // 保存之前——缺端点/密钥、非法 URL、节点绑定缺失在这里以 400 暴露，
+    // 而不是存进去之后让该策略的所有文件操作在运行时集中爆掉。构造是纯解析、
+    // 不发网络请求。load_balance 是虚拟策略、没有驱动，跳过。
+    if (nextType !== PolicyType.LoadBalance) {
+      const mergedRow: StoragePolicyRow = {
+        ...policy,
+        type: nextType,
+        server: body.server !== undefined ? ((body.server as string) || null) : policy.server,
+        bucket_name: body.bucket_name !== undefined ? ((body.bucket_name as string) || null) : policy.bucket_name,
+        access_key:
+          body.access_key !== undefined && body.access_key !== null
+            ? String(body.access_key)
+            : policy.access_key,
+        secret_key:
+          body.secret_key !== undefined && body.secret_key !== null
+            ? String(body.secret_key)
+            : policy.secret_key,
+        max_size: body.max_size !== undefined ? toMaxSizeOrNull(body.max_size) : policy.max_size,
+        settings: body.settings !== undefined ? (body.settings as StoragePolicyRow['settings']) : policy.settings,
+        node_id:
+          body.node_id !== undefined
+            ? body.node_id === null
+              ? null
+              : Number(body.node_id) || null
+            : policy.node_id,
+      };
+      try {
+        getStorageDriver(c.env, mergedRow);
+      } catch (e) {
+        return fail(c, e instanceof AppError ? e : new AppError(40006, e instanceof Error ? e.message : 'Invalid policy settings'));
+      }
+    }
     await ctx.policies.update(
       id,
       {
@@ -1077,7 +1159,7 @@ adminRoutes.put('/policy/:id', async (c) => {
         ...(body.server !== undefined ? { server: (body.server as string) || null } : {}),
         ...(body.bucket_name !== undefined ? { bucket_name: (body.bucket_name as string) || null } : {}),
         ...(body.is_private !== undefined ? { is_private: body.is_private as boolean } : {}),
-        ...(body.max_size !== undefined ? { max_size: Number(body.max_size) } : {}),
+        ...(body.max_size !== undefined ? { max_size: toMaxSizeOrNull(body.max_size) } : {}),
         ...(body.dir_name_rule !== undefined ? { dir_name_rule: body.dir_name_rule as string } : {}),
         ...(body.file_name_rule !== undefined ? { file_name_rule: body.file_name_rule as string } : {}),
         ...(body.settings !== undefined ? { settings: body.settings } : {}),
