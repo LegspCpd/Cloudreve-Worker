@@ -1931,17 +1931,24 @@ export class FileRepo {
   async rename(id: number, newName: string): Promise<boolean> {
     // 守卫并发改名：fs 层的 childByName 预检与这条 UPDATE 之间有窗口，两个
     // 并发请求把不同文件改成同名时，裸 UPDATE 会把 (file_children, name)
-    // 唯一冲突裸抛成 500。带上 NOT EXISTS 后输家改 0 行，上层转成「已存在」。
-    const rows = (await this.sql`
-      UPDATE files SET name = ${newName}, updated_at = now()
-      WHERE id = ${id} AND NOT EXISTS (
-        SELECT 1 FROM files f
-        WHERE f.file_children = (SELECT file_children FROM files WHERE id = ${id})
-          AND f.name = ${newName} AND f.id <> ${id}
-      )
-      RETURNING id
-    `) as { id: number }[];
-    return rows.length === 1;
+    // 唯一冲突裸抛成 500。两层合璧：NOT EXISTS 挡「已提交的同名」；
+    // 改不同行的两个并发请求互相看不见对方未提交的改名（MVCC 快照、行锁
+    // 互不相干），只能靠唯一索引仲裁 —— 接住 23505 转成干净的 false。
+    try {
+      const rows = (await this.sql`
+        UPDATE files SET name = ${newName}, updated_at = now()
+        WHERE id = ${id} AND NOT EXISTS (
+          SELECT 1 FROM files f
+          WHERE f.file_children = (SELECT file_children FROM files WHERE id = ${id})
+            AND f.name = ${newName} AND f.id <> ${id}
+        )
+        RETURNING id
+      `) as { id: number }[];
+      return rows.length === 1;
+    } catch (e) {
+      if ((e as { code?: unknown })?.code === '23505') return false;
+      throw e;
+    }
   }
 
   /**
@@ -2081,16 +2088,23 @@ export class FileRepo {
       `;
       return true;
     }
-    const rows = (await this.sql`
-      UPDATE files SET file_children = ${parentId},
-        name = ${newName}, updated_at = now()
-      WHERE id = ${id} AND NOT EXISTS (
-        SELECT 1 FROM files f
-        WHERE f.file_children = ${parentId} AND f.name = ${newName} AND f.id <> ${id}
-      )
-      RETURNING id
-    `) as { id: number }[];
-    return rows.length === 1;
+    // 与 rename 同理：moveOrCopy 的同名预检与这条 UPDATE 之间有窗口。
+    // NOT EXISTS 挡已提交同名，23505 挡并发同改（见 rename 注释）。
+    try {
+      const rows = (await this.sql`
+        UPDATE files SET file_children = ${parentId},
+          name = ${newName}, updated_at = now()
+        WHERE id = ${id} AND NOT EXISTS (
+          SELECT 1 FROM files f
+          WHERE f.file_children = ${parentId} AND f.name = ${newName} AND f.id <> ${id}
+        )
+        RETURNING id
+      `) as { id: number }[];
+      return rows.length === 1;
+    } catch (e) {
+      if ((e as { code?: unknown })?.code === '23505') return false;
+      throw e;
+    }
   }
 
   async updateSize(id: number, size: number): Promise<void> {
