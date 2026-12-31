@@ -1,0 +1,24 @@
+# zizmor configuration (discovered automatically for inputs under this repo).
+#
+# Every entry here is a deliberate, documented exception - anything that can be
+# fixed outright is fixed in the workflows themselves instead of being ignored.
+#
+# CI pins the scanner (pipx install zizmor==1.34.0, --no-online-audits) so the
+# local run and CI produce the same findings for this file.
+rules:
+  # `./path` self-repository calls are rejected by the pinned actionlint
+  # v1.7.12 (it does not know the `$//` syntax GitHub later added), so the two
+  # checks cannot be satisfied at the same time. `./path` stays fully supported
+  # by GitHub itself. Revisit once actionlint gains support.
+  self-repository:
+    ignore:
+      - ci.yml
+  # pr-guard-report.yml must use `workflow_run`: GitHub rejects
+  # `workflow_run` listeners on the workflow being listened to, and the report
+  # has to react to the Checks run that itself was triggered by the PR. The job
+  # only reads artifacts of the completed run and posts comments; it never
+  # checks out the PR head, so the usual `pull_request_target` hazard does not
+  # apply to this shape.
+  dangerous-triggers:
+    ignore:
+      - pr-guard-report.yml

@@ -46,8 +46,14 @@ check('T2 gate queries the Checks workflow for the triggering commit', () => {
 
 check('T3 gate passes only on completed success and fails closed otherwise', () => {
   const g = job('checks-gate');
-  assert.match(g, /if \[ "\$status" = "completed" \]/);
-  assert.match(g, /if \[ "\$conclusion" = "success" \]; then[\s\S]{0,200}?exit 0/);
+  // Aggregated over every Checks run for the commit (a manual dispatch can
+  // coexist with the push-triggered run): proceed only when all runs have
+  // completed, all successfully; any failed/cancelled run blocks the deploy.
+  assert.match(g, /all\(\.workflow_runs\[\]; \.status == "completed"\)/);
+  assert.match(g, /all\(\.workflow_runs\[\]; \(\.conclusion \/\/ ""\) == "success"\)/);
+  // The gate itself must survive transient GitHub API errors (502/429).
+  assert.match(g, /--retry 3 --retry-delay 5/);
+  assert.match(g, /Checks API error/);
   assert.match(g, /refusing to deploy/);
   assert.match(g, /Timed out waiting for Checks/);
 });

@@ -250,8 +250,12 @@ async function main() {
   deployArgs.push('--project', projectId);
   const out = cli(deployArgs);
   const deployed = parseDeployResult(out.stdout);
-  const prevId = deployed.id ? await previousProduction(projectId, deployed.id) : '';
+  // The exclusion inside previousProduction works for an empty current id too
+  // (older CLI output formats carry no id), so resolve the rollback target
+  // unconditionally instead of giving up whenever the parser missed the id.
+  const prevId = await previousProduction(projectId, deployed.id);
   console.log(`  deployed: ${deployed.url || deployed.id || '(unknown)'}`);
+  if (prevId) console.log(`  previous production deployment: ${prevId}`);
 
   const healthUrl = (process.env.VERCEL_HEALTHCHECK_URL || '').trim();
   if (SKIP_HEALTH || !healthUrl) {

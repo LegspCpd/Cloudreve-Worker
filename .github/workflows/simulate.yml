@@ -63,22 +63,34 @@ jobs:
           set -euo pipefail
           api="https://api.github.com/repos/${REPO}/actions/workflows/checks.yml/runs?head_sha=${HEAD_SHA}&per_page=30"
           for i in $(seq 1 80); do
-            resp=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "$api")
+            # Transient API failures must not crash the gate; retry within the tick.
+            if ! resp=$(curl -fsSL --retry 3 --retry-delay 5 \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" "$api" 2>/dev/null); then
+              echo "Checks API error ($i/80) - retrying"
+              sleep 15
+              continue
+            fi
             total=$(printf '%s' "$resp" | jq '.total_count')
             if [ "$total" = "0" ]; then
               echo "Checks run for ${HEAD_SHA} not created yet ($i/80)"
               sleep 15
               continue
             fi
+            # Aggregate over ALL runs for this commit (a second push or a manual
+            # dispatch can coexist with the first run): any completed non-success
+            # run skips the simulation, and it runs only when every run passed.
+            all_done=$(printf '%s' "$resp" | jq -r 'all(.workflow_runs[]; .status == "completed")')
             status=$(printf '%s' "$resp" | jq -r '.workflow_runs[0].status')
             conclusion=$(printf '%s' "$resp" | jq -r '.workflow_runs[0].conclusion // "-"')
-            echo "Checks: ${status} / ${conclusion} ($i/80)"
-            if [ "$status" = "completed" ]; then
-              if [ "$conclusion" = "success" ]; then
+            echo "Checks: ${total} run(s), newest ${status} / ${conclusion} ($i/80)"
+            if [ "$all_done" = "true" ]; then
+              all_success=$(printf '%s' "$resp" | jq -r 'all(.workflow_runs[]; (.conclusion // "") == "success")')
+              if [ "$all_success" = "true" ]; then
                 echo "Checks passed - running the runtime simulation"
                 echo "ready=yes" >> "$GITHUB_OUTPUT"
               else
-                echo "Checks concluded '${conclusion}'; skipping the runtime simulation"
+                echo "Checks concluded non-success; skipping the runtime simulation"
                 echo "ready=no" >> "$GITHUB_OUTPUT"
               fi
               exit 0

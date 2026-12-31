@@ -81,23 +81,39 @@ jobs:
           set -euo pipefail
           api="https://api.github.com/repos/${REPO}/actions/workflows/checks.yml/runs?head_sha=${HEAD_SHA}&per_page=30"
           for i in $(seq 1 100); do
-            resp=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "$api")
+            # A transient API failure (502/429) must not fail the gate itself:
+            # retry within the same tick and keep the remaining budget.
+            if ! resp=$(curl -fsSL --retry 3 --retry-delay 5 \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" "$api" 2>/dev/null); then
+              echo "Checks API error ($i/100) - retrying"
+              sleep 15
+              continue
+            fi
             total=$(printf '%s' "$resp" | jq '.total_count')
             if [ "$total" = "0" ]; then
               echo "Checks run for ${HEAD_SHA} not created yet ($i/100)"
               sleep 15
               continue
             fi
+            # Aggregate over ALL runs for this exact commit. A manual
+            # workflow_dispatch can coexist with the push-triggered run; taking
+            # only the newest record would let a queued run mask a failed one
+            # (or the reverse). Fail closed: any completed non-success run
+            # blocks the deploy, and the deploy proceeds only when every run
+            # for this commit has completed successfully.
+            all_done=$(printf '%s' "$resp" | jq -r 'all(.workflow_runs[]; .status == "completed")')
+            run_id=$(printf '%s' "$resp" | jq -r '.workflow_runs[0].id')
             status=$(printf '%s' "$resp" | jq -r '.workflow_runs[0].status')
             conclusion=$(printf '%s' "$resp" | jq -r '.workflow_runs[0].conclusion // "-"')
-            run_id=$(printf '%s' "$resp" | jq -r '.workflow_runs[0].id')
-            echo "Checks run ${run_id}: ${status} / ${conclusion} ($i/100)"
-            if [ "$status" = "completed" ]; then
-              if [ "$conclusion" = "success" ]; then
+            echo "Checks runs: ${total} for ${HEAD_SHA} (newest ${run_id}: ${status}/${conclusion}) ($i/100)"
+            if [ "$all_done" = "true" ]; then
+              all_success=$(printf '%s' "$resp" | jq -r 'all(.workflow_runs[]; (.conclusion // "") == "success")')
+              if [ "$all_success" = "true" ]; then
                 echo "Checks passed - deployment allowed"
                 exit 0
               fi
-              echo "::error::Checks concluded '${conclusion}' for ${HEAD_SHA}; refusing to deploy"
+              echo "::error::Checks concluded non-success for ${HEAD_SHA}; refusing to deploy"
               # Print why Checks failed (failed jobs, failed steps, error lines)
               # so the gate log and the failure issue carry the real cause.
               node scripts/ci/checks-report.mjs "$run_id" || true
@@ -127,7 +143,11 @@ jobs:
     # download the bundle falls back to a source build - slower, but correct.
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     uses: ./.github/workflows/build-frontend.yml
-    secrets: inherit
+    # Explicit pass-through instead of `secrets: inherit`: the callee only uses
+    # GITHUB_TOKEN (release publish), so forwarding everything would leak
+    # unrelated deployment secrets into the frontend build job.
+    secrets:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   # ---------------------------------------------------------------------------
   # 2. Cloud function artifact

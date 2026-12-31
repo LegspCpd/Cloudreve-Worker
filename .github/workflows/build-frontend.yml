@@ -27,6 +27,13 @@ on:
   # No separate push trigger: a frontend change already triggers ci.yml, which
   # calls here. Triggering on both paths would check the same fingerprint twice.
   workflow_call:
+    # The caller passes only GITHUB_TOKEN explicitly (no `secrets: inherit`):
+    # this workflow only talks to the Releases API, and forwarding unrelated
+    # deployment secrets into the frontend build would widen the blast radius.
+    secrets:
+      GITHUB_TOKEN:
+        description: GitHub token for the release publish/prune job
+        required: true
 
 permissions:
   contents: read # only the publish job elevates to write
@@ -249,7 +256,10 @@ jobs:
         run: |
           set -euo pipefail
           # gh release list is newest-first by created_at; skip the first 3.
-          OLD=$(gh release list --repo "${{ github.repository }}" --limit 100 \
+          # gh pages through the releases API, so --limit 1000 covers the whole
+          # history: capping the list at 100 would strand every release past
+          # the cap forever (each one is ~540 MB of bundles).
+          OLD=$(gh release list --repo "${{ github.repository }}" --limit 1000 \
                   --exclude-drafts --json tagName \
                   --jq '.[3:][] | select(.tagName | startswith("frontend-")) | .tagName')
           if [ -z "$OLD" ]; then
