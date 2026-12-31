@@ -225,10 +225,14 @@ if (process.env.INCLUDE_PG === '1') {
       [...pair].sort().join(',') === 'duplicate,ok' && Number(st.storage) === 500 && st.links === 1,
       JSON.stringify({ pair, st }));
 
+    // Two calls of release([200]) on a two-reference entity drop the count
+    // once per call: the first lands on 1 (not returned), the second on 0
+    // (returned). Exactly one zero-return, final count 0.
     const rel = await Promise.all([repo.release([200]), repo.release([200])]);
     const [rc] = await pg`SELECT reference_count AS rc FROM entities WHERE id=200`;
-    check('concurrent releases drop the count exactly once per link',
-      rel.filter((rows) => rows.length === 1).length === 2 && Number(rc.rc) === 0, 'rc=' + rc.rc);
+    check('two concurrent decrements leave exactly one zero-return and count 0',
+      rel.filter((rows) => rows.length === 1).length === 1 && Number(rc.rc) === 0,
+      JSON.stringify({ rel, rc }));
 
     await pg`UPDATE entities SET reference_count=1 WHERE id=200`;
     const rel1 = await Promise.all([repo.release([200]), repo.release([200])]);
