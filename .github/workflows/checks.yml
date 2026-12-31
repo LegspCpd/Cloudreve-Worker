@@ -1194,7 +1194,25 @@ jobs:
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add scripts/fetch-frontend.mjs
           git commit -q -m "chore: sync upstream frontend ${OLD:0:7} -> ${NEW:0:7}"
-          git push origin main
+          # main grows [skip ci] artifact-sync commits on nearly every push, so
+          # a plain push from this scheduled run is routinely non-fast-forward.
+          # Retry with a rebase like ci.yml's artifact sync does, or the whole
+          # sync round is silently lost until the next 3-day window.
+          pushed=0
+          for attempt in 1 2 3; do
+            if git push origin main; then
+              pushed=1
+              break
+            fi
+            echo "push rejected (attempt $attempt) - rebasing and retrying"
+            git fetch origin main
+            git rebase origin/main || { git rebase --abort; git reset --hard origin/main; exit 1; }
+            sleep 5
+          done
+          if [ "$pushed" != "1" ]; then
+            echo "::error::sync-frontend push failed after 3 attempts"
+            exit 1
+          fi
           echo "New pin committed; the push triggers ci.yml and Checks"
 
       - name: Result
