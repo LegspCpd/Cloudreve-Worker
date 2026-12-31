@@ -309,10 +309,19 @@ async function main() {
     const log = await makers.deployments
       .getLog({ projectId: project.projectId, deploymentId: deployed.deploymentId })
       .catch(() => null);
+    if (log?.logUrl) console.log(`  build log: ${log.logUrl}`);
+    // The builder log is a plain-JSON-line document at a public URL. Surface
+    // its tail and stage timings here: statuses like `Timeout` otherwise hide
+    // which platform stage stalled (e.g. the storage upload) and for how long.
+    await printBuilderLogTail(log?.logUrl);
+    const hint =
+      String(deployed.status).toLowerCase() === 'timeout'
+        ? '  hint: the builder stage stalled with no output; the stages line above shows which one. The previous deployment stays live - retrying the job is safe.'
+        : '';
     die(
       `deployment did not succeed: ${deployed.status} (exit ${deployed.code ?? '?'})` +
-        (log?.logUrl ? `\n  build log: ${log.logUrl}` : '') +
-        (previousId ? `\n  previous production deployment ${previousId} remains live` : ''),
+        (previousId ? `\n  previous production deployment ${previousId} remains live` : '') +
+        (hint ? `\n${hint}` : ''),
     );
   }
   console.log(`deployed ${deployed.deploymentId}`);
@@ -382,6 +391,69 @@ function countFiles(dir) {
     else n++;
   }
   return n;
+}
+
+/**
+ * Print the tail of the EdgeOne builder log plus a compact stage summary.
+ *
+ * The log is one JSON object per line: `{"t":"i","ls":[[ts,"text"],...]}` for
+ * output lines, `{"eot":1}` at the end, and a line whose embedded `ciTiming`
+ * (or a trailing TIMING_V1 payload) carries the per-stage summary
+ * `{Stages:[{Id,Status,DurationMs}]}`. No authentication is needed.
+ */
+async function printBuilderLogTail(logUrl) {
+  if (!logUrl) return;
+  try {
+    const res = await fetch(logUrl, { signal: AbortSignal.timeout(20_000) });
+    if (!res.ok) {
+      console.log(`  builder log: HTTP ${res.status} at ${logUrl}`);
+      return;
+    }
+    const text = [];
+    let stages = null;
+    for (const line of (await res.text()).split('\n')) {
+      if (!line.trim()) continue;
+      let json;
+      try {
+        json = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      for (const item of json.ls ?? []) {
+        // Strip the "[CI][dp...] " prefix before filtering: the per-stage
+        // TIMING_V1 markers only start with that token after the prefix.
+        const t = String(item?.[1] ?? '').replace(/^\[CI\]\[dp[^\]]*\]\s*/, '');
+        if (!t || t.startsWith('TIMING_V1')) continue;
+        text.push(t);
+      }
+      if (json.ciTiming?.Stages) stages = json.ciTiming.Stages;
+      else {
+        // Fallback: a TIMING_V1 line with Kind=summary carries the same payload.
+        for (const item of json.ls ?? []) {
+          const m = /"Kind":"summary"/.exec(String(item?.[1] ?? ''));
+          if (!m) continue;
+          try {
+            stages = JSON.parse(String(item[1]).slice(m.index)).Stages ?? stages;
+          } catch {
+            /* keep whatever we have */
+          }
+        }
+      }
+    }
+    if (stages) {
+      const compact = stages
+        .map((s) => `${s.Id}:${s.Status}${s.DurationMs ? ` ${(s.DurationMs / 1000).toFixed(1)}s` : ''}`)
+        .join(' | ');
+      console.log(`  builder stages: ${compact}`);
+    }
+    const tail = text.slice(-40);
+    if (tail.length > 0) {
+      console.log('  builder log tail:');
+      for (const t of tail) console.log(`    ${t.slice(0, 300)}`);
+    }
+  } catch (e) {
+    console.log(`  builder log fetch failed: ${e?.message || e} (url: ${logUrl})`);
+  }
 }
 
 main().catch((e) => die(e instanceof Error ? `${e.message}\n${e.stack ?? ''}` : String(e)));
