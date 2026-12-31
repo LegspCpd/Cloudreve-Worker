@@ -5,7 +5,7 @@ name: Build Frontend
 # all three bundles attached:
 #   cloudflare  full patches + _headers + blank-screen self-heal (CF Workers default)
 #   universal   frontend source patches only, no CF-specific _headers / self-heal (EdgeOne, ESA)
-#   vanilla     upstream 092c1f54 untouched, no patches (reference / rollback)
+#   vanilla     upstream cfa94b3 untouched, no patches (reference / rollback)
 #
 # Why not keep appending to a single frontend-assets release: it accumulated
 # 40+ historical bundles and 500+ MB, with no clear latest version and no clean

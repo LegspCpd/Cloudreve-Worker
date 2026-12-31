@@ -125,9 +125,9 @@ File management (upload/download, move/copy, rename, delete, recycle bin), share
 
 **Pro group / site switches (aligned with Cloudreve Pro):** group-level `share_free` (group members bypass paid-share purchase), `esclate_anonymity` (allow granting write permission to anonymous visitors), `folder_direct_link` (folder direct links), `migrate_policy` (storage policy migration), `allowed_nodes` / `allow_select_node` (task node allowlist / node selection), `default_pinned` (default pinned shares), `compress_size` / `decompress_size` (archive size caps); site-level `default_symbolics` (initial share shortcuts for new users), `app_feedback` / `app_forum`, announcement. Custom property `user` type, email templates, audit events, SSO, VAS/credits/products/gift codes and the load-balance policy are all wired up.
 
-Writable shares and whitelists are **backend + API only**: the "allow guest upload and editing" switch in share settings exists, but the write buttons on the share page are blocked by two `owned` checks in the official frontend; the whitelist has no settings UI at all. To wire up the UI, see [`patches-optional/`](patches-optional/README.md), which spells out the two lines to change.
+Writable-share buttons and the whitelist UI ship via `frontend-patches` (the `useActionDisplayOpt` patch removes the two `owned` hardcodings in the official frontend and switches the write buttons to backend capability flags); [`patches-optional/`](patches-optional/README.md) keeps the old unsynthesized draft backups.
 
-**Aligned with upstream `4.20.0` (2026-12-11, `4ed77c12`)**: all features and fixes from 4.15 ~ 4.20 are merged, covering all 24 commits in this upstream release. Frontend baseline synced to `092c1f54`.
+**Aligned with upstream `4.20.0` (2026-12-11, `4ed77c12`)**: all features and fixes from 4.15 ~ 4.20 are merged, covering all 24 commits in this upstream release. Frontend baseline is `cfa94b3` (since 2026-12-25, one commit ahead of the 4.20.0 submodule: Milkdown 7.26.1; the Sync upstream frontend job in CI follows upstream every 3 days).
 
 | Category | Aligned behavior |
 |---|---|

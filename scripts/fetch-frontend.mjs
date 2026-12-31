@@ -36,7 +36,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
  *               EdgeOne 在 edgeone.json 里自己声明了 /assets/* 缓存，ESA 也是
  *               自己的静态配置；CF 那套自愈是治 SPA fallback 回 200 HTML 的坑，
  *               别的平台没这毛病，带过去只会多一次无意义的 6s 定时检查。
- *   vanilla     纯上游 092c1f54，一个补丁都不叠（对照/回滚用）。
+ *   vanilla     纯上游 cfa94b3，一个补丁都不叠（对照/回滚用）。
  *
  * 本地开发默认 cloudflare；CI 的 build-frontend 工作流显式传三个值。
  */
