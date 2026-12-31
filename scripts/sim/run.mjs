@@ -26,7 +26,7 @@
  *   SIM_PORT_BASE                                              first port (default 8790)
  */
 import { randomBytes } from 'node:crypto';
-import { existsSync, readdirSync } from 'node:fs';
+import { readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import postgres from 'postgres';
@@ -38,6 +38,15 @@ import { startVercel } from './servers/vercel.mjs';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const ALL_PLATFORMS = ['cf', 'edgeone', 'vercel'];
 const PORTS = { cf: 1, edgeone: 2, vercel: 3 };
+
+/** Probe once inside try/catch instead of existsSync-then-act (no TOCTOU window). */
+function isFile(p) {
+  try {
+    return statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
 
 function parseArgs(argv) {
   const out = { artifacts: 'sim-artifacts', platforms: ALL_PLATFORMS, verbose: false };
@@ -76,7 +85,6 @@ function buildDbUrl(database) {
 
 function findArtifactRoots(baseDir) {
   const found = { edgeone: process.env.SIM_EDGEONE_ROOT || null, vercel: process.env.SIM_VERCEL_ROOT || null };
-  if (!existsSync(baseDir)) return found;
   const walk = (dir, depth) => {
     if (depth > 3 || (found.edgeone && found.vercel)) return;
     let entries;
@@ -85,7 +93,7 @@ function findArtifactRoots(baseDir) {
     } catch {
       return;
     }
-    if (!found.vercel && existsSync(path.join(dir, '.vercel', 'output', 'config.json'))) found.vercel = dir;
+    if (!found.vercel && isFile(path.join(dir, '.vercel', 'output', 'config.json'))) found.vercel = dir;
     if (!found.edgeone && looksLikeEdgeOneRoot(dir)) found.edgeone = dir;
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;

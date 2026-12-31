@@ -17,16 +17,25 @@
  * deployment, minus the Cloudflare-only `_headers` file.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 const STATIC_EXCLUDE = new Set(['cloud-functions', 'edgeone.json', 'package.json']);
 
+/** Probe once inside try/catch instead of existsSync-then-act (no TOCTOU window). */
+function isFile(p) {
+  try {
+    return statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function ensureFrontend(repoRoot, edgeoneRoot, log) {
   const target = path.join(repoRoot, 'frontend');
-  if (existsSync(path.join(target, 'index.html'))) return;
-  if (!edgeoneRoot || !existsSync(path.join(edgeoneRoot, 'index.html'))) {
+  if (isFile(path.join(target, 'index.html'))) return;
+  if (!edgeoneRoot || !isFile(path.join(edgeoneRoot, 'index.html'))) {
     throw new Error(
       'frontend/ is absent and no edgeone-publish artifact is available to supply the static assets',
     );
@@ -37,21 +46,26 @@ function ensureFrontend(repoRoot, edgeoneRoot, log) {
     if (STATIC_EXCLUDE.has(entry)) continue;
     cpSync(path.join(edgeoneRoot, entry), path.join(target, entry), { recursive: true });
   }
-  if (!existsSync(path.join(target, 'index.html'))) {
+  if (!isFile(path.join(target, 'index.html'))) {
     throw new Error('seeding frontend/ from the artifact did not produce index.html');
   }
 }
 
 export async function startCloudflare({ repoRoot, port, env, edgeoneRoot, log = () => {} }) {
   const wranglerBin = path.join(repoRoot, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
-  if (!existsSync(wranglerBin)) {
+  if (!isFile(wranglerBin)) {
     throw new Error(`wrangler is not installed at ${wranglerBin} (run npm ci first)`);
   }
   ensureFrontend(repoRoot, edgeoneRoot, log);
 
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'cre-sim-cf-'));
   const devVarsPath = path.join(repoRoot, '.dev.vars');
-  const previousDevVars = existsSync(devVarsPath) ? readFileSync(devVarsPath, 'utf8') : null;
+  let previousDevVars = null;
+  try {
+    previousDevVars = readFileSync(devVarsPath, 'utf8');
+  } catch {
+    previousDevVars = null;
+  }
   const lines = [];
   for (const [key, value] of Object.entries(env)) {
     const v = String(value);
@@ -153,7 +167,7 @@ export async function startCloudflare({ repoRoot, port, env, edgeoneRoot, log = 
       try {
         // Restore whatever the developer had locally; delete only what we wrote.
         if (previousDevVars !== null) writeFileSync(devVarsPath, previousDevVars, 'utf8');
-        else if (existsSync(devVarsPath)) rmSync(devVarsPath, { force: true });
+        else rmSync(devVarsPath, { force: true });
       } catch {
         /* best effort */
       }

@@ -1,7 +1,9 @@
 name: Build & Deploy
 
 # One pipeline runs end to end: frontend bundle -> cloud function artifact ->
-# build + artifact verification -> deploy -> post-deploy probe -> aftermath.
+# build + artifact verification -> deploy -> post-deploy probe -> runtime
+# simulation (emulated CF / EdgeOne / Vercel runtimes on a local PostgreSQL)
+# -> aftermath.
 # Pure functional tests live in checks.yml - no build, no release there; the two run in parallel.
 #
 # The artifact sync comes first so that no second pipeline ever appends commits to main:
@@ -785,6 +787,30 @@ jobs:
           VERCEL_RESEND_FROM: ${{ secrets.VERCEL_RESEND_FROM || vars.VERCEL_RESEND_FROM }}
           VERCEL_OPEN_VIP: ${{ secrets.VERCEL_OPEN_VIP || vars.VERCEL_OPEN_VIP }}
         run: node scripts/deploy-vercel.mjs
+
+  # ---------------------------------------------------------------------------
+  # 5b. Runtime simulation (last stage of the pipeline)
+  #
+  # Boots the built edgeone-publish / vercel-publish artifacts on emulated
+  # production runtimes (Cloudflare Workers via wrangler dev, the EdgeOne Pages
+  # static layer + cloud function, the Vercel Build Output route table + Node
+  # function), each against its own fresh local PostgreSQL, and runs one shared
+  # HTTP scenario suite plus per-platform diagnostics on every one of them.
+  # Ordered after the deploy jobs on main; on pull_request runs (deploys
+  # skipped) it waits for the Checks workflow to conclude for this commit.
+  # ---------------------------------------------------------------------------
+  simulate:
+    name: Runtime simulation
+    needs: [checks-gate, frontend, artifact, artifact-pr, build, deploy-cloudflare, deploy-edgeone, deploy-vercel]
+    if: >-
+      always() &&
+      (needs.artifact.result == 'success' || needs.artifact-pr.result == 'success') &&
+      needs.build.result == 'success' &&
+      (needs.checks-gate.result == 'success' || needs.checks-gate.result == 'skipped') &&
+      (needs.deploy-cloudflare.result == 'success' || needs.deploy-cloudflare.result == 'skipped') &&
+      (needs.deploy-edgeone.result == 'success' || needs.deploy-edgeone.result == 'skipped') &&
+      (needs.deploy-vercel.result == 'success' || needs.deploy-vercel.result == 'skipped')
+    uses: ./.github/workflows/simulate.yml
 
   # ---------------------------------------------------------------------------
   # 6. Aftermath (main push / dispatch only)

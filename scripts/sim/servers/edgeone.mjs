@@ -17,7 +17,7 @@
  * globals missing.
  */
 import { createServer } from 'node:http';
-import { readFile, stat } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -97,14 +97,15 @@ export async function startEdgeOne({ root, port, env, log = () => {} }) {
         const rel = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '');
         const target = path.resolve(root, rel);
         if (target === root || target.startsWith(root + path.sep)) {
-          let info = null;
+          // Read first, decide after: no stat-then-read race window. A directory
+          // or a file that vanishes between resolve and open both land here.
+          let body = null;
           try {
-            info = await stat(target);
+            body = await readFile(target);
           } catch {
-            info = null;
+            body = null;
           }
-          if (info?.isFile()) {
-            const body = await readFile(target);
+          if (body !== null) {
             const headers = {
               'content-type': MIME[path.extname(target).toLowerCase()] ?? 'application/octet-stream',
               'content-length': String(body.byteLength),

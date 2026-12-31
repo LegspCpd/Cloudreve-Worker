@@ -9,11 +9,12 @@
 #   Vercel             : Build Output API v3 route table + Node function
 #                        (vercel-publish/.vercel/output)
 #
-# It runs last: only after "Build & Deploy" finished successfully (which on
-# main has already passed the Checks gate) and, for pull requests, after the
-# Checks workflow for the same commit concluded green. It reuses the exact
-# artifacts that run built (edgeone-publish / vercel-publish) instead of
-# rebuilding, so the simulation tests what would be (or was) deployed.
+# Reusable workflow, called by ci.yml ("Build & Deploy") as the last stage of
+# the pipeline: after the artifacts and build succeeded and the deploy jobs
+# finished (skipped on pull_request runs, where nothing is deployed). It reuses
+# the artifacts that this same run built (edgeone-publish / vercel-publish)
+# instead of rebuilding, so the simulation tests exactly what was built for
+# deployment.
 #
 # Repository secrets: none required. The simulated deployments connect to a
 # throwaway local PostgreSQL with test-only credentials, and every run creates
@@ -22,32 +23,28 @@
 name: Runtime Simulation
 
 on:
-  workflow_run:
-    workflows: ['Build & Deploy']
-    types: [completed]
+  workflow_call:
 
 permissions:
   contents: read
-  actions: read
 
+# The caller (ci.yml) already serializes runs per ref; keep a group anyway so
+# the callee can never stack two simulations on one ref.
 concurrency:
-  group: runtime-simulation-${{ github.event.workflow_run.head_sha }}
-  cancel-in-progress: true
+  group: runtime-simulation-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   # ---------------------------------------------------------------------------
-  # 0. Wait for Checks on the same commit.
+  # 0. Wait for Checks on this commit.
   #
-  # On pushes to main the Build & Deploy deploy jobs already gate on Checks, so
-  # the run is normally complete here. On pull_request runs Build & Deploy only
-  # builds and can finish before Checks; poll until it concludes and skip the
-  # simulation when it did not pass.
+  # On pushes to main the checks-gate job in ci.yml has already required a
+  # successful Checks run, so this returns immediately. On pull_request runs
+  # Build & Deploy only builds and can finish before Checks; poll until it
+  # concludes and skip the simulation when it did not pass.
   # ---------------------------------------------------------------------------
   gate:
     name: Gate on Checks
-    if: >-
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 35
     permissions:
@@ -58,7 +55,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
-      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      HEAD_SHA: ${{ github.sha }}
     steps:
       - name: Require a successful Checks run for this commit
         id: checks
@@ -127,10 +124,11 @@ jobs:
       SIM_ADMIN_EMAIL: admin@sim.example.com
       SIM_ADMIN_PASSWORD: Sim-Admin-Pass-1234
     steps:
+      # Default ref = this run's commit: the same commit the artifacts below
+      # were built from. pull_request events run PR-provided code, so the token
+      # stays read-only and no repository secret is passed to the jobs.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # Same commit that Build & Deploy built and deployed.
-          ref: ${{ github.event.workflow_run.head_sha }}
           persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
@@ -141,21 +139,19 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Download EdgeOne publish artifact from the triggering run
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8 (cross-run download)
+      # Same-run artifact download (no run-id / cross-run token): the artifacts
+      # were uploaded by the build job of this very pipeline.
+      - name: Download EdgeOne publish artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          run-id: ${{ github.event.workflow_run.id }}
           name: edgeone-publish
           path: sim-artifacts/edgeone-publish
-          github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Download Vercel publish artifact from the triggering run
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8 (cross-run download)
+      - name: Download Vercel publish artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          run-id: ${{ github.event.workflow_run.id }}
           name: vercel-publish
           path: sim-artifacts/vercel-publish
-          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Run the runtime simulations
         run: npm run sim:runtime -- --artifacts sim-artifacts

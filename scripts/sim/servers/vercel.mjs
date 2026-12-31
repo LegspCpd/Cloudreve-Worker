@@ -18,7 +18,7 @@
  * bindings), so env is applied there before the bundle is imported.
  */
 import { createServer } from 'node:http';
-import { readFile, stat } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -98,14 +98,15 @@ export async function startVercel({ root, port, env, log = () => {} }) {
     if (rel === '' || rel.endsWith('/')) rel += 'index.html';
     const target = path.resolve(staticRoot, rel);
     if (target !== staticRoot && !target.startsWith(staticRoot + path.sep)) return false;
-    let info = null;
+    // Read first, decide after: no stat-then-read race window. A directory or a
+    // file that vanishes between resolve and open both land in the catch.
+    let body = null;
     try {
-      info = await stat(target);
+      body = await readFile(target);
     } catch {
-      info = null;
+      body = null;
     }
-    if (!info?.isFile()) return false;
-    const body = await readFile(target);
+    if (body === null) return false;
     res.writeHead(200, {
       'content-type': MIME[path.extname(target).toLowerCase()] ?? 'application/octet-stream',
       'content-length': String(body.byteLength),
