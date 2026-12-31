@@ -23,7 +23,6 @@ import { parseSettingBool } from '../lib/settingValues';
 import { FileType } from '../lib/boolset';
 import {
   decryptStream,
-  importCtrKey,
   incrementCounter,
   sliceCipherStream,
   deriveFileMasterKeys,
