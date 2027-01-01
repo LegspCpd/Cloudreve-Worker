@@ -10,8 +10,10 @@
  *   1. static / SPA serving and the missing-asset 404 rule
  *   2. anonymous API envelopes and the public config contract
  *   3. cold-start bootstrap (migrations + settings seed) and the env admin
- *   4. authenticated flow: file CRUD, settings read/write with immediate cache
- *      invalidation, registration toggle, second-user session, logout
+ *   4. authenticated flow: file CRUD, share roundtrip (create -> anonymous
+ *      info/listing -> delete), recycle bin (trash list -> restore), WebDAV
+ *      account + PROPFIND/MKCOL/DELETE, settings read/write with immediate
+ *      cache invalidation, registration toggle, second-user session, logout
  *   5. admin diagnostics (kv-status / db-status / edge-cache-status) whose
  *      payloads the caller asserts per platform
  *
@@ -265,6 +267,54 @@ export async function runSuite({ base, adminEmail, adminPassword, tag, log = () 
     envelope('file list', r, { needData: false });
     check('file list: new folder visible', objects.some((o) => o?.name === folder), JSON.stringify(objects).slice(0, 200));
   }
+
+  // Share roundtrip: create -> anonymous info -> anonymous directory listing
+  // -> delete; proves the share navigator visit path on every runtime.
+  const shareCreate = await req('PUT', '/api/v4/share', {
+    token: adminToken,
+    body: { uri: `cloudreve://my/${folder}` },
+  });
+  let shareHash = '';
+  if (envelope('share create', shareCreate)) {
+    const shareUrl = typeof shareCreate.json.data === 'string' ? shareCreate.json.data : '';
+    shareHash = /\/s\/([^/?#]+)/.exec(shareUrl)?.[1] ?? '';
+    check('share create: response is a share URL with a hashid', shareHash.length > 0, shareUrl.slice(0, 120));
+  }
+  if (shareHash) {
+    const shareInfo = await req('GET', `/api/v4/share/info/${encodeURIComponent(shareHash)}`);
+    if (envelope('share info (anonymous)', shareInfo)) {
+      check(
+        'share info: anonymous visitor sees the shared folder name, unlocked, not expired',
+        shareInfo.json.data?.name === folder &&
+          shareInfo.json.data?.unlocked === true &&
+          shareInfo.json.data?.expired === false,
+        JSON.stringify(shareInfo.json.data)?.slice(0, 160),
+      );
+    }
+    const shareTree = await req(
+      'GET',
+      `/api/v4/file?uri=${encodeURIComponent(`cloudreve://${shareHash}@share`)}&page=0&page_size=50`,
+    );
+    if (envelope('share directory listing (anonymous)', shareTree, { needData: false })) {
+      const objs = shareTree.json.data?.objects ?? shareTree.json.data?.files ?? [];
+      check(
+        'share directory listing: envelope carries an object list',
+        Array.isArray(objs),
+        JSON.stringify(shareTree.json.data)?.slice(0, 120),
+      );
+    }
+    envelope(
+      'share delete',
+      await req('DELETE', `/api/v4/share/${encodeURIComponent(shareHash)}`, { token: adminToken }),
+      { needData: false },
+    );
+    const shareClosed = await req('GET', `/api/v4/share/info/${encodeURIComponent(shareHash)}`);
+    check(
+      'share info after delete: rejected with a non-zero envelope',
+      shareClosed.json !== null && shareClosed.json.code !== 0,
+      `status=${shareClosed.status} body=${shareClosed.text.slice(0, 120)}`,
+    );
+  }
   envelope(
     'file/rename',
     await req('POST', '/api/v4/file/rename', {
@@ -294,6 +344,97 @@ export async function runSuite({ base, adminEmail, adminPassword, tag, log = () 
     const { r, objects } = await listMy();
     envelope('file list after delete', r, { needData: false });
     check('file delete: folder no longer listed', !objects.some((o) => o?.name === `${folder}-r`), JSON.stringify(objects).slice(0, 200));
+  }
+
+  // Recycle bin roundtrip: the deleted folder is listed under trash with a
+  // trash path, restore brings it back to the personal space, then clean up.
+  const trashList = await req(
+    'GET',
+    `/api/v4/file?uri=${encodeURIComponent('cloudreve://trash/')}&page=0&page_size=100`,
+    { token: adminToken },
+  );
+  let trashItem = null;
+  if (envelope('trash list', trashList)) {
+    const objects = trashList.json.data?.objects ?? trashList.json.data?.files ?? [];
+    trashItem =
+      objects.find((o) => o?.name === `${folder}-r`) ??
+      objects.find((o) => typeof o?.path === 'string' && o.path.startsWith('cloudreve://trash/')) ??
+      null;
+    check(
+      'trash list: deleted folder appears with a trash path',
+      Boolean(trashItem) &&
+        typeof trashItem.path === 'string' &&
+        trashItem.path.startsWith('cloudreve://trash/'),
+      JSON.stringify(objects).slice(0, 200),
+    );
+  }
+  if (trashItem?.path) {
+    envelope(
+      'file restore',
+      await req('POST', '/api/v4/file/restore', { token: adminToken, body: { uris: [trashItem.path] } }),
+      { needData: false },
+    );
+    const { r: afterRestore, objects: restored } = await listMy();
+    envelope('file list after restore', afterRestore, { needData: false });
+    check(
+      'file restore: folder is back in the personal space',
+      restored.some((o) => o?.name === `${folder}-r`),
+      JSON.stringify(restored).slice(0, 200),
+    );
+    envelope(
+      'file delete after restore',
+      await req('DELETE', '/api/v4/file', {
+        token: adminToken,
+        body: { uris: [`cloudreve://my/${folder}-r`] },
+      }),
+      { needData: false },
+    );
+  }
+
+  // WebDAV: create an account (server-generated password), PROPFIND the root
+  // with Basic auth (username = account email, password = generated value),
+  // MKCOL a collection, see it through the JSON API, DELETE it, drop the
+  // account.
+  const davCreate = await req('PUT', '/api/v4/devices/dav', {
+    token: adminToken,
+    body: { name: `sim-dav-${tag}`, uri: 'cloudreve://my' },
+  });
+  if (envelope('dav account create', davCreate)) {
+    const davId = davCreate.json.data?.id;
+    const davPassword = davCreate.json.data?.password;
+    check(
+      'dav account create: id and one-time password returned',
+      typeof davId === 'string' &&
+        davId.length > 0 &&
+        typeof davPassword === 'string' &&
+        davPassword.length > 0,
+      JSON.stringify({ id: davId, passwordIssued: typeof davPassword === 'string' }),
+    );
+    if (typeof davId === 'string' && typeof davPassword === 'string') {
+      const basic = `Basic ${Buffer.from(`${adminEmail}:${davPassword}`).toString('base64')}`;
+      const propfind = await req('PROPFIND', '/dav/', { headers: { authorization: basic, depth: '1' } });
+      check(
+        'WebDAV PROPFIND: 207 multistatus for the authenticated account root',
+        propfind.status === 207 && propfind.text.includes('multistatus'),
+        `status=${propfind.status} body=${propfind.text.slice(0, 120)}`,
+      );
+      const davDir = `sim-dav-${tag}`;
+      const mkcol = await req('MKCOL', `/dav/${davDir}/`, { headers: { authorization: basic } });
+      check('WebDAV MKCOL: 201 created under the account root', mkcol.status === 201, `status=${mkcol.status}`);
+      const afterDav = await listMy();
+      check(
+        'WebDAV MKCOL: folder visible through the JSON API',
+        afterDav.objects.some((o) => o?.name === davDir),
+        JSON.stringify(afterDav.objects).slice(0, 200),
+      );
+      const davDel = await req('DELETE', `/dav/${davDir}/`, { headers: { authorization: basic } });
+      check('WebDAV DELETE: removing the collection answers 204', davDel.status === 204, `status=${davDel.status}`);
+      envelope(
+        'dav account delete',
+        await req('DELETE', `/api/v4/devices/dav/${encodeURIComponent(davId)}`, { token: adminToken }),
+        { needData: false },
+      );
+    }
   }
 
   // ---------- 4. settings, cache invalidation, registration ----------

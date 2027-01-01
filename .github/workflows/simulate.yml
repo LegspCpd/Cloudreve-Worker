@@ -55,50 +55,24 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
-      HEAD_SHA: ${{ github.sha }}
+      # On pull_request events github.sha is the synthetic merge commit, but
+      # the Checks run records the PR head sha - polling the merge sha finds
+      # zero runs and the gate sits until timeout, silently skipping the
+      # simulation on every PR. Prefer the PR head sha when present.
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
+      # The gate runs scripts/ci/await-checks.mjs from the repo, so the
+      # workspace needs the checkout even though this job only polls the API.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
       - name: Require a successful Checks run for this commit
         id: checks
-        run: |
-          set -euo pipefail
-          api="https://api.github.com/repos/${REPO}/actions/workflows/checks.yml/runs?head_sha=${HEAD_SHA}&per_page=30"
-          for i in $(seq 1 80); do
-            # Transient API failures must not crash the gate; retry within the tick.
-            if ! resp=$(curl -fsSL --retry 3 --retry-delay 5 \
-                -H "Authorization: Bearer ${GH_TOKEN}" \
-                -H "Accept: application/vnd.github+json" "$api" 2>/dev/null); then
-              echo "Checks API error ($i/80) - retrying"
-              sleep 15
-              continue
-            fi
-            total=$(printf '%s' "$resp" | jq '.total_count')
-            if [ "$total" = "0" ]; then
-              echo "Checks run for ${HEAD_SHA} not created yet ($i/80)"
-              sleep 15
-              continue
-            fi
-            # Aggregate over ALL runs for this commit (a second push or a manual
-            # dispatch can coexist with the first run): any completed non-success
-            # run skips the simulation, and it runs only when every run passed.
-            all_done=$(printf '%s' "$resp" | jq -r 'all(.workflow_runs[]; .status == "completed")')
-            status=$(printf '%s' "$resp" | jq -r '.workflow_runs[0].status')
-            conclusion=$(printf '%s' "$resp" | jq -r '.workflow_runs[0].conclusion // "-"')
-            echo "Checks: ${total} run(s), newest ${status} / ${conclusion} ($i/80)"
-            if [ "$all_done" = "true" ]; then
-              all_success=$(printf '%s' "$resp" | jq -r 'all(.workflow_runs[]; (.conclusion // "") == "success")')
-              if [ "$all_success" = "true" ]; then
-                echo "Checks passed - running the runtime simulation"
-                echo "ready=yes" >> "$GITHUB_OUTPUT"
-              else
-                echo "Checks concluded non-success; skipping the runtime simulation"
-                echo "ready=no" >> "$GITHUB_OUTPUT"
-              fi
-              exit 0
-            fi
-            sleep 15
-          done
-          echo "::warning::Timed out waiting for Checks on ${HEAD_SHA}; skipping the runtime simulation"
-          echo "ready=no" >> "$GITHUB_OUTPUT"
+        # --soft: a failed or timed-out Checks run yields ready=no (exit 0)
+        # and skips the simulation instead of failing this workflow. The
+        # polling/aggregation logic is shared with ci.yml's checks-gate.
+        run: node scripts/ci/await-checks.mjs --soft --emit-output --interval 15 --timeout 1200
 
   # ---------------------------------------------------------------------------
   # 1. Simulate the three runtimes.

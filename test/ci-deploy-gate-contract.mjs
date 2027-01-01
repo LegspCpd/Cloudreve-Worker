@@ -5,10 +5,12 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { decideChecksRuns } from '../scripts/ci/await-checks.mjs';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const workflow = name => readFileSync(path.join(ROOT, '.github/workflows', name), 'utf8').replace(/\r\n/g, '\n');
 const ci = workflow('ci.yml');
+const awaitChecks = readFileSync(path.join(ROOT, 'scripts/ci/await-checks.mjs'), 'utf8');
 
 const starts = [...ci.matchAll(/^  ([a-z][a-z0-9-]*):\s*$/gm)];
 function job(name) {
@@ -40,22 +42,46 @@ check('T1 checks-gate exists with read-only token and main-only dispatch', () =>
 
 check('T2 gate queries the Checks workflow for the triggering commit', () => {
   const g = job('checks-gate');
-  assert.match(g, /actions\/workflows\/checks\.yml\/runs\?head_sha=\$\{HEAD_SHA\}/);
   assert.match(g, /HEAD_SHA: \$\{\{ github\.sha \}\}/);
+  assert.match(g, /REPO: \$\{\{ github\.repository \}\}/);
+  assert.match(g, /node scripts\/ci\/await-checks\.mjs/);
+  assert.match(awaitChecks, /actions\/workflows\/checks\.yml\/runs\?head_sha=\$\{sha\}/);
 });
 
 check('T3 gate passes only on completed success and fails closed otherwise', () => {
   const g = job('checks-gate');
-  // Aggregated over every Checks run for the commit (a manual dispatch can
-  // coexist with the push-triggered run): proceed only when all runs have
-  // completed, all successfully; any failed/cancelled run blocks the deploy.
-  assert.match(g, /all\(\.workflow_runs\[\]; \.status == "completed"\)/);
-  assert.match(g, /all\(\.workflow_runs\[\]; \(\.conclusion \/\/ ""\) == "success"\)/);
-  // The gate itself must survive transient GitHub API errors (502/429).
-  assert.match(g, /--retry 3 --retry-delay 5/);
-  assert.match(g, /Checks API error/);
-  assert.match(g, /refusing to deploy/);
-  assert.match(g, /Timed out waiting for Checks/);
+  // The verdict is decided by a pure, testable function shared with the
+  // simulation gate. All runs for the commit are aggregated.
+  assert.match(g, /--timeout 1500/);
+  assert.deepEqual(decideChecksRuns([]), { state: 'waiting' });
+  assert.deepEqual(decideChecksRuns([{ id: 1, status: 'in_progress' }]), { state: 'waiting' });
+  assert.equal(
+    decideChecksRuns([
+      { id: 1, status: 'completed', conclusion: 'success' },
+      { id: 2, status: 'queued' },
+    ]).state,
+    'waiting',
+  );
+  const mixed = decideChecksRuns([
+    { id: 1, status: 'completed', conclusion: 'success' },
+    { id: 2, status: 'completed', conclusion: 'failure' },
+  ]);
+  assert.equal(mixed.state, 'failed');
+  assert.equal(mixed.runId, 2);
+  // A failed run blocks immediately even if a sibling is still queued.
+  assert.equal(
+    decideChecksRuns([
+      { id: 1, status: 'completed', conclusion: 'cancelled' },
+      { id: 2, status: 'queued' },
+    ]).state,
+    'failed',
+  );
+  assert.equal(decideChecksRuns([{ id: 3, status: 'completed', conclusion: 'success' }]).state, 'passed');
+  // Fail-closed exit paths and diagnostics stay wired.
+  assert.match(awaitChecks, /refusing to deploy/);
+  assert.match(awaitChecks, /Timed out waiting for Checks/);
+  assert.match(awaitChecks, /--report/);
+  assert.match(awaitChecks, /checks-report\.mjs/);
 });
 
 for (const name of ['deploy-cloudflare', 'deploy-edgeone']) {
@@ -99,8 +125,16 @@ check('T7 PR artifact check is read-only and cannot push to main', () => {
 
 check('T8 gate polling window outlasts a queued Checks run', () => {
   const g = job('checks-gate');
-  assert.match(g, /for i in \$\(seq 1 100\)/);
+  assert.match(g, /--timeout 1500/);
   assert.match(g, /timeout-minutes: 30/);
+  // The simulation gate shares the poller in soft mode: failure/timeout
+  // yields ready=no (exit 0) and skips the simulation instead of failing.
+  const sim = workflow('simulate.yml');
+  assert.match(sim, /await-checks\.mjs --soft --emit-output --interval 15 --timeout 1200/);
+  assert.match(sim, /ready: \$\{\{ steps\.checks\.outputs\.ready \}\}/);
+  // On pull_request events github.sha is the synthetic merge commit while the
+  // Checks run records the PR head sha; the gate must poll the latter.
+  assert.match(sim, /HEAD_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \|\| github\.sha \}\}/);
 });
 
 check('T9 frontend pin sync never uses [skip ci] (keeps a Checks run for the gate)', () => {

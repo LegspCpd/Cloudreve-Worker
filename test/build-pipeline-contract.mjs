@@ -144,7 +144,14 @@ await check('B7 aftermath job records failures and closes recovered issues', () 
   assert.ok(script.includes('renderFailureDigest'), 'aftermath does not render the failure digest');
   assert.ok(script.includes('/logs'), 'aftermath does not fetch job logs');
   const gate = jobBlock(ci, 'checks-gate');
-  assert.ok(gate.includes('node scripts/ci/checks-report.mjs "$run_id"'), 'gate does not report why Checks failed');
+  assert.ok(
+    gate.includes('node scripts/ci/await-checks.mjs') && gate.includes('--report'),
+    'gate does not report why Checks failed',
+  );
+  assert.ok(
+    read('scripts/ci/await-checks.mjs').includes('checks-report.mjs'),
+    'gate poller no longer invokes the failure digest report',
+  );
 });
 
 await check('B14 failure and recovery only update the workflow bot record', async () => {
