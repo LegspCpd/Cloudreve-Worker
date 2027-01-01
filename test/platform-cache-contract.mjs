@@ -148,5 +148,18 @@ check('cacheAuthed 写失效覆盖 WebDAV 的 201/204/207（只认 200 等于 DA
   });
 }
 
+// B: 跨 colo 失效权威（Postgres + 2s coloCache，STRICT_REVOCATION=1 真 0s）
+check('失效权威的逻辑 colo TTL 固定在 2s（消除 CF KV 60s 窗口）', () => {
+  const s = readFileSync(path.join(ROOT, 'src/lib/sessionState.ts'), 'utf8');
+  assert.match(s, /export const AUTH_STATE_COLO_TTL_S = 2;/);
+  assert.match(s, /SELECT key, value FROM key_values/);
+  assert.match(s, /INSERT INTO key_values/);
+  assert.match(s, /STRICT_REVOCATION/);
+});
+check('env 暴露 STRICT_REVOCATION=1 的 0 秒模式开关', () => {
+  const e = readFileSync(path.join(ROOT, 'src/env.ts'), 'utf8');
+  assert.match(e, /STRICT_REVOCATION\?: string;/);
+});
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

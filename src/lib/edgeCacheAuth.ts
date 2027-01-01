@@ -29,8 +29,13 @@
 import type { Context } from 'hono';
 import type { Env } from '../env';
 import { edgeCacheMatch, edgeCachePut } from './edgeCache';
-import { kvFor } from './kvRouter';
-import { coloCacheDelete, coloCacheGetJson, coloCachePutJson } from './coloCache';
+import {
+  authEpochKey,
+  readAuthState,
+  SHARE_EPOCH_AUTH_KEY,
+  strictRevocation,
+  writeAuthState,
+} from './sessionState';
 
 /** 缓存命名空间版本：响应结构破坏性变更时手动 +1，使所有旧键失效。 */
 const EDGE_AUTH_CACHE_VER = 'v1';
@@ -60,18 +65,6 @@ function memoSet(key: string, v: string, now: number): void {
   }
   EPOCH_MEMO.set(key, { v, t: now });
 }
-/**
- * epoch 的 colo 层：与用户缓存同理，低流量站点每请求都是新 isolate，2s 的
- * 进程内 memo 几乎不命中 → 每个首页 GET 都打一次远端 KV。这里加一层同 colo
- * 跨 isolate 的 Cache API，命中 1~3ms。写操作 bump 时同步删本 colo 的键，
- * 保证同 colo 下一次读立刻失效；跨 colo 靠 KV 传播 + TTL 兜底。
- *
- * TTL 可以放长：epoch 只是「缓存键的一部分」，即使别的 colo 拿着旧 epoch，
- * 它缓存的那条响应本身也有 max-age（`/me` 30s、`GET /file` 8s），
- * 所以真正的陈旧上限由那两处决定，跟这里的 TTL 无关。
- */
-const EPOCH_COLO_TTL_S = 300;
-
 function deployKey(env: Env): string {
   // 用 JWT 密钥前缀区分不同部署，避免跨部署串缓存。
   return (env.JWT_SECRET ?? '').slice(0, 8) || 'dev';
@@ -84,66 +77,45 @@ function deployKey(env: Env): string {
  * 用户：S3/OSS/COS 等直传的完成回调是 GET、且没有用户 Authorization，拿不到
  * token hash；只有 user id 能在上传收尾里确定地 bump。一个用户换 token 后，
  * 按 user id 的 epoch 也能让旧 token 的缓存一起失效。
+ *
+ * 权威读写走 lib/sessionState（Postgres + 2s coloCache），把 CF KV 的 60s
+ * 跨 colo 最终一致窗口压到 2s；STRICT_REVOCATION=1 时连 L1 memo 一起跳过。
  */
-function epochColoKey(env: Env, uid: string): string {
-  return `epoch:${deployKey(env)}:u:${uid}`;
-}
-
 export async function getAuthEpoch(env: Env, uid: string): Promise<string> {
   const memoKey = `${deployKey(env)}:u:${uid}`;
   const now = Date.now();
-  const cached = EPOCH_MEMO.get(memoKey);
-  if (cached && now - cached.t < EPOCH_MEMO_TTL_MS) return cached.v;
-
-  const coloHit = await coloCacheGetJson<string>(epochColoKey(env, uid), EPOCH_COLO_TTL_S);
-  if (coloHit) {
-    memoSet(memoKey, coloHit, now);
-    return coloHit;
+  const strict = strictRevocation(env);
+  if (!strict) {
+    const cached = EPOCH_MEMO.get(memoKey);
+    if (cached && now - cached.t < EPOCH_MEMO_TTL_MS) return cached.v;
   }
 
+  const key = authEpochKey(uid);
   let v = '0';
   try {
-    const kv = kvFor(env, 'session');
-    if (kv) {
-      const got = await kv.get(`edge:ep:u:${uid}`);
-      if (got) v = got;
-    }
+    const state = await readAuthState(env, [key]);
+    v = state[key] ?? '0';
   } catch {
-    /* KV 不可用时退化为不失效（靠 TTL 兜底） */
+    // epoch 只是缓存键的一部分：权威与 KV 同时不可用时退化为 '0'，
+    // 由响应 TTL 兜底，不能让所有缓存读请求 500（与历史语义一致）。
+    // 会话吊销走 resolveUser，那条路径保持 fail-closed。
   }
-  memoSet(memoKey, v, now);
-  void coloCachePutJson(epochColoKey(env, uid), v, EPOCH_COLO_TTL_S);
+  if (!strict) memoSet(memoKey, v, now);
   return v;
 }
 
 /**
  * 写操作后调用：bump 该用户的 epoch，使旧缓存下一读即失效。
  *
- * 先写 KV 再清本地缓存（顺序关键）：反过来时，写 KV 前的一声读会拿旧值
- * 回填 colo/memo，随后再没人清它 → 旧 epoch 赖满一整个 TTL。
- *
- * colo 删除必须 await：上传完成后前端隔 1 秒就重拉列表，若这里 fire-and-forget，
- * 下一次读可能撞上还没删掉的旧 colo epoch → 命中旧列表 → 表现为「上传完要手动
- * 刷新才看得到」。这是确定性时序，不能靠 TTL 兜。
+ * writeAuthState 先写 Postgres 权威（跨 colo 强一致）、再写 KV 兼容键、
+ * 最后 await 删除本 colo 的缓存键 —— 顺序关键：反过来的读会拿旧值回填，
+ * 让这次 bump 白做。随机后缀保证同毫秒内的两次 bump 值不同。
  */
 export async function bumpAuthEpoch(env: Env, uid: string): Promise<void> {
-  try {
-    const kv = kvFor(env, 'session');
-    // 不能只写 Date.now()：同毫秒的两次 bump 会得到同一个值，若中间夹了
-    // 一次读缓存回填，第二次 bump 就等于没 bump。加随机后缀保证每次都变。
-    // 这里只要「值不同」就够（epoch 进缓存键），不要求单调。
-    if (kv) {
-      await kv.put(
-        `edge:ep:u:${uid}`,
-        `${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`,
-        { expirationTtl: 3600 },
-      );
-    }
-  } catch {
-    /* 失效是尽力而为，失败不影响正确性（TTL 兜底） */
-  }
+  await writeAuthState(env, [
+    { key: authEpochKey(uid), value: `${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`, ttlSec: 3600 },
+  ]);
   EPOCH_MEMO.delete(`${deployKey(env)}:u:${uid}`);
-  await coloCacheDelete(epochColoKey(env, uid));
 }
 
 function originOf(c: Context): string {
@@ -201,44 +173,31 @@ export function edgeAuthCachePut(
   edgeCachePut((p) => c.executionCtx.waitUntil(p), origin, key, c.res, ttlS);
 }
 
-/** 全局「分享版本号」的 KV 键。分享被创建/编辑/删除时递增。 */
-const SHARE_EPOCH_KEY = 'edge:ep:share';
-
 /**
- * 取分享版本号。
+ * 取分享版本号（权威在 Postgres，经 2s coloCache；STRICT 模式直读 DB）。
  *
  * 用途：匿名分享目录列表有 60s 边缘缓存（`cachePublic`），但**分享被撤销后**
  * 缓存里的旧响应还会继续发出去 —— 与 GHSA-vx2m-jpxr-xv7w（撤销的分享仍能
  * 通过缓存签发直链）是同一类问题。把版本号并进缓存键，撤销时 bump 一下，
- * 旧键立刻失效。
- *
- * 代价是每次匿名分享请求多一次 KV 读（同 colo，十几毫秒），换来撤销即时生效；
- * 相比它替掉的一整串跨区数据库往返（1.5s+）仍然划算。**不要**给它加 isolate
- * 缓存 —— 加了撤销又会延迟到缓存过期。
+ * 旧键立刻失效。**不要**给它加 isolate 缓存 —— 加了撤销又会延迟到缓存过期。
  */
 export async function getShareEpoch(env: Env): Promise<string> {
   try {
-    const kv = kvFor(env, 'session');
-    if (!kv) return '0';
-    return (await kv.get(SHARE_EPOCH_KEY)) ?? '0';
+    const state = await readAuthState(env, [SHARE_EPOCH_AUTH_KEY]);
+    return state[SHARE_EPOCH_AUTH_KEY] ?? '0';
   } catch {
-    // KV 读失败必须 fail-closed（S19）：原来返回 '0'，而 cacheKeyOf 在值为
-    // '0' 时**不拼** `|s=` 后缀 —— 失败反而把缓存键退回「无版本号」的旧键，
-    // 命中撤销前的缓存。返回每请求唯一的哨兵值，这次请求既不命中旧键，
-    // 后续写入的条目也不会被后续正常请求命中（TTL 自然过期）。
+    // 权威读失败必须 fail-closed（S19）：返回 '0' 会让 cacheKeyOf 退回
+    // 「无版本号」的旧键，命中撤销前的缓存。返回每请求唯一的哨兵值，
+    // 这次既不命中旧键，写入的条目也不会被后续正常请求命中（TTL 自然过期）。
     return `err-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`;
   }
 }
 
-/** 分享发生写操作时调用；失败不影响正确性（最坏是缓存多活 60 秒）。 */
+/** 分享发生写操作时调用；Postgres 强一致写 + 本 colo 立即失效。 */
 export async function bumpShareEpoch(env: Env): Promise<void> {
-  try {
-    const kv = kvFor(env, 'session');
-    if (!kv) return;
-    // 随机后缀：同毫秒内的两次撤销（如批量删分享）若写入相同的 Date.now()
-    // 就等于只 bump 了一次（S19）。
-    await kv.put(SHARE_EPOCH_KEY, `${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`);
-  } catch {
-    /* 尽力而为 */
-  }
+  // 随机后缀：同毫秒内的两次撤销（如批量删分享）若写入相同的 Date.now()
+  // 就等于只 bump 了一次（S19）。
+  await writeAuthState(env, [
+    { key: SHARE_EPOCH_AUTH_KEY, value: `${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}` },
+  ]);
 }

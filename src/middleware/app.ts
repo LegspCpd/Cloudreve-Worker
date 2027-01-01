@@ -19,6 +19,7 @@ import {
 } from '../settings/provider';
 import { HashIDCodec } from '../lib/hashid';
 import { isSessionActive, JWTService, RevokeTokenPrefix, TokenHeaderPrefix, TokenHeaderPrefixCr } from '../lib/jwt';
+import { readAuthState, sessionVersionKey } from '../lib/sessionState';
 import type { UserWithGroup } from '../db/types';
 import { UserRepo } from '../db/repo';
 import { resolveDb, type DbHandle } from '../db/shard';
@@ -93,11 +94,14 @@ async function resolveUser(
   // UserRepo.updatePassword 原子推进 settings.session_version。二者都必须
   // 对**已签发的 access token** 生效，否则退出登录/改密码后旧 token 仍能
   // 用满 access_token_ttl（默认 1 小时，管理员可配更长）。
-  // KV 读取失败时 fail-closed（抛错 → 500），不能退化成「未吊销」放行。
-  const revoked = claims.root_token_id
-    ? Boolean(await kvFor(env, 'session').get(`${RevokeTokenPrefix}${claims.root_token_id}`))
-    : false;
-  if (!isSessionActive(claims, user.settings?.session_version, revoked)) return undefined;
+  // 权威状态优先读 Postgres（经 2s coloCache；STRICT_REVOCATION=1 直读），
+  // 消除 CF KV 最长 60s 的跨 colo 最终一致窗口。读取失败 fail-closed。
+  const revokeKey = claims.root_token_id ? `${RevokeTokenPrefix}${claims.root_token_id}` : null;
+  const verKey = sessionVersionKey(uid);
+  const state = await readAuthState(env, [...(revokeKey ? [revokeKey] : []), verKey]);
+  const revoked = revokeKey ? Boolean(state[revokeKey]) : false;
+  const currentVersion = state[verKey] ?? user.settings?.session_version;
+  if (!isSessionActive(claims, currentVersion, revoked)) return undefined;
 
   // 把 claims 一并带出去 —— 调用方需要 client_id / scopes，
   // 原实现为此**又验了一遍同一个 JWT**（HMAC 计算白烧一次 CPU）。

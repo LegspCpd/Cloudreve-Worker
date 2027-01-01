@@ -203,4 +203,12 @@ export interface Env {
    * 此时静态文件与 SPA 回落由平台的资源层直接处理，Worker 只在兜底路径上用它。
    */
   ASSETS?: Fetcher;
+  /**
+   * 强一致会话失效模式（`1` / `true`）：
+   * 认证路径跳过 coloCache（2 秒）直读 Postgres `key_values`，
+   * 把 Cloudflare 跨 colo 的注销/改密/撤销分享窗口从 2 秒压到真正的 0 秒。
+   * 代价是每次请求多一次跨区 DB 往返；默认关闭（2 秒窗口，性能基本不变）。
+   * 见 lib/sessionState.ts。
+   */
+  STRICT_REVOCATION?: string;
 }

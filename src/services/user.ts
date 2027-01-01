@@ -42,6 +42,7 @@ import {
 import { checkPassword, digestPassword, sha256Hex, timingSafeEqual } from '../lib/crypto';
 import { md5 } from '../lib/md5';
 import { hashUserState, isSessionActive, RevokeTokenPrefix, UsedRefreshPrefix, type Claims } from '../lib/jwt';
+import { readAuthState, sessionVersionKey, writeAuthState } from '../lib/sessionState';
 import { randomString } from '../lib/crypto';
 import { generateTotpSecret, validateTotp } from '../lib/totp';
 import { MailService } from './mail';
@@ -640,8 +641,10 @@ export class UserService {
     if (!claims.root_token_id) throw new AppError(40020, 'Invalid refresh token');
     const sessionKv = kvFor(this.ctx.env, 'session');
     const rootTokenId = claims.root_token_id;
-    const revoked = await sessionKv.get(`${RevokeTokenPrefix}${rootTokenId}`);
-    if (!isSessionActive(claims, user.settings?.session_version, Boolean(revoked))) {
+    const revokeKey = `${RevokeTokenPrefix}${rootTokenId}`;
+    const verKey = sessionVersionKey(uid);
+    const state = await readAuthState(this.ctx.env, [revokeKey, verKey]);
+    if (!isSessionActive(claims, state[verKey] ?? user.settings?.session_version, Boolean(state[revokeKey]))) {
       throw new AppError(40020, 'Invalid refresh token');
     }
 
@@ -797,9 +800,9 @@ export class UserService {
       }
 
       if (definiteReuse) {
-        await sessionKv.put(`${RevokeTokenPrefix}${rootTokenId}`, '1', {
-          expirationTtl: ttl,
-        });
+        await writeAuthState(this.ctx.env, [
+          { key: `${RevokeTokenPrefix}${rootTokenId}`, value: '1', ttlSec: ttl },
+        ]);
         logAudit(this.ctx, 'refresh_token_reuse_detected', uid, {
           root_token_id: rootTokenId,
         });
@@ -820,9 +823,9 @@ export class UserService {
     // TTL 覆盖 refresh token 的剩余有效期即可
     const now = Math.floor(Date.now() / 1000);
     const ttl = Math.max(60, (claims.exp ?? now + 3600) - now);
-    await kvFor(this.ctx.env, 'session').put(`${RevokeTokenPrefix}${claims.root_token_id}`, '1', {
-      expirationTtl: ttl,
-    });
+    await writeAuthState(this.ctx.env, [
+      { key: `${RevokeTokenPrefix}${claims.root_token_id}`, value: '1', ttlSec: ttl },
+    ]);
   }
 
   // -------------------------------------------------------------------------

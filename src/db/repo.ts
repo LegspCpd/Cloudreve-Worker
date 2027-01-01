@@ -358,6 +358,10 @@ export class UserRepo {
       WHERE id = ${id}
     `;
     await this.touchCache(id);
+    // 发布强一致代际，消除 CF KV 60s 跨 colo 窗口（无 env 时静默跳过，
+    // users.settings.session_version 本身仍是 DB 强一致权威）。
+    const { publishSessionVersion } = await import('../lib/sessionState');
+    await publishSessionVersion(id, version).catch(() => undefined);
     return version;
   }
 
@@ -558,7 +562,11 @@ export class UserRepo {
       WHERE id = ${id} AND status = 'inactive' AND email = ${email} AND password = ${oldDigest}
       RETURNING id
     `;
-    if (rows.length > 0) await this.touchCache(id);
+    if (rows.length > 0) {
+      await this.touchCache(id);
+      const { publishSessionVersion } = await import('../lib/sessionState');
+      await publishSessionVersion(id, version).catch(() => undefined);
+    }
     return rows.length > 0 ? version : null;
   }
 

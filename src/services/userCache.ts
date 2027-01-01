@@ -269,6 +269,11 @@ export function rememberEnv(env: Env): void {
   currentEnv = env;
 }
 
+/** 取当前 isolate 记住的 env（供仓储层改密后发布强一致会话代际）。 */
+export function getRememberedEnv(): Env | null {
+  return currentEnv;
+}
+
 /**
  * 改了组之后失效该组全部用户的缓存。
  *
