@@ -36,10 +36,12 @@ export interface Claims {
   exp?: number;
   /** 仅 refresh token：base64 的 sha256 摘要 */
   state_hash?: string;
-  /** 仅 refresh token */
-  root_token_id?: string;
   /** 仅 refresh token：本条 token 的唯一 id，轮换检测用（旧 token 无此字段） */
   jti?: string;
+  /** 会话根 id：access 也携带，注销时可由 jwt_revoke_ 一次性吊销 access + refresh */
+  root_token_id?: string;
+  /** 密码代际：改密码/重置密码时原子递增，旧 access 立即失效 */
+  session_version?: string;
   scopes?: string[];
   client_id?: string;
 }
@@ -137,6 +139,8 @@ export class JWTService {
     accessTTLSeconds: number;
     refreshTTLSeconds: number;
     rootTokenId?: string;
+    /** 签发时用户的密码代际；改密码后所有旧 access / refresh 立即失效 */
+    sessionVersion?: string;
     scopes?: string[];
     clientId?: string;
   }): Promise<Token> {
@@ -144,12 +148,19 @@ export class JWTService {
     const accessExp = now + args.accessTTLSeconds;
     const refreshExp = now + args.refreshTTLSeconds;
     const rootTokenId = args.rootTokenId ?? crypto.randomUUID();
+    const sessionVersion = args.sessionVersion ?? '0';
 
+    // access 与 refresh 都带 root_token_id 与 session_version：
+    // 前者让 logout 的 jwt_revoke_ 同时吊销已发出的 access（原来只挡 refresh，
+    // 退出登录后旧 access 还能用满 access_token_ttl）；
+    // 后者让改密码 / 重置密码 / 管理员重置一次失效该用户所有会话。
     const accessToken = await this.sign({
       token_type: TokenTypeAccess,
       sub: args.subject,
       nbf: now,
       exp: accessExp,
+      root_token_id: rootTokenId,
+      session_version: sessionVersion,
       ...(args.clientId ? { client_id: args.clientId } : {}),
       ...(args.scopes?.length ? { scopes: args.scopes } : {}),
     });
@@ -162,6 +173,7 @@ export class JWTService {
       state_hash: bytesToStandardBase64(args.stateHash),
       root_token_id: rootTokenId,
       jti: crypto.randomUUID(),
+      session_version: sessionVersion,
       ...(args.clientId ? { client_id: args.clientId } : {}),
       ...(args.scopes?.length ? { scopes: args.scopes } : {}),
     });
@@ -200,6 +212,24 @@ export function checkScope(tokenScopes: string[] | undefined, required: string[]
     }
   }
   return required.every((r) => set.has(r));
+}
+
+/**
+ * 会话活性判定（access 与 refresh 共用）：
+ *  - 必须带 root_token_id 且不在吊销名单里（logout / refresh 重放检测）；
+ *  - session_version 必须与库中当前密码代际一致（改密码后所有旧 token 失效）。
+ *
+ * 缺字段的存量 token 一律拒绝：留一个「无字段即放行」的口子等于注销与改密
+ * 都能被旧 token 绕过，升级时让在线会话重新登录一次是必要代价。
+ */
+export function isSessionActive(
+  claims: Claims,
+  currentVersion: string | null | undefined,
+  revoked: boolean,
+): boolean {
+  if (!claims.root_token_id || revoked) return false;
+  if (typeof claims.session_version !== 'string') return false;
+  return claims.session_version === (currentVersion || '0');
 }
 
 /** state_hash 比对。 */

@@ -108,6 +108,11 @@ export class AppContext {
     this.user = user;
   }
 
+  /** 与生产 AppContext.withUser 同语义：保留请求级字段，仅替换身份。 */
+  withUser(user: unknown): AppContext {
+    return Object.assign(Object.create(AppContext.prototype), this, { user });
+  }
+
   driverFor(): {
     get: (
       source: string,

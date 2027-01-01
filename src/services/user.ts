@@ -41,7 +41,7 @@ import {
 } from '../lib/errors';
 import { checkPassword, digestPassword, sha256Hex, timingSafeEqual } from '../lib/crypto';
 import { md5 } from '../lib/md5';
-import { hashUserState, RevokeTokenPrefix, UsedRefreshPrefix, type Claims } from '../lib/jwt';
+import { hashUserState, isSessionActive, RevokeTokenPrefix, UsedRefreshPrefix, type Claims } from '../lib/jwt';
 import { randomString } from '../lib/crypto';
 import { generateTotpSecret, validateTotp } from '../lib/totp';
 import { MailService } from './mail';
@@ -443,8 +443,9 @@ export class UserService {
     // 依赖它，否则「刚升级完就签发的 refresh token」在刷新时会因 state
     // 不匹配而被误判失效。
     if (pwCheck.upgradeToV4) {
-      await this.ctx.users.updatePassword(user.id, pwCheck.upgradeToV4);
+      const version = await this.ctx.users.updatePassword(user.id, pwCheck.upgradeToV4);
       user.password = pwCheck.upgradeToV4;
+      user.settings = { ...(user.settings ?? {}), session_version: version };
     }
     if (user.status === 'manual_banned' || user.status === 'sys_banned') {
       throw new AppError(CodeUserBaned, 'This account has been blocked');
@@ -607,6 +608,7 @@ export class UserService {
       accessTTLSeconds: this.ctx.settings.accessTokenTTL,
       refreshTTLSeconds: oauth?.refreshTTLSeconds ?? this.ctx.settings.refreshTokenTTL,
       rootTokenId,
+      sessionVersion: String(user.settings?.session_version ?? '0'),
       ...(oauth ? { scopes: oauth.scopes, clientId: oauth.clientId } : {}),
     });
   }
@@ -634,12 +636,14 @@ export class UserService {
       throw new AppError(40020, 'Invalid refresh token');
     }
 
-    // 会话被吊销
+    // 会话被吊销或密码已变更（与 access 共用 isSessionActive，口径一致）
     if (!claims.root_token_id) throw new AppError(40020, 'Invalid refresh token');
     const sessionKv = kvFor(this.ctx.env, 'session');
     const rootTokenId = claims.root_token_id;
     const revoked = await sessionKv.get(`${RevokeTokenPrefix}${rootTokenId}`);
-    if (revoked) throw new AppError(40020, 'Invalid refresh token');
+    if (!isSessionActive(claims, user.settings?.session_version, Boolean(revoked))) {
+      throw new AppError(40020, 'Invalid refresh token');
+    }
 
     // OAuth 客户端的 refresh token：grant 必须仍然有效（用户/管理员撤销后
     // 不能再刷新），且新 token 带上库里的 scopes 与 client_id —— checkScope
@@ -1359,7 +1363,8 @@ export class UserService {
         const pwCheck = await checkPassword(user.password, patch.current_password ?? '');
         if (!pwCheck.ok) throw new AppError(CodeIncorrectPassword, 'Incorrect password');
         if (pwCheck.upgradeToV4) {
-          await this.ctx.users.updatePassword(user.id, pwCheck.upgradeToV4);
+          const version = await this.ctx.users.updatePassword(user.id, pwCheck.upgradeToV4);
+          user.settings = { ...(user.settings ?? {}), session_version: version };
         }
         const pending = await kvFor(this.ctx.env, 'session').get(`2fa_init_${user.id}`);
         if (!pending) {
@@ -1390,7 +1395,8 @@ export class UserService {
       const pwCheck = await checkPassword(user.password, patch.current_password ?? '');
       if (!pwCheck.ok) throw new AppError(CodeIncorrectPassword, 'Incorrect password');
       if (pwCheck.upgradeToV4) {
-        await this.ctx.users.updatePassword(user.id, pwCheck.upgradeToV4);
+        const version = await this.ctx.users.updatePassword(user.id, pwCheck.upgradeToV4);
+        user.settings = { ...(user.settings ?? {}), session_version: version };
       }
       const digest = await digestPassword(patch.new_password);
       await this.ctx.users.updatePassword(user.id, digest);

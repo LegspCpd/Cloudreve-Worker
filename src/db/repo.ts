@@ -339,12 +339,26 @@ export class UserRepo {
     return normalizeUser(rows[0]!);
   }
 
-  async updatePassword(id: number, digest: string): Promise<void> {
+  /**
+   * 改密码并原子推进密码代际 `settings.session_version`。
+   *
+   * 所有改密入口（本人改密、找回密码、管理员重置、envAdmin 兜底、v2 惰性升级）
+   * 都走这里，因此一处改动就能让该用户**所有**旧 access/refresh token 立即失效
+   * —— 否则 refresh 虽因 state_hash 失效，已签发的 access 还能用满整个 TTL。
+   * 返回新代际供调用方同步内存中的 user 行（惰性升级后紧接着就要签发新 token）。
+   */
+  async updatePassword(id: number, digest: string): Promise<string> {
+    const version = crypto.randomUUID();
     await this.sql`
-      UPDATE users SET password = ${digest}, updated_at = now()
+      UPDATE users SET password = ${digest},
+        settings = jsonb_set(
+          COALESCE(settings, '{}'::jsonb), '{session_version}', to_jsonb(${version}::text)
+        ),
+        updated_at = now()
       WHERE id = ${id}
     `;
     await this.touchCache(id);
+    return version;
   }
 
   async updateProfile(id: number, args: { nick?: string; avatar?: string }): Promise<void> {
@@ -533,14 +547,19 @@ export class UserRepo {
     email: string,
     oldDigest: string,
     newDigest: string,
-  ): Promise<boolean> {
+  ): Promise<string | null> {
+    const version = crypto.randomUUID();
     const rows = await this.sql`
-      UPDATE users SET password = ${newDigest}, updated_at = now()
+      UPDATE users SET password = ${newDigest},
+        settings = jsonb_set(
+          COALESCE(settings, '{}'::jsonb), '{session_version}', to_jsonb(${version}::text)
+        ),
+        updated_at = now()
       WHERE id = ${id} AND status = 'inactive' AND email = ${email} AND password = ${oldDigest}
       RETURNING id
     `;
     if (rows.length > 0) await this.touchCache(id);
-    return rows.length > 0;
+    return rows.length > 0 ? version : null;
   }
 
   async updateEmail(id: number, email: string): Promise<void> {

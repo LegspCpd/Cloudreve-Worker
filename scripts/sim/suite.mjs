@@ -526,6 +526,40 @@ export async function runSuite({ base, adminEmail, adminPassword, tag, log = () 
       refresh.json !== null && refresh.json.code !== 0,
       `status=${refresh.status} body=${refresh.text.slice(0, 140)}`,
     );
+    const meAfterLogout = await req('GET', '/api/v4/user/me', { token: userToken });
+    check(
+      'logout: revoked access token rejected immediately',
+      meAfterLogout.status === 401 || (meAfterLogout.json !== null && meAfterLogout.json.code !== 0),
+      `status=${meAfterLogout.status} body=${meAfterLogout.text.slice(0, 140)}`,
+    );
+  }
+
+  // Password generation: changing the password must invalidate every
+  // previously issued access token, not just refresh tokens.
+  const beforePwChange = await req('POST', '/api/v4/session/token', {
+    body: { email: userEmail, password: userPassword },
+  });
+  const pwToken = beforePwChange.json?.data?.token?.access_token ?? null;
+  if (pwToken) {
+    const changed = await req('PATCH', '/api/v4/user/setting', {
+      token: pwToken,
+      body: { current_password: userPassword, new_password: 'Sim-User-Pass-5678' },
+    });
+    envelope('password change', changed, { needData: false });
+    const stale = await req('GET', '/api/v4/user/me', { token: pwToken });
+    check(
+      'password change: old access token rejected immediately',
+      stale.status === 401 || (stale.json !== null && stale.json.code !== 0),
+      `status=${stale.status} body=${stale.text.slice(0, 140)}`,
+    );
+    const newLogin = await req('POST', '/api/v4/session/token', {
+      body: { email: userEmail, password: 'Sim-User-Pass-5678' },
+    });
+    check(
+      'password change: new password logs in',
+      newLogin.json !== null && newLogin.json.code === 0 && !!newLogin.json.data?.token?.access_token,
+      `status=${newLogin.status} body=${newLogin.text.slice(0, 140)}`,
+    );
   }
 
   // ---------- 5. diagnostics (asserted per platform by the caller) ----------

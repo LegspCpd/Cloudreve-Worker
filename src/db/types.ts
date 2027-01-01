@@ -217,6 +217,8 @@ export interface UserSetting {
   group_pack?: { group_id: number; prev_group_id: number; expire_at?: string | null } | null;
   /** 积分余额（edge 自建 Pro 功能）。 */
   credit?: number;
+  /** 密码代际：改密码时原子递增，让已签发的所有 access/refresh token 立即失效。 */
+  session_version?: string;
 }
 
 export interface GroupSetting {

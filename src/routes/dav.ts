@@ -346,7 +346,10 @@ davRoutes.use('*', async (c, next) => {
   }
 
   // 用已验证的身份重建请求上下文（后续 handler 里的 requireUser 全部生效）
-  c.set('ctx', new AppContext(ctx.env, ctx.settings, ctx.codec, ctx.jwt, full));
+  // 用 withUser 派生而不是 new AppContext：后者会重新 resolveDb/resolveDomainHandle，
+  // 在 failover / 多库部署下可能让同一次 DAV 请求的鉴权与写操作落在不同库，
+  // 还会丢掉本请求的 clientIp、后台钩子与阶段计时。
+  c.set('ctx', ctx.withUser(full));
   c.set('davAccount', hit.account);
   await next();
 });

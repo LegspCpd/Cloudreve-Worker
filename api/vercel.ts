@@ -43,6 +43,8 @@ registerRuntimeCache(() =>
 );
 
 const MAX_ORIGINAL_PATH = 4096;
+/** Matches api/makers.ts's 6MB cap for the EdgeOne entry. */
+const MAX_BODY_BYTES = 6 * 1024 * 1024;
 
 /** Recover the pathname Vercel dispatched to /backend, if provided. */
 function originalPathname(headers: Headers): string | null {
@@ -83,9 +85,28 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
   const init: RequestInit = { method: req.method || 'GET', headers };
   if (req.method !== 'GET' && req.method !== 'HEAD') {
+    // Bound the read before concatenating: onRequest's 6MB guard runs *after*
+    // the whole Node stream has been buffered, so without this check a single
+    // oversized request can OOM the function before any limit is enforced.
     const chunks: Buffer[] = [];
+    let size = 0;
+    let tooLarge = false;
     for await (const chunk of req) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += buf.byteLength;
+      if (size > MAX_BODY_BYTES) {
+        tooLarge = true;
+        break;
+      }
+      chunks.push(buf);
+    }
+    if (tooLarge) {
+      // Drain the rest without buffering so the connection can close cleanly.
+      req.resume();
+      res.statusCode = 413;
+      res.setHeader('content-type', 'application/json; charset=utf-8');
+      res.end(JSON.stringify({ code: 413, msg: 'Request body too large' }));
+      return;
     }
     const body = Buffer.concat(chunks);
     if (body.byteLength > 0) init.body = body;

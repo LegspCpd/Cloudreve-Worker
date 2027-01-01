@@ -18,7 +18,7 @@ import {
   type SettingsProvider,
 } from '../settings/provider';
 import { HashIDCodec } from '../lib/hashid';
-import { JWTService, TokenHeaderPrefix, TokenHeaderPrefixCr } from '../lib/jwt';
+import { isSessionActive, JWTService, RevokeTokenPrefix, TokenHeaderPrefix, TokenHeaderPrefixCr } from '../lib/jwt';
 import type { UserWithGroup } from '../db/types';
 import { UserRepo } from '../db/repo';
 import { resolveDb, type DbHandle } from '../db/shard';
@@ -88,6 +88,16 @@ async function resolveUser(
   // 封禁 / 停用必须让已签发的 access token 立即失效；原来只在登录和
   // refresh 时检查 status，会话校验路径完全没判，封禁后旧 token 还能用满 TTL。
   if (!user || user.status !== 'active') return undefined;
+
+  // 会话吊销与密码代际：logout 写 jwt_revoke_<root_token_id>，改密由
+  // UserRepo.updatePassword 原子推进 settings.session_version。二者都必须
+  // 对**已签发的 access token** 生效，否则退出登录/改密码后旧 token 仍能
+  // 用满 access_token_ttl（默认 1 小时，管理员可配更长）。
+  // KV 读取失败时 fail-closed（抛错 → 500），不能退化成「未吊销」放行。
+  const revoked = claims.root_token_id
+    ? Boolean(await kvFor(env, 'session').get(`${RevokeTokenPrefix}${claims.root_token_id}`))
+    : false;
+  if (!isSessionActive(claims, user.settings?.session_version, revoked)) return undefined;
 
   // 把 claims 一并带出去 —— 调用方需要 client_id / scopes，
   // 原实现为此**又验了一遍同一个 JWT**（HMAC 计算白烧一次 CPU）。
