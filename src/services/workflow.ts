@@ -235,6 +235,9 @@ export class WorkflowService {
     return items.map((item) => ({
       name: item.name,
       modifiedAt: item.file.updated_at,
+      // 声明大小给 createZipStream 做截断校验：源流短读/提前 EOF 必须让包
+      // 失败，而不是产出一个 CRC 有效但内容不全的「成功」压缩包（#3649）。
+      size: item.isDir ? 0 : Number(item.file.size),
       data: item.isDir ? null : () => this.openFileStream(item.file),
     }));
   }
@@ -309,6 +312,7 @@ export class WorkflowService {
       const entries: ZipEntry[] = items.map((item) => ({
         name: item.name,
         modifiedAt: item.file.updated_at,
+        size: item.isDir ? 0 : Number(item.file.size),
         data: item.isDir ? null : () => this.openFileStream(item.file),
       }));
 

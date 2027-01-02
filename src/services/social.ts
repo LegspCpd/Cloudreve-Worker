@@ -34,6 +34,7 @@ import { AppContext } from './context';
 import type { UserRow } from '../db/types';
 import { kvFor } from '../lib/kvRouter';
 import { SocialBindingsRepo } from '../db/socialBindings';
+import { readResponseJsonLimited } from '../lib/bodyLimit';
 
 /** KV 里一次登录会话的 TTL（秒）。 */
 const LOGIN_STATE_TTL = 600;
@@ -160,10 +161,10 @@ export async function handleQqCallback(
   if (!tokenRes.ok) {
     throw new AppError(CodeParamErr, `QQ token exchange failed (${tokenRes.status})`);
   }
-  const tokenJson = (await tokenRes.json().catch(() => ({}))) as {
-    access_token?: string;
-    refresh_token?: string;
-  };
+  type QqToken = { access_token?: string; refresh_token?: string };
+  const tokenJson = await readResponseJsonLimited<QqToken>(tokenRes, 256 * 1024).catch(
+    () => ({}) as QqToken,
+  );
   const accessToken = tokenJson.access_token;
   if (!accessToken) throw new AppError(CodeParamErr, 'QQ token response missing access_token');
 
@@ -175,11 +176,10 @@ export async function handleQqCallback(
   if (!meRes.ok) {
     throw new AppError(CodeParamErr, `QQ openid fetch failed (${meRes.status})`);
   }
-  const meJson = (await meRes.json().catch(() => ({}))) as {
-    openid?: string;
-    unionid?: string;
-    client_id?: string;
-  };
+  type QqMe = { openid?: string; unionid?: string; client_id?: string };
+  const meJson = await readResponseJsonLimited<QqMe>(meRes, 256 * 1024).catch(
+    () => ({}) as QqMe,
+  );
   const openid = meJson.openid;
   if (!openid) throw new AppError(CodeParamErr, 'QQ openid missing');
   const unionid = meJson.unionid ?? null;
@@ -195,13 +195,16 @@ export async function handleQqCallback(
       { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(15_000) },
     );
     if (infoRes.ok) {
-      const info = (await infoRes.json().catch(() => ({}))) as {
+      type QqUserInfo = {
         ret?: number;
         nickname?: string;
         figureurl_qq_1?: string;
         figureurl_1?: string;
         figureurl?: string;
       };
+      const info = await readResponseJsonLimited<QqUserInfo>(infoRes, 256 * 1024).catch(
+        () => ({}) as QqUserInfo,
+      );
       if (info.ret === 0 || info.ret === undefined) {
         if (info.nickname) nickname = info.nickname;
         avatar =

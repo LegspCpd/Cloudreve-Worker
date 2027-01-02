@@ -19,11 +19,12 @@ function tooLarge(maxBytes: number): AppError {
 }
 
 /** 读正文字节，流内计数，超限即 cancel。所有受限封装共用这一层。 */
-export async function readBytesLimited(req: Request, maxBytes: number): Promise<Uint8Array> {
-  const declared = Number(req.headers.get('Content-Length') ?? 0);
-  if (declared > maxBytes) throw tooLarge(maxBytes);
-
-  const reader = req.body?.getReader();
+async function readStreamLimited(
+  stream: ReadableStream<Uint8Array> | null,
+  maxBytes: number,
+  makeError: (maxBytes: number) => Error,
+): Promise<Uint8Array> {
+  const reader = stream?.getReader();
   if (!reader) return new Uint8Array(0);
   const parts: Uint8Array[] = [];
   let total = 0;
@@ -33,7 +34,7 @@ export async function readBytesLimited(req: Request, maxBytes: number): Promise<
     total += value.byteLength;
     if (total > maxBytes) {
       await reader.cancel().catch(() => undefined);
-      throw tooLarge(maxBytes);
+      throw makeError(maxBytes);
     }
     parts.push(value);
   }
@@ -45,6 +46,51 @@ export async function readBytesLimited(req: Request, maxBytes: number): Promise<
     off += part.length;
   }
   return buf;
+}
+
+/** 读请求正文字节，流内计数，超限即 cancel（413）。 */
+export async function readBytesLimited(req: Request, maxBytes: number): Promise<Uint8Array> {
+  const declared = Number(req.headers.get('Content-Length') ?? 0);
+  if (declared > maxBytes) throw tooLarge(maxBytes);
+  return readStreamLimited(req.body, maxBytes, tooLarge);
+}
+
+/**
+ * 外发 HTTP 响应体的受限读取（上游 #3627）：`res.text()` / `res.json()`
+ * 会先把整个响应当作字符串/对象物化，管理员配置的外部服务（Tika /
+ * Meilisearch / 验证码 / QQ OAuth）返回异常大响应时会把 isolate 内存吃满。
+ * 统一按流计数，超限立刻 cancel 并抛错。
+ *
+ * 抛的是普通 Error（不是 413 业务码）：这是上游响应异常，不是客户端请求
+ * 过大，调用方多按各自语义 catch 或转 AppError。
+ */
+export async function readResponseBytesLimited(
+  res: Response,
+  maxBytes: number,
+): Promise<Uint8Array> {
+  const declared = Number(res.headers.get('Content-Length') ?? 0);
+  if (declared > maxBytes) {
+    await res.body?.cancel().catch(() => undefined);
+    throw new Error(`Response body exceeds ${maxBytes} bytes`);
+  }
+  return readStreamLimited(
+    res.body,
+    maxBytes,
+    (m) => new Error(`Response body exceeds ${m} bytes`),
+  );
+}
+
+/** 受限读取外发响应为字符串。 */
+export async function readResponseTextLimited(res: Response, maxBytes: number): Promise<string> {
+  return new TextDecoder().decode(await readResponseBytesLimited(res, maxBytes));
+}
+
+/** 受限读取外发响应为 JSON。 */
+export async function readResponseJsonLimited<T = unknown>(
+  res: Response,
+  maxBytes: number,
+): Promise<T> {
+  return JSON.parse(await readResponseTextLimited(res, maxBytes)) as T;
 }
 
 /** 读受限正文为字符串。HMAC 场景要和 c.req.text() 的 UTF-8 解码一致。 */

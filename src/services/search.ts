@@ -18,6 +18,7 @@ import type { AppContext } from './context';
 import type { FtsConfig } from '../settings/provider';
 import type { FileRow } from '../db/types';
 import { AppError, CodeFeatureNotEnabled } from '../lib/errors';
+import { readResponseJsonLimited, readResponseTextLimited } from '../lib/bodyLimit';
 
 /** 索引名。与上游 `pkg/searcher/indexer/meilisearch.go:17` 一致，不要改。 */
 const INDEX_NAME = 'cloudreve_files';
@@ -174,7 +175,8 @@ async function tikaExtract(endpoint: string, body: ArrayBuffer, signal?: AbortSi
       `Tika returned HTTP ${res.status} for text extraction`,
     );
   }
-  return (await res.text()).trim();
+  // 外部 Tika 的响应必须有上限：无界 res.text() 会把 isolate 内存吃满（#3627）
+  return (await readResponseTextLimited(res, 32 * 1024 * 1024)).trim();
 }
 
 // ---------------------------------------------------------------------------
@@ -212,7 +214,7 @@ export class MeilisearchIndexer {
     const res = await fetch(`${this.endpoint}${path}`, init);
     // Meilisearch 的任务接口返回 202，这里按「非 2xx 即失败」处理
     if (!res.ok && res.status !== 202) {
-      const detail = await res.text().catch(() => '');
+      const detail = await readResponseTextLimited(res, 8 * 1024).catch(() => '');
       throw new AppError(
         CodeFeatureNotEnabled,
         `Meilisearch ${init.method ?? 'GET'} ${path} failed: HTTP ${res.status} ${detail.slice(0, 200)}`,
@@ -406,7 +408,7 @@ export class MeilisearchIndexer {
    */
   async stats(): Promise<{ documents: number; indexing: boolean }> {
     const res = await this.req(`/indexes/${INDEX_NAME}/stats`, { headers: this.headers() });
-    const json = (await res.json()) as { numberOfDocuments?: number; isIndexing?: boolean };
+    const json = await readResponseJsonLimited<{ numberOfDocuments?: number; isIndexing?: boolean }>(res, 16 * 1024 * 1024);
     return { documents: Number(json.numberOfDocuments ?? 0), indexing: json.isIndexing === true };
   }
 
@@ -428,7 +430,7 @@ export class MeilisearchIndexer {
       headers: this.headers(),
       body: JSON.stringify(body),
     });
-    const json = (await res.json()) as MeiliSearchResponse;
+    const json = await readResponseJsonLimited<MeiliSearchResponse>(res, 16 * 1024 * 1024);
 
     const hits: SearchHit[] = [];
     const seen = new Set<number>();
@@ -457,7 +459,7 @@ export class MeilisearchIndexer {
         headers: this.headers(),
         body: JSON.stringify({ filter, limit: batchSize, offset }),
       });
-      const json = (await res.json()) as { results?: SearchDocument[] };
+      const json = await readResponseJsonLimited<{ results?: SearchDocument[] }>(res, 16 * 1024 * 1024);
       const batch = json.results ?? [];
       all.push(...batch);
       if (batch.length < batchSize) break;

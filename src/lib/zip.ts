@@ -64,6 +64,13 @@ export interface ZipEntry {
    * 打开，等于同时发起几百个请求。用工厂可以做到轮到谁才打开谁。
    */
   data: ReadableStream<Uint8Array> | (() => Promise<ReadableStream<Uint8Array>>) | null;
+  /**
+   * 声明的字节数（文件记录里的 size）。给了就在这里校验实际输出长度：
+   * 源流提前 EOF（对象被截断、驱动短读）时**必须**让流报错，而不是按实际
+   * 读到的字节写一个 CRC 有效但内容缺失的「完整」包（上游 #3649）。
+   * 目录条目不要传。
+   */
+  size?: number;
   /** 最后修改时间，用于 DOS 时间戳。 */
   modifiedAt?: Date;
 }
@@ -134,6 +141,9 @@ export function createZipStream(entries: ZipEntry[]): ReadableStream<Uint8Array>
   let current: CentralEntry | null = null;
   let crc = new Crc32();
   let size = 0;
+  // 当前条目声明的字节数（来自 ZipEntry.size）；null 表示调用方未声明，
+  // 不做长度校验（仅测试/特殊场景）。
+  let declaredSize: number | null = null;
 
   const push = (controller: ReadableStreamDefaultController<Uint8Array>, bytes: Uint8Array) => {
     controller.enqueue(bytes);
@@ -147,6 +157,14 @@ export function createZipStream(entries: ZipEntry[]): ReadableStream<Uint8Array>
         if (reader) {
           const { done, value } = await reader.read();
           if (done) {
+            // 源流提前 EOF（对象被截断 / 驱动短读）：绝不能用「实际读到的
+            // 字节」写成一个 CRC 有效、能正常解压但内容缺失的条目（#3649）。
+            // 抛出后流以错误结束，EOCD 不会写出，客户端看到失败而不是静默缺文件。
+            if (declaredSize !== null && size !== declaredSize) {
+              throw new ZipLimitError(
+                `Entry "${entries[index]!.name}" is truncated: expected ${declaredSize} bytes, got ${size}`,
+              );
+            }
             // 收尾：data descriptor
             const desc = new Uint8Array(16);
             writeU32(desc, 0, DATA_DESCRIPTOR_SIG);
@@ -161,6 +179,7 @@ export function createZipStream(entries: ZipEntry[]): ReadableStream<Uint8Array>
 
             reader = null;
             current = null;
+            declaredSize = null;
             index += 1;
             continue;
           }
@@ -198,6 +217,7 @@ export function createZipStream(entries: ZipEntry[]): ReadableStream<Uint8Array>
 
         crc = new Crc32();
         size = 0;
+        declaredSize = typeof entry.size === 'number' && Number.isFinite(entry.size) ? entry.size : null;
         current = { nameBytes, crc: 0, size: 0, offset: entryOffset, time, date };
 
         if (entry.data) {
@@ -216,6 +236,7 @@ export function createZipStream(entries: ZipEntry[]): ReadableStream<Uint8Array>
           current.size = 0;
           central.push(current);
           current = null;
+          declaredSize = null;
           index += 1;
         }
       }

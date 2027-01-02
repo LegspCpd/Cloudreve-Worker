@@ -581,6 +581,14 @@ export class UploadService {
       throw Err.noPermission();
     }
 
+    // 已完成上传的重试（#3648）：提交成功但响应丢失时，客户端会重发最后一片。
+    // 此时 multipart 已经 complete，再 writeChunk 会失败或重复写入；直接按
+    // 成功收尾并清理会话记录，而不是让重试一路错到底。
+    if (await this.isUploadDone(session.id)) {
+      await this.deleteSessionRecord(session.id).catch(() => undefined);
+      return;
+    }
+
     if (!Number.isInteger(index) || index < 0) {
       throw new AppError(CodeInvalidChunkIndex, 'Invalid chunk index');
     }
@@ -669,6 +677,15 @@ export class UploadService {
 
   private isUploadCompleteTotal(session: UploadSession): number {
     return session.chunkSize <= 0 ? 1 : Math.max(1, Math.ceil(session.size / session.chunkSize));
+  }
+
+  /** 该会话是否已经收尾成功（KV 标记，10 分钟窗口，覆盖客户端重试）。 */
+  private async isUploadDone(sessionId: string): Promise<boolean> {
+    try {
+      return Boolean(await kvFor(this.ctx.env, 'upload').get(`upload:done:${sessionId}`));
+    } catch {
+      return false;
+    }
   }
 
   private async isUploadComplete(session: UploadSession): Promise<boolean> {
@@ -804,6 +821,16 @@ export class UploadService {
     // Bind the last path check to the same row lock that publishes the file.
     const location = session.viaShare ? await this.storedShareLocation(session, driver) : undefined;
     const result = await this.ctx.entities.commitUpload(session, maxStorage, undefined, location);
+    if (result === 'ok' || result === 'duplicate') {
+      // 提交成功就立刻打完成标记（不只等到整个收尾结束）：之后的版本裁剪 /
+      // 索引 / 通知任何一步失败，客户端重试也会在 uploadChunk 入口快退，
+      // 不会再次 completeUpload（已提交的 multipart 会报错）—— #3648。
+      try {
+        await uploadKv.put(doneKey, '1', { expirationTtl: 600 });
+      } catch {
+        /* 标记写失败不阻断 */
+      }
+    }
     if (result === 'duplicate') return;
     if (result === 'stale') {
       if (session.viaShare) await this.discardUploadedSession(session, driver);

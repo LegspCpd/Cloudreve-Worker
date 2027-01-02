@@ -31,6 +31,7 @@ import { CACHE_ENTRIES, purgeableEntries } from '../lib/cacheRegistry';
 import { DEFAULT_FILE_VIEWERS, parseFileViewers } from '../settings/fileViewers';
 import { edgeRuntimeScripts } from '../services/edge-runtime';
 import { coloCacheGetJson, coloCachePutJson } from '../lib/coloCache';
+import { readResponseJsonLimited } from '../lib/bodyLimit';
 
 const CAPTCHA_PREFIX = 'captcha:';
 const CAPTCHA_TTL = 1800; // 与原版 CaptchaTTL 一致（30 分钟）
@@ -782,7 +783,7 @@ async function verifyCaptchaInner(
         signal: AbortSignal.timeout(10000),
       });
       if (!res.ok) return null;
-      return (await res.json().catch(() => null)) as unknown;
+      return await readResponseJsonLimited<unknown>(res, 64 * 1024).catch(() => null);
     } catch {
       return null;
     }
@@ -824,7 +825,9 @@ async function verifyCaptchaInner(
         signal: AbortSignal.timeout(10000),
       });
       if (!res.ok) return false;
-      const json = (await res.json().catch(() => null)) as { success?: boolean } | null;
+      const json = await readResponseJsonLimited<{ success?: boolean }>(res, 64 * 1024).catch(
+        () => null,
+      );
       return json?.success === true;
     } catch {
       return false;

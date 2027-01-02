@@ -7,6 +7,8 @@
  * environment (optionally with `RESEND_FROM` / `MAIL_FROM`); when unset,
  * MailService keeps using the admin panel's SMTP settings as before.
  */
+import { readResponseTextLimited } from '../lib/bodyLimit';
+
 export interface ResendConfig {
   apiKey: string;
   from: string;
@@ -62,7 +64,7 @@ export async function sendResendMail(config: ResendConfig, message: ResendMessag
       signal: AbortSignal.timeout(15_000),
     });
     if (!res.ok) {
-      const detail = await res.text().catch(() => '');
+      const detail = await readResponseTextLimited(res, 8 * 1024).catch(() => '');
       let reason = detail.slice(0, 300);
       try {
         const parsed = JSON.parse(detail) as { message?: string; name?: string };

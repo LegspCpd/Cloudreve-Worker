@@ -362,6 +362,16 @@ export async function handleCallback(
 // 配置读取
 // ---------------------------------------------------------------------------
 
+/**
+ * 归一化 scope（上游 #3657）：RFC 6749 §3.3 的 scope 是空格分隔的 token 列表，
+ * 首尾空白（`openid profile email ` 尾部多一个空格）或多重空格会让严格校验
+ * 的 IdP 直接拒绝授权。空值回退默认 scope，与前端设置页的默认值一致。
+ */
+function normalizeOidcScopes(raw: string): string {
+  const normalized = raw.trim().split(/\s+/).filter(Boolean).join(' ');
+  return normalized || 'openid profile email';
+}
+
 export function readOidcConfig(ctx: AppContext): OidcConfig {
   const s = ctx.settings;
   return {
@@ -370,7 +380,7 @@ export function readOidcConfig(ctx: AppContext): OidcConfig {
     issuer: s.get('oidc_issuer', '').trim().replace(/\/+$/, ''),
     clientId: s.get('oidc_client_id', '').trim(),
     clientSecret: s.get('oidc_client_secret', '').trim(),
-    scopes: s.get('oidc_scopes', 'openid profile email').trim(),
+    scopes: normalizeOidcScopes(s.get('oidc_scopes', 'openid profile email')),
     autoRegister: s.getBool('oidc_auto_register', true),
   };
 }
